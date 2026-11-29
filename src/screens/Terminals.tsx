@@ -18,6 +18,7 @@ import { endpointHost, isInsecureRemoteEndpoint, formatHoursLeft, providerMeta, 
 import type { Project, Session } from '../types/session';
 import { TERMINAL_STATE_META, type AutoContinueStatus, type FanOutBranch, type InitCommand, type SuggestedAccount, type TerminalActivity, type TerminalInfo, type TerminalTarget } from '../types/terminal';
 import { formatResumeAt } from '../lib/autoContinue';
+import { publishFocused, publishTerminals, toggleDictation, toggleMarked, useVoiceState } from '../voice/voiceStore';
 import styles from './Terminals.module.css';
 
 
@@ -101,6 +102,7 @@ export function Terminals() {
   // The panel the sidebar last sent you to, highlighted briefly so a click on a
   // row of twelve lands somewhere visible instead of scrolling silently.
   const [focusedId, setFocusedId] = useState<string | null>(null);
+  const voice = useVoiceState();
   // Which right-hand panel is open — the review of the focused terminal's
   // changes, or your task boards; they share the space. A per-viewer
   // convenience: storage may be unavailable, and closed is the safe default.
@@ -408,6 +410,15 @@ export function Terminals() {
     window.localStorage.setItem('hangar.sidebar', sidebarOpen ? 'open' : 'closed');
   }, [sidebarOpen]);
 
+  // Dictation types into the focused terminal, or the ones marked with 🎙;
+  // the controller lives above the screens, so it learns both from here.
+  useEffect(() => {
+    publishTerminals(terminals.map((t) => ({ id: t.id, name: t.displayName ?? t.title })));
+  }, [terminals]);
+  useEffect(() => {
+    publishFocused(focusedId);
+  }, [focusedId]);
+
 
   // ⌘B toggles it, the convention every editor with a sidebar uses. Ignored
   // while typing in a field so it can't fire from the filter box or a rename.
@@ -546,6 +557,17 @@ export function Terminals() {
             >
               ☑ Tasks
             </Button>
+            {voice.enabled && (
+              <Button
+                size="sm"
+                variant={voice.phase === 'recording' ? 'secondary' : 'outline'}
+                aria-pressed={voice.phase === 'recording'}
+                onClick={toggleDictation}
+                title="Dictar a la terminal enfocada, o a las marcadas con 🎙 (⌥Space)"
+              >
+                {voice.phase === 'recording' ? '● Terminar' : '🎙 Dictar'}
+              </Button>
+            )}
             <Button size="sm" variant="outline" onClick={openFanPicker} disabled={opening}>
               ⑃ Fan out
             </Button>
@@ -753,7 +775,11 @@ export function Terminals() {
           ) : (
             <div className={styles.grid} style={{ gridTemplateColumns: `repeat(${effectiveGridColumns}, minmax(0, 1fr))` }}>
               {panels.map((t) => (
-                <div key={t.id} id={`terminal-card-${t.id}`} className={focusedId === t.id ? styles.cardFocused : styles.card}>
+                <div
+                  key={t.id}
+                  id={`terminal-card-${t.id}`}
+                  className={`${focusedId === t.id ? styles.cardFocused : styles.card}${voice.enabled && voice.marked.has(t.id) ? ` ${styles.cardVoiceTarget}` : ''}`}
+                >
                   <div className={styles.cardHeader}>
                     <span className={styles.kindBadge} style={{ background: t.kind === 'session' ? 'var(--tealD)' : 'var(--accD)', color: t.kind === 'session' ? 'var(--teal)' : 'var(--acc)' }}>
                       {t.kind === 'session' ? '⑃' : '▣'}
@@ -818,6 +844,21 @@ export function Terminals() {
                       </span>
                     ))}
                     <span className={styles.spacer} />
+                    {voice.enabled && (
+                      <Button
+                        variant={voice.marked.has(t.id) ? 'secondary' : 'ghost'}
+                        size="icon-sm"
+                        aria-pressed={voice.marked.has(t.id)}
+                        title={
+                          voice.marked.has(t.id)
+                            ? 'Destino del dictado — clic para quitarla'
+                            : 'Marcar como destino del dictado: lo que dictes irá a todas las marcadas'
+                        }
+                        onClick={() => toggleMarked(t.id)}
+                      >
+                        🎙
+                      </Button>
+                    )}
                     <Button
                       variant="outline"
                       size="icon-sm"

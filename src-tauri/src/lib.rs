@@ -35,6 +35,7 @@ mod turn_runner;
 mod updater;
 mod usage_meter;
 mod usage_scraper;
+mod voice;
 
 use db::DbConnection;
 use login_manager::LoginRegistry;
@@ -58,6 +59,10 @@ fn shutdown_children(app: &tauri::AppHandle) {
     process_manager::kill_all(app);
     login_manager::kill_all_logins(app);
     terminals::kill_all(app);
+    // The whisper server holds a 1.6 GB model; it must not outlive Hangar.
+    if let Some(voice) = app.try_state::<voice::VoiceState>() {
+        voice.shutdown();
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -153,6 +158,18 @@ pub fn run() {
             app.manage(TerminalRegistry::new());
             app.manage(RestoreGuard::new());
             app.manage(task_sources::cache::TaskCache::new());
+            // The PID file sits with the database, so a dev instance
+            // (`HANGAR_DATA_DIR`) and the installed app never reap each
+            // other's whisper server.
+            app.manage(voice::VoiceState::new(app_data::root(&app.handle()).ok().map(|dir| dir.join("voice-server.pid"))));
+            let voice_handle = app.handle().clone();
+            heartbeat("voice-idle", move || {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                let state = voice_handle.state::<voice::VoiceState>();
+                if !state.is_recording() {
+                    state.engine.stop_if_idle(voice::engine::IDLE_AFTER);
+                }
+            });
             // After everything it reads (terminals, notifications, task cache)
             // is managed.
             tray::init(&app.handle());
@@ -609,6 +626,12 @@ pub fn run() {
             notification_classify::classify_notifications,
             bridge::session::bridge_status,
             bridge::session::set_machine_name,
+            voice::voice_start,
+            voice::voice_stop,
+            voice::voice_cancel,
+            voice::voice_status,
+            voice::settings::get_voice_settings,
+            voice::settings::set_voice_settings,
             bridge::session::get_default_terminal_mode,
             bridge::session::set_default_terminal_mode,
             bridge::pairing::bridge_begin_pairing,

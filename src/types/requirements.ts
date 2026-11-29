@@ -19,7 +19,8 @@ export type CapabilityId =
   | 'codex-accounts'
   | 'gemini-accounts'
   | 'grok-accounts'
-  | 'opencode-accounts';
+  | 'opencode-accounts'
+  | 'voice-dictation';
 
 export interface ToolStatus {
   name: string;
