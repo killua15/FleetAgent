@@ -61,6 +61,8 @@ pub enum Capability {
     /// opencode accounts, which need its own CLI. Isolation is by
     /// `XDG_DATA_HOME` rather than a dedicated variable — see `providers::spec`.
     OpencodeAccounts,
+    /// Dictating into terminals, transcribed locally by whisper.cpp.
+    VoiceDictation,
     // Kimi is deliberately absent: it runs through the `claude` binary with
     // Moonshot's endpoint in the environment (`providers::spec`), so there is
     // nothing to install. What it needs is an account, and a row telling
@@ -269,6 +271,16 @@ const GEMINI: Binary = provider("gemini", "npm install -g @google/gemini-cli");
 const GROK: Binary = provider("grok", "npm install -g @vibe-kit/grok-cli");
 const OPENCODE: Binary = provider("opencode", "brew install opencode");
 
+const WHISPER_SERVER: Binary = Binary {
+    name: crate::voice::engine::BINARY,
+    install: Install {
+        brew: Some("brew install whisper-cpp"),
+        fallback: "See https://github.com/ggml-org/whisper.cpp for your platform's build",
+        then: Some("Then download a model, e.g. ggml-large-v3-turbo.bin into ~/.cache/whisper — Settings → Voice shows the path Hangar looks at."),
+    },
+    prerequisite: None,
+};
+
 const GRAPHIFY: Binary = Binary {
     name: crate::graph::BINARY,
     install: Install { brew: None, fallback: crate::graph::INSTALL_HINT, then: None },
@@ -294,6 +306,7 @@ impl Capability {
         Capability::GeminiAccounts,
         Capability::GrokAccounts,
         Capability::OpencodeAccounts,
+        Capability::VoiceDictation,
     ];
 
     pub fn spec(self) -> CapabilitySpec {
@@ -383,6 +396,14 @@ impl Capability {
                 enables: "Handing that graph to agents over MCP. Without it the graph builds but never reaches anyone.",
                 essential: false,
                 binaries: &[UV, GRAPHIFY_MCP],
+                needs_login: NeedsLogin::None,
+                service: None,
+            },
+            Capability::VoiceDictation => CapabilitySpec {
+                label: "Voice dictation",
+                enables: "Speaking instead of typing: what you say is transcribed on this Mac and typed into your terminals.",
+                essential: false,
+                binaries: &[WHISPER_SERVER],
                 needs_login: NeedsLogin::None,
                 service: None,
             },

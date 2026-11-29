@@ -1,0 +1,31 @@
+/** Mirrors `voice::settings::VoiceSettings` (Rust). */
+export type VoiceSendMode = 'countdown' | 'instant' | 'insertOnly';
+
+export interface VoiceSettings {
+  enabled: boolean;
+  /** Whisper language code (`es`, `en`, `pt`…) or `auto`. */
+  language: string;
+  modelPath: string;
+  /** Empty turns VAD off. */
+  vadModelPath: string;
+  sendMode: VoiceSendMode;
+  countdownMs: number;
+  /** Passed to whisper as its initial prompt. */
+  vocabulary: string;
+}
+
+/** Mirrors `voice::Dictation`. */
+export interface Dictation {
+  text: string;
+  seconds: number;
+  transcribeMs: number;
+}
+
+/** Mirrors `voice::VoiceStatus`. */
+export interface VoiceStatus {
+  recording: boolean;
+  engineRunning: boolean;
+  binary: string | null;
+  modelFound: boolean;
+  vadFound: boolean;
+}

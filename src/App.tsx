@@ -23,6 +23,7 @@ import { setNotificationsOpen, useHasTopBar } from './lib/notifications';
 import { listen } from '@tauri-apps/api/event';
 import type { ScreenName } from './nav/NavigationProvider';
 import { useBridge } from './bridge/useBridge';
+import { VoiceController } from './voice/VoiceController';
 
 // Inline rather than a module: rules that exist only to let the banners sit
 // above a screen that expects the full viewport height.
@@ -214,6 +215,9 @@ export default function App() {
                 <SignInGate>
                   <NavigationProvider>
                     <GlobalShortcuts />
+                    {/* Above the screens: dictation keeps working whichever one
+                        is up, and its HUD floats over all of them. */}
+                    <VoiceController />
                     <ScreenReveal />
                     <MobileBridge />
                     {/* One element, not two siblings. `.hangar-body > *` gives

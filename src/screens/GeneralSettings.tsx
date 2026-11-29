@@ -23,6 +23,7 @@ import type { AccountUsageSummary } from '../types/session';
 import type { AgentPreferences, AppSettings } from '../types/settings';
 import { LANGUAGES, systemLanguage } from '../lib/languages';
 import { useNavigation } from '../nav/NavigationProvider';
+import { VoiceSettingsPanel } from '../voice/VoiceSettingsPanel';
 import styles from './GeneralSettings.module.css';
 
 /** Los grupos del raíl. General era un cajón de sastre de once secciones; esto
@@ -35,6 +36,7 @@ const PANES = [
   { id: 'appearance', label: 'Apariencia' },
   { id: 'accounts', label: 'Cuentas' },
   { id: 'agents', label: 'Agentes' },
+  { id: 'voice', label: 'Voz' },
   { id: 'phone', label: 'Teléfono' },
   { id: 'advanced', label: 'Avanzado' },
 ] as const;
@@ -409,6 +411,10 @@ export function GeneralSettings() {
             <span className={styles.sectionLabel}>PANELES EN PANTALLA</span>
             <PanelWarnRow />
           </section>
+          </Pane>
+
+          <Pane id="voice" active={pane}>
+            <VoiceSettingsPanel />
           </Pane>
 
           <Pane id="phone" active={pane}>

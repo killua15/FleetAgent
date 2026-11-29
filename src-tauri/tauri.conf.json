@@ -37,7 +37,8 @@
     ],
     "createUpdaterArtifacts": true,
     "macOS": {
-      "signingIdentity": "Hangar"
+      "signingIdentity": "Hangar",
+      "entitlements": "./Entitlements.plist"
     }
   },
   "plugins": {

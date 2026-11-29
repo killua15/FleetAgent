@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Merged by Tauri into the bundle's Info.plist. Without it macOS refuses
+	     microphone access outright, which voice dictation needs. -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Hangar listens only while you dictate (⌥Space) and transcribes on this Mac with Whisper; the audio never leaves it.</string>
+</dict>
+</plist>

@@ -882,6 +882,13 @@
   box-shadow: 0 0 0 3px var(--accD), var(--shadow);
 }
 
+/* Marked as a dictation target. An outline rather than a border so it stacks
+   with focus: a card can be both, and both have to read. */
+.cardVoiceTarget {
+  outline: 2px dashed var(--teal);
+  outline-offset: 2px;
+}
+
 /* One control for the sidebar, in one place, that never moves.
    The previous design had two — a chevron inside the sidebar to close it and a
    strip at the window edge to reopen it — so the control you needed depended on
