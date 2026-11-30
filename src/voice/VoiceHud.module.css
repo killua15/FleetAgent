@@ -1,89 +1,150 @@
-/* The dictation HUD: a pill floating over the bottom of whatever screen is up. */
+/* The dictation panel: a capsule in the middle of the window, with the voice
+   drawn across it. It never blocks what's behind — clicking a terminal, or its
+   🎙, is how the target is chosen while dictating. */
 
-.hud {
+.stage {
   position: fixed;
-  left: 50%;
-  bottom: 24px;
-  transform: translateX(-50%);
+  inset: 0;
   z-index: 1000;
-  width: min(640px, calc(100vw - 32px));
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 12px 14px;
-  background: var(--raised);
-  color: var(--txt);
-  border: 1px solid var(--line2);
-  border-radius: var(--r-lg);
-  box-shadow: var(--shadow-lg);
-  font-family: var(--font-ui);
-  font-size: var(--fs-sm);
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  background: radial-gradient(ellipse 460px 340px at center, var(--scrim), transparent);
+  animation: stage-in var(--dur-fast) var(--ease);
 }
 
-.row,
-.meta {
+.panel {
+  /* What each phase tints: the dot, the border and the halo. */
+  --tone: var(--acc);
+  --tone2: var(--teal);
+
+  position: relative;
+  isolation: isolate;
+  pointer-events: auto;
+  box-sizing: border-box;
+  width: min(440px, calc(100vw - 32px));
+  max-height: min(420px, calc(100dvh - 48px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 18px 16px;
+  border: 1px solid transparent;
+  border-radius: var(--r-xl);
+  background:
+    linear-gradient(var(--overlay), var(--overlay)) padding-box,
+    linear-gradient(120deg, var(--tone), var(--overlay-line) 35%, var(--overlay-line) 65%, var(--tone2)) border-box;
+  box-shadow: var(--shadow-lg);
+  color: var(--txt);
+  font-family: var(--font-ui);
+  font-size: var(--fs-sm);
+  animation: panel-in var(--dur) var(--ease);
+}
+
+.panel[data-phase='error'] {
+  --tone: var(--red);
+  --tone2: var(--red);
+}
+
+.panel[data-phase='done'] {
+  --tone: var(--grn);
+  --tone2: var(--grn);
+}
+
+.panel[data-phase='empty'] {
+  --tone: var(--dim);
+  --tone2: var(--dim);
+}
+
+/* Brightens with the voice: `VoiceWave` drives its opacity. */
+.halo {
+  position: absolute;
+  inset: -56px;
+  z-index: -1;
+  pointer-events: none;
+  background: radial-gradient(closest-side, color-mix(in srgb, var(--tone) 30%, transparent), transparent);
+  opacity: 0.25;
+}
+
+.head {
   display: flex;
   align-items: center;
   gap: 10px;
-  min-width: 0;
+  flex: none;
 }
 
-.meta {
-  font-size: var(--fs-xs);
-  color: var(--dim);
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--tone);
+  box-shadow: 0 0 10px var(--tone);
+  flex: none;
+}
+
+.panel[data-phase='recording'] .dot {
+  background: var(--red);
+  box-shadow: 0 0 10px var(--red);
+  animation: dot-pulse 1.2s ease-in-out infinite;
 }
 
 .title {
-  font-weight: 600;
+  font: 600 var(--fs-2xs) var(--font-mono);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--mut);
 }
 
 .spacer {
   flex: 1;
 }
 
-.recDot {
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: var(--red);
-  box-shadow: 0 0 0 4px var(--redD);
-  animation: pulse 1.2s ease-in-out infinite;
-  flex: none;
-}
-
-@keyframes pulse {
-  50% {
-    opacity: 0.45;
-  }
-}
-
-.meter {
-  flex: 1;
-  height: 6px;
-  border-radius: 3px;
-  background: var(--well);
-  overflow: hidden;
-}
-
-.meterFill {
-  display: block;
-  height: 100%;
-  background: var(--acc);
-  border-radius: 3px;
-  transition: width 60ms linear;
-}
-
 .clock {
-  font-family: var(--font-mono);
+  font: 500 var(--fs-sm) var(--font-mono);
   font-variant-numeric: tabular-nums;
-  color: var(--dim);
+  color: var(--txt);
 }
 
-.targets {
-  color: var(--acc);
+/* Gives up height before anything else: in a short window the buttons stay. */
+.waveBox {
+  flex: 0 1 120px;
+  min-height: 40px;
+  /* Reaches the capsule's edges, past its padding. */
+  margin: 0 -18px;
+}
+
+.wave {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.panel[data-phase='preview'] .waveBox,
+.panel[data-phase='noTarget'] .waveBox,
+.panel[data-phase='done'] .waveBox,
+.panel[data-phase='empty'] .waveBox,
+.panel[data-phase='error'] .waveBox {
+  flex-basis: 56px;
+}
+
+.foot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  min-width: 0;
+}
+
+.targets,
+.noTargets {
+  flex: none;
+  max-width: 100%;
+  align-self: center;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-size: var(--fs-xs);
+  color: var(--tone);
 }
 
 .noTargets {
@@ -91,20 +152,56 @@
 }
 
 .keys {
-  margin-left: auto;
-  white-space: nowrap;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: var(--fs-2xs);
+  color: var(--dim);
+}
+
+.keys kbd:not(:first-child) {
+  margin-left: 8px;
 }
 
 .text {
+  flex: 0 1 auto;
+  min-height: 3em;
+  overflow-y: auto;
   font-size: var(--fs-md);
   line-height: 1.45;
-  max-height: 9em;
-  overflow-y: auto;
-  word-break: break-word;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.note {
+  flex: none;
+  text-align: center;
+  color: var(--mut);
+  overflow-wrap: anywhere;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  flex: none;
+}
+
+.actions kbd {
+  margin-left: 4px;
+  opacity: 0.7;
+}
+
+.panel kbd {
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
 }
 
 .countdown {
-  height: 3px;
+  flex: none;
+  height: 2px;
   border-radius: 2px;
   background: var(--well);
   overflow: hidden;
@@ -113,67 +210,32 @@
 .countdownFill {
   display: block;
   height: 100%;
-  width: 100%;
-  background: var(--acc);
-  transform-origin: left;
-  animation-name: drain;
-  animation-timing-function: linear;
-  animation-fill-mode: forwards;
+  background: linear-gradient(90deg, var(--acc), var(--teal));
+  transform-origin: center;
+  animation: drain linear forwards;
 }
 
 @keyframes drain {
-  from {
-    transform: scaleX(1);
-  }
   to {
     transform: scaleX(0);
   }
 }
 
-.spinner {
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
-  border: 2px solid var(--line2);
-  border-top-color: var(--acc);
-  animation: spin 0.8s linear infinite;
-  flex: none;
-}
-
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
+@keyframes stage-in {
+  from {
+    opacity: 0;
   }
 }
 
-.ok {
-  color: var(--grn);
-  font-weight: 700;
+@keyframes panel-in {
+  from {
+    opacity: 0;
+    transform: scale(0.94);
+  }
 }
 
-.err {
-  color: var(--red);
-}
-
-.errText {
-  min-width: 0;
-  word-break: break-word;
-}
-
-.dim {
-  color: var(--dim);
-}
-
-.hud kbd {
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  opacity: 0.7;
-  margin-left: 4px;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .recDot,
-  .spinner {
-    animation: none;
+@keyframes dot-pulse {
+  50% {
+    opacity: 0.4;
   }
 }

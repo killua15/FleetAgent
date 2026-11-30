@@ -1,11 +1,14 @@
 /** Voice dictation, app-wide: the ⌥Space shortcut, the record → transcribe →
- * preview → type flow, and the floating HUD that shows where it is.
+ * preview → type flow, and the panel in the middle of the window that shows
+ * where it is.
  *
  * Mounted once, above the screens. Text reaches terminals through
  * `localTransport.write` — the same path as the keyboard — with the Enter as a
  * separate write so a TUI never reads text and submit as one pasted block. */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from 'react';
+import { createPortal } from 'react-dom';
+import { XIcon } from 'lucide-react';
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '../lib/invoke';
 import { localTransport } from '../components/terminalTransport';
@@ -13,6 +16,8 @@ import { Button } from '../components/ui/button';
 import type { Dictation, VoiceSettings } from '../types/voice';
 import { describeTargets, resolveTargets, sanitizeForPty } from './targets';
 import { currentTargets, getVoiceState, publishEnabled, registerDictationToggle, setPhase, useVoiceState, type DictationPhase } from './voiceStore';
+import { VoiceWave } from './VoiceWave';
+import { pushLevel, silence } from './waveform';
 import styles from './VoiceHud.module.css';
 
 /** Same cap as `voice::capture::MAX_SECONDS`. */
@@ -28,9 +33,27 @@ export function isDictationShortcut(e: Pick<KeyboardEvent, 'code' | 'altKey' | '
   return e.code === 'Space' && e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey;
 }
 
+const TITLES: Record<Exclude<DictationPhase, 'idle'>, string> = {
+  starting: 'Abriendo el micrófono',
+  recording: 'Escuchando',
+  transcribing: 'Transcribiendo',
+  preview: 'Listo para enviar',
+  noTarget: 'Elige un destino',
+  done: 'Hecho',
+  empty: 'Sin voz',
+  error: 'No se pudo dictar',
+};
+
+/** A click on the panel's buttons must not take the focus from the terminal
+ * being dictated to. Only buttons: the text stays selectable. */
+function keepFocus(e: MouseEvent) {
+  if ((e.target as HTMLElement).closest('button')) e.preventDefault();
+}
+
 export function VoiceController() {
   const { phase, open, marked, focusedId } = useVoiceState();
-  const [level, setLevel] = useState(0);
+  // A ref, not state: it changes 20 times a second and only the canvas reads it.
+  const levels = useRef<number[]>(silence());
   const [startedAt, setStartedAt] = useState(0);
   const [now, setNow] = useState(() => Date.now());
   const [text, setText] = useState('');
@@ -130,7 +153,7 @@ export function VoiceController() {
         invoke('voice_cancel').catch(() => {});
         return;
       }
-      setLevel(0);
+      levels.current = silence();
       setStartedAt(Date.now());
       setNow(Date.now());
       setPhase('recording');
@@ -169,7 +192,9 @@ export function VoiceController() {
         publishEnabled(s.enabled);
       })
       .catch(() => {});
-    const off = listen<number>('voice-level', (e) => setLevel(e.payload));
+    const off = listen<number>('voice-level', (e) => {
+      levels.current = pushLevel(levels.current, e.payload);
+    });
     return () => {
       off.then((f) => f());
       clearTimers();
@@ -216,105 +241,101 @@ export function VoiceController() {
   const elapsed = Math.max(0, Math.floor((now - startedAt) / 1000));
   const clock = `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`;
 
-  return (
-    <div className={styles.hud} role="status" aria-live="polite">
-      {phase === 'starting' && (
-        <div className={styles.row}>
-          <span className={styles.spinner} />
-          <span>Abriendo el micrófono…</span>
-        </div>
-      )}
+  // In a portal because `.hangar-body > *` stretches every direct child to the
+  // full height of the window, and this is mounted as one.
+  return createPortal(
+    <div className={styles.stage}>
+      <section className={styles.panel} data-phase={phase} aria-label="Dictado" onMouseDown={keepFocus}>
+        <header className={styles.head}>
+          <span className={styles.dot} aria-hidden />
+          <span className={styles.title} role="status">
+            {TITLES[phase]}
+          </span>
+          <span className={styles.spacer} />
+          {phase === 'recording' && <span className={styles.clock}>{clock}</span>}
+          <Button variant="ghost" size="icon-xs" aria-label="Cerrar" title="Cerrar (Esc)" onClick={cancel}>
+            <XIcon />
+          </Button>
+        </header>
 
-      {phase === 'recording' && (
-        <>
-          <div className={styles.row}>
-            <span className={styles.recDot} />
-            <span className={styles.title}>Escuchando</span>
-            <span className={styles.meter}>
-              {/* Speech RMS sits around 0.02–0.2; scaled so normal talking fills most of the bar. */}
-              <span className={styles.meterFill} style={{ width: `${Math.min(100, Math.sqrt(level) * 220)}%` }} />
+        <div className={styles.waveBox}>
+          <VoiceWave phase={phase} levels={levels} />
+        </div>
+
+        {(phase === 'starting' || phase === 'recording' || phase === 'transcribing') && (
+          <div className={styles.foot}>
+            <span className={targets.length ? styles.targets : styles.noTargets}>{targetLine}</span>
+            <span className={styles.keys}>
+              {phase === 'recording' && (
+                <>
+                  <kbd>⌥Space</kbd> termina
+                </>
+              )}
+              <kbd>Esc</kbd> cierra
             </span>
-            <span className={styles.clock}>{clock}</span>
           </div>
-          <div className={styles.meta}>
+        )}
+
+        {phase === 'preview' && (
+          <>
+            <div className={styles.text}>{text}</div>
+            <div className={styles.countdown}>
+              <span key={text + countdownMs} className={styles.countdownFill} style={{ animationDuration: `${countdownMs}ms` }} />
+            </div>
             <span className={targets.length ? styles.targets : styles.noTargets}>{targetLine}</span>
-            <span className={styles.keys}>⌥Space termina · Esc cancela</span>
-          </div>
-        </>
-      )}
+            <div className={styles.actions}>
+              <Button size="sm" variant="outline" onClick={cancel}>
+                Cancelar <kbd>Esc</kbd>
+              </Button>
+              <Button size="sm" onClick={() => deliver(true)}>
+                Enviar <kbd>↵</kbd>
+              </Button>
+            </div>
+          </>
+        )}
 
-      {phase === 'transcribing' && (
-        <div className={styles.row}>
-          <span className={styles.spinner} />
-          <span>Transcribiendo…</span>
-        </div>
-      )}
-
-      {phase === 'preview' && (
-        <>
-          <div className={styles.text}>{text}</div>
-          <div className={styles.countdown}>
-            <span key={text + countdownMs} className={styles.countdownFill} style={{ animationDuration: `${countdownMs}ms` }} />
-          </div>
-          <div className={styles.meta}>
-            <span className={targets.length ? styles.targets : styles.noTargets}>{targetLine}</span>
-            <span className={styles.spacer} />
-            <Button size="sm" variant="outline" onClick={cancel}>
-              Cancelar <kbd>Esc</kbd>
-            </Button>
-            <Button size="sm" onClick={() => deliver(true)}>
-              Enviar <kbd>↵</kbd>
-            </Button>
-          </div>
-        </>
-      )}
-
-      {phase === 'noTarget' && (
-        <>
-          <div className={styles.text}>{text}</div>
-          <div className={styles.meta}>
+        {phase === 'noTarget' && (
+          <>
+            <div className={styles.text}>{text}</div>
             <span className={targets.length ? styles.targets : styles.noTargets}>
-              {targets.length ? targetLine : 'Ninguna terminal enfocada: haz clic en una o márcala con 🎙'}
+              {targets.length ? targetLine : 'Haz clic en una terminal o márcala con 🎙'}
             </span>
-            <span className={styles.spacer} />
-            <Button size="sm" variant="outline" onClick={() => navigator.clipboard?.writeText(text).catch(() => {})}>
-              Copiar
-            </Button>
-            <Button size="sm" variant="outline" onClick={cancel}>
-              Descartar
-            </Button>
-            <Button size="sm" disabled={targets.length === 0} onClick={() => deliver(true)}>
-              Enviar <kbd>↵</kbd>
-            </Button>
-          </div>
-        </>
-      )}
+            <div className={styles.actions}>
+              <Button size="sm" variant="outline" onClick={() => navigator.clipboard?.writeText(text).catch(() => {})}>
+                Copiar
+              </Button>
+              <Button size="sm" variant="outline" onClick={cancel}>
+                Descartar <kbd>Esc</kbd>
+              </Button>
+              <Button size="sm" disabled={targets.length === 0} onClick={() => deliver(true)}>
+                Enviar <kbd>↵</kbd>
+              </Button>
+            </div>
+          </>
+        )}
 
-      {phase === 'done' && delivered && (
-        <div className={styles.row}>
-          <span className={styles.ok}>✓</span>
-          <span>
+        {phase === 'done' && delivered && (
+          <span className={styles.note}>
             {delivered.submitted ? 'Enviado a' : 'Escrito en'} {delivered.names}
           </span>
-        </div>
-      )}
+        )}
 
-      {phase === 'empty' && (
-        <div className={styles.row}>
-          <span className={styles.dim}>No se oyó nada que escribir.</span>
-        </div>
-      )}
+        {phase === 'empty' && <span className={styles.note}>No se oyó nada que escribir.</span>}
 
-      {phase === 'error' && (
-        <div className={styles.row}>
-          <span className={styles.err}>⚠</span>
-          <span className={styles.errText}>{message}</span>
-          <span className={styles.spacer} />
-          <Button size="sm" variant="outline" onClick={cancel}>
-            Cerrar
-          </Button>
-        </div>
-      )}
-    </div>
+        {phase === 'error' && (
+          <>
+            <div className={styles.text} role="alert">
+              {message}
+            </div>
+            <div className={styles.actions}>
+              <Button size="sm" variant="outline" onClick={cancel}>
+                Cerrar <kbd>Esc</kbd>
+              </Button>
+            </div>
+          </>
+        )}
+      </section>
+    </div>,
+    document.body,
   );
 }
