@@ -113,7 +113,11 @@ fn snapshot<R: Runtime>(app: &AppHandle<R>) -> Snapshot {
 }
 
 fn build_menu<R: Runtime>(app: &AppHandle<R>, snap: &Snapshot) -> tauri::Result<Menu<R>> {
-    let mut menu = MenuBuilder::new(app).text("open", "Open Hangar").separator();
+    let mut menu = MenuBuilder::new(app).text("open", "Open Hangar");
+    if cfg!(target_os = "macos") {
+        menu = menu.text("voice", "🎙  Talk to a terminal");
+    }
+    menu = menu.separator();
 
     // Panels.
     let header = if snap.terminals.is_empty() { "No panels open".to_string() } else { format!("Panels ({})", snap.terminals.len()) };
@@ -154,6 +158,25 @@ pub(crate) fn show_main<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
+/// Opens the voice bubble.
+fn talk<R: Runtime>(app: &AppHandle<R>) {
+    #[cfg(target_os = "macos")]
+    if let Some(assistant) = app.try_state::<crate::voice::assistant::Assistant>() {
+        assistant.send(crate::voice::assistant::Msg::Toggle);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
+}
+
+/// Where the icon is, in physical pixels: x, y, width, height.
+#[cfg(target_os = "macos")]
+pub(crate) fn icon_rect<R: Runtime>(app: &AppHandle<R>) -> Option<(f64, f64, f64, f64)> {
+    let rect = app.tray_by_id(TRAY_ID)?.rect().ok()??;
+    // Already physical; the scale is only used if it weren't.
+    let (p, s) = (rect.position.to_physical::<f64>(1.0), rect.size.to_physical::<f64>(1.0));
+    Some((p.x, p.y, s.width, s.height))
+}
+
 /// Where a menu item sends the frontend. The window does the navigating — it
 /// owns the routes — so the tray only says where.
 #[derive(Clone, serde::Serialize)]
@@ -167,6 +190,7 @@ fn on_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
     match id {
         "quit" => app.exit(0),
         "open" => show_main(app),
+        "voice" => talk(app),
         "notifications" => {
             show_main(app);
             let _ = app.emit("tray-open-notifications", ());

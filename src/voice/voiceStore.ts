@@ -14,9 +14,11 @@ interface Snapshot {
   marked: ReadonlySet<string>;
   enabled: boolean;
   phase: DictationPhase;
+  /** The numbers the voice bubble gave the panels, while its list is open. */
+  numbers: ReadonlyMap<string, number>;
 }
 
-let state: Snapshot = { open: [], focusedId: null, marked: new Set(), enabled: true, phase: 'idle' };
+let state: Snapshot = { open: [], focusedId: null, marked: new Set(), enabled: true, phase: 'idle', numbers: new Map() };
 const listeners = new Set<() => void>();
 
 function update(patch: Partial<Snapshot>) {
@@ -60,6 +62,10 @@ export function toggleMarked(id: string) {
 
 export function publishEnabled(enabled: boolean) {
   if (enabled !== state.enabled) update({ enabled });
+}
+
+export function publishNumbers(rows: { id: string; number: number }[]) {
+  update({ numbers: new Map(rows.map((r) => [r.id, r.number])) });
 }
 
 export function setPhase(phase: DictationPhase) {

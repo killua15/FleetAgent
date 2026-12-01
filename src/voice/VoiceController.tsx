@@ -15,7 +15,7 @@ import { localTransport } from '../components/terminalTransport';
 import { Button } from '../components/ui/button';
 import type { Dictation, VoiceSettings } from '../types/voice';
 import { describeTargets, resolveTargets, sanitizeForPty } from './targets';
-import { currentTargets, getVoiceState, publishEnabled, registerDictationToggle, setPhase, useVoiceState, type DictationPhase } from './voiceStore';
+import { currentTargets, getVoiceState, publishEnabled, publishNumbers, registerDictationToggle, setPhase, useVoiceState, type DictationPhase } from './voiceStore';
 import { VoiceWave } from './VoiceWave';
 import { pushLevel, silence } from './waveform';
 import styles from './VoiceHud.module.css';
@@ -195,8 +195,10 @@ export function VoiceController() {
     const off = listen<number>('voice-level', (e) => {
       levels.current = pushLevel(levels.current, e.payload);
     });
+    const offNumbers = listen<{ id: string; number: number }[]>('voice-bubble-numbers', (e) => publishNumbers(e.payload));
     return () => {
       off.then((f) => f());
+      offNumbers.then((f) => f());
       clearTimers();
     };
   }, []);

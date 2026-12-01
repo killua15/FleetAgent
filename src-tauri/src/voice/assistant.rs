@@ -1,0 +1,296 @@
+//! Runs the bubble: one thread that owns the [`Conversation`], takes messages
+//! one at a time and carries out what it asks for.
+//!
+//! It lives here rather than in the webview because the main window may be
+//! hidden, and macOS slows the timers of a hidden webview.
+
+use super::conversation::{self, Conversation, Effect, Event, Row, State};
+use super::hotkeys::Hotkeys;
+use super::silence::{Silence, Verdict};
+use super::{bubble, capture, engine, postprocess, settings, Owner, VoiceState};
+use crate::db::DbConnection;
+use serde::Serialize;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Mutex;
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager};
+
+/// Gap between the text and its Enter, so a TUI never reads both as one paste.
+const SUBMIT_DELAY: Duration = Duration::from_millis(80);
+
+#[derive(Debug)]
+pub enum Msg {
+    Toggle,
+    Event(Event),
+    /// The settings changed, or whisper was installed.
+    Reload,
+}
+
+/// What the bubble's page draws.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(tag = "phase", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum View {
+    Closed,
+    Listing { rows: Vec<Row>, ms: u64 },
+    Dictating { targets: String, number: Option<usize> },
+    Transcribing { targets: String },
+    Preview { targets: String, text: String, ms: u64 },
+    Sending,
+    Done { message: String },
+    Failed { message: String },
+}
+
+impl View {
+    fn of(state: &State) -> Self {
+        match state {
+            State::Closed => View::Closed,
+            State::Listing { rows } => View::Listing { rows: rows.clone(), ms: conversation::LIST_MS },
+            State::Dictating { targets } => {
+                View::Dictating { targets: conversation::names(targets), number: (targets.len() == 1).then(|| targets[0].number) }
+            }
+            State::Transcribing { targets } => View::Transcribing { targets: conversation::names(targets) },
+            State::Preview { targets, text } => View::Preview { targets: conversation::names(targets), text: text.clone(), ms: conversation::PREVIEW_MS },
+            State::Sending => View::Sending,
+            State::Done { message } => View::Done { message: message.clone() },
+            State::Failed { message } => View::Failed { message: message.clone() },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortcutStatus {
+    pub registered: bool,
+    pub error: Option<String>,
+}
+
+pub struct Assistant {
+    tx: Mutex<Sender<Msg>>,
+    /// The central grid, as the Terminals screen last showed it.
+    order: Mutex<Vec<String>>,
+    view: Mutex<View>,
+    shortcut: Mutex<ShortcutStatus>,
+}
+
+impl Assistant {
+    pub fn send(&self, msg: Msg) {
+        if let Ok(tx) = self.tx.lock() {
+            let _ = tx.send(msg);
+        }
+    }
+}
+
+pub fn send(app: &AppHandle, msg: Msg) {
+    if let Some(assistant) = app.try_state::<Assistant>() {
+        assistant.send(msg);
+    }
+}
+
+/// Starts the thread. The shortcut is registered from it, off the startup path.
+pub fn init(app: &AppHandle) {
+    let (tx, rx) = mpsc::channel();
+    app.manage(Assistant { tx: Mutex::new(tx.clone()), order: Mutex::default(), view: Mutex::new(View::Closed), shortcut: Mutex::default() });
+    let handle = app.clone();
+    let spawned = std::thread::Builder::new().name("voice-assistant".into()).spawn(move || run(handle, tx, rx));
+    match spawned {
+        Ok(_) => send(app, Msg::Reload),
+        Err(e) => log::error!("voice: could not start the bubble's thread: {e}"),
+    }
+}
+
+fn run(app: AppHandle, tx: Sender<Msg>, rx: Receiver<Msg>) {
+    let mut conversation = Conversation::default();
+    let mut hotkeys = Hotkeys::new(tx.clone());
+    while let Ok(msg) = rx.recv() {
+        let event = match msg {
+            Msg::Reload => {
+                reload(&app, &mut hotkeys);
+                continue;
+            }
+            Msg::Event(event) => event,
+            Msg::Toggle => {
+                // ⌥Space is recording: one microphone, one owner.
+                if conversation.state == State::Closed && app.state::<VoiceState>().is_recording() {
+                    log::info!("voice: the bubble stays closed while the dictation panel records");
+                    continue;
+                }
+                Event::Toggle { rows: rows(&app) }
+            }
+        };
+        let effects = conversation.step(event);
+        if effects.is_empty() {
+            continue;
+        }
+        // Before the effects, so the page is already right when it appears.
+        publish(&app, View::of(&conversation.state));
+        for effect in effects {
+            carry_out(&app, &tx, &mut hotkeys, effect);
+        }
+        #[cfg(debug_assertions)]
+        super::selftest::note(&conversation.state, hotkeys.held());
+    }
+}
+
+fn publish(app: &AppHandle, view: View) {
+    if let Ok(mut v) = app.state::<Assistant>().view.lock() {
+        *v = view.clone();
+    }
+    let _ = app.emit_to(bubble::LABEL, "voice-bubble", view);
+}
+
+fn rows(app: &AppHandle) -> Vec<Row> {
+    #[cfg(debug_assertions)]
+    if super::selftest::active() {
+        return super::selftest::rows();
+    }
+    let order = app.state::<Assistant>().order.lock().map(|o| o.clone()).unwrap_or_default();
+    conversation::number_rows(&order, crate::terminals::grid_rows(app))
+}
+
+fn reload(app: &AppHandle, hotkeys: &mut Hotkeys) {
+    let s = settings::read(&app.state::<DbConnection>());
+    // Without whisper the shortcut would only take a key from other apps.
+    let ready = if s.enabled && s.bubble_enabled { engine::preflight(&s) } else { Ok(()) };
+    let want = s.enabled && s.bubble_enabled && ready.is_ok();
+    #[cfg(debug_assertions)]
+    let (want, ready, s) = super::selftest::settings(want, ready, s);
+    let result = hotkeys.set_open(app, want.then_some(s.bubble_shortcut.as_str())).and(ready);
+    if let Err(e) = &result {
+        log::warn!("voice: the bubble's shortcut is off: {e}");
+    }
+    if let Ok(mut status) = app.state::<Assistant>().shortcut.lock() {
+        *status = ShortcutStatus { registered: want && result.is_ok(), error: result.err() };
+    }
+    let _ = app.emit_to("main", "voice-bubble-shortcut", ());
+}
+
+fn carry_out(app: &AppHandle, tx: &Sender<Msg>, hotkeys: &mut Hotkeys, effect: Effect) {
+    match effect {
+        Effect::Show => {
+            if let Err(e) = bubble::show(app) {
+                log::error!("voice: the bubble can't be shown: {e}");
+                // Invisible, it would hold keys nobody knows about.
+                let _ = tx.send(Msg::Event(Event::Cancel));
+            }
+        }
+        Effect::Hide => {
+            if let Err(e) = bubble::hide(app) {
+                log::error!("voice: the bubble can't be hidden: {e}");
+            }
+        }
+        Effect::Keys(keys) => hotkeys.borrow(app, keys),
+        Effect::StartMic { turn } => {
+            if let Err(message) = start_mic(app, tx, turn) {
+                let _ = tx.send(Msg::Event(Event::MicFailed { turn, message }));
+            }
+        }
+        Effect::DropMic => {
+            if let Some(recording) = app.state::<VoiceState>().take(Owner::Bubble) {
+                let _ = recording.finish();
+            }
+        }
+        Effect::Transcribe { turn } => transcribe(app, tx, turn),
+        Effect::Send { turn, targets, text } => {
+            let (app, tx) = (app.clone(), tx.clone());
+            std::thread::spawn(move || {
+                let result = deliver(&app, &targets, &text);
+                let _ = tx.send(Msg::Event(Event::Sent { turn, result }));
+            });
+        }
+        Effect::Timer { turn, ms } => {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(ms));
+                let _ = tx.send(Msg::Event(Event::TimedOut { turn }));
+            });
+        }
+        Effect::Number(rows) => {
+            let _ = app.emit_to("main", "voice-bubble-numbers", rows);
+        }
+    }
+}
+
+fn start_mic(app: &AppHandle, tx: &Sender<Msg>, turn: u64) -> Result<(), String> {
+    #[cfg(debug_assertions)]
+    if super::selftest::active() {
+        return Err("self-test: the microphone stays closed".to_string());
+    }
+    let s = settings::read(&app.state::<DbConnection>());
+    engine::preflight(&s)?;
+    let state = app.state::<VoiceState>();
+    let (level_app, level_tx, silence) = (app.clone(), tx.clone(), Mutex::new((Silence::default(), false)));
+    state.record(Owner::Bubble, move || {
+        capture::start(move |level| {
+            let _ = level_app.emit_to(bubble::LABEL, "voice-bubble-level", level);
+            let Ok(mut s) = silence.lock() else { return };
+            let verdict = s.0.push(level);
+            if verdict != Verdict::Listening && !s.1 {
+                s.1 = true;
+                let event = if verdict == Verdict::Finished { Event::SpeechEnded { turn } } else { Event::NothingSaid { turn } };
+                let _ = level_tx.send(Msg::Event(event));
+            }
+        })
+    })?;
+    // Load the model while they talk.
+    let warm = app.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = warm.state::<VoiceState>().engine.ensure_running(&s) {
+            log::warn!("voice: warm-up failed: {e}");
+        }
+    });
+    Ok(())
+}
+
+fn transcribe(app: &AppHandle, tx: &Sender<Msg>, turn: u64) {
+    // Taken here, not in the thread: the microphone closes before anything else
+    // happens.
+    let recording = app.state::<VoiceState>().take(Owner::Bubble);
+    let (app, tx) = (app.clone(), tx.clone());
+    std::thread::spawn(move || {
+        let result = recording.ok_or_else(|| "el micrófono ya estaba cerrado".to_string()).and_then(|r| r.finish()).and_then(|c| super::transcribe(&app, c));
+        let result = result.map(|d| postprocess::for_pty(&d.text));
+        let _ = tx.send(Msg::Event(Event::Transcribed { turn, result }));
+    });
+}
+
+/// Types the text into each terminal and then presses Enter. A terminal closed
+/// since the list was drawn is reported, never silently skipped.
+fn deliver(app: &AppHandle, targets: &[Row], text: &str) -> Result<String, String> {
+    let (mut sent, mut lost) = (Vec::new(), Vec::new());
+    for t in targets {
+        match crate::terminals::write_terminal(app.clone(), t.id.clone(), text.to_string()) {
+            Ok(()) => sent.push(t.clone()),
+            Err(e) => {
+                log::warn!("voice: {e}");
+                lost.push(t.clone());
+            }
+        }
+    }
+    std::thread::sleep(SUBMIT_DELAY);
+    for t in &sent {
+        if let Err(e) = crate::terminals::write_terminal(app.clone(), t.id.clone(), "\r".to_string()) {
+            log::warn!("voice: the Enter didn't reach the terminal: {e}");
+        }
+    }
+    if lost.is_empty() {
+        Ok(conversation::names(&sent))
+    } else if sent.is_empty() {
+        Err(format!("No se envió: {} ya no está abierta.", conversation::names(&lost)))
+    } else {
+        Err(format!("Enviado a {}, pero no a {}.", conversation::names(&sent), conversation::names(&lost)))
+    }
+}
+
+pub fn view(app: &AppHandle) -> View {
+    app.state::<Assistant>().view.lock().map(|v| v.clone()).unwrap_or(View::Closed)
+}
+
+pub fn shortcut(app: &AppHandle) -> ShortcutStatus {
+    app.state::<Assistant>().shortcut.lock().map(|s| s.clone()).unwrap_or_default()
+}
+
+pub fn set_order(app: &AppHandle, ids: Vec<String>) {
+    if let Ok(mut order) = app.state::<Assistant>().order.lock() {
+        *order = ids;
+    }
+}

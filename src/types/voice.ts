@@ -12,6 +12,17 @@ export interface VoiceSettings {
   countdownMs: number;
   /** Passed to whisper as its initial prompt. */
   vocabulary: string;
+  /** The menu-bar bubble and its global shortcut (macOS). */
+  bubbleEnabled: boolean;
+  /** In the plugin's spelling: `Control+Alt+KeyH`. */
+  bubbleShortcut: string;
+}
+
+/** Mirrors `voice::BubbleStatus`. */
+export interface BubbleStatus {
+  supported: boolean;
+  registered: boolean;
+  error: string | null;
 }
 
 /** Mirrors `voice::Dictation`. */

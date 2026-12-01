@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "voice-bubble",
+  "description": "The voice bubble under the menu-bar icon: it listens to events and nothing else",
+  "windows": [
+    "voice-bubble"
+  ],
+  "permissions": [
+    "core:event:default"
+  ]
+}

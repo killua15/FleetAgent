@@ -1,0 +1,483 @@
+//! What the menu-bar bubble does, as a pure function: a state, an event, the
+//! next state and the effects to carry out. No window, microphone or clock in
+//! here, so every path can be tested — in particular that all of them give
+//! back the microphone and the keys they borrowed from the user.
+
+use crate::terminals::TerminalState;
+use serde::Serialize;
+
+/// No choice in this long and the bubble goes away.
+pub const LIST_MS: u64 = 10_000;
+/// Always on show before it is typed, whatever the dictation setting says:
+/// the user may be looking at another app.
+pub const PREVIEW_MS: u64 = 3_000;
+const DONE_MS: u64 = 1_600;
+const FAILED_MS: u64 = 6_000;
+/// A safety net above the recorder's own cap.
+const DICTATING_MS: u64 = (super::capture::MAX_SECONDS as u64) * 1000;
+
+/// One numbered terminal. The numbers are frozen while the bubble is open.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Row {
+    pub number: usize,
+    pub id: String,
+    pub name: String,
+    pub state: TerminalState,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum State {
+    #[default]
+    Closed,
+    Listing {
+        rows: Vec<Row>,
+    },
+    Dictating {
+        targets: Vec<Row>,
+    },
+    Transcribing {
+        targets: Vec<Row>,
+    },
+    Preview {
+        targets: Vec<Row>,
+        text: String,
+    },
+    Sending,
+    Done {
+        message: String,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+/// Everything that takes time carries the `turn` it was started in; a result
+/// from an earlier turn is dropped instead of acting on the wrong bubble.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// The shortcut, with the terminals as they are now.
+    Toggle { rows: Vec<Row> },
+    /// A number key or a click. 0 is every terminal in the list.
+    Pick(usize),
+    /// Esc or the close button.
+    Cancel,
+    /// Enter or the send button.
+    Confirm,
+    MicFailed { turn: u64, message: String },
+    /// The speaker went quiet after talking.
+    SpeechEnded { turn: u64 },
+    /// Nobody spoke.
+    NothingSaid { turn: u64 },
+    Transcribed { turn: u64, result: Result<String, String> },
+    Sent { turn: u64, result: Result<String, String> },
+    TimedOut { turn: u64 },
+}
+
+/// The keys the bubble takes from whatever app is in front, for exactly as
+/// long as it can do something with them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Keys {
+    pub esc: bool,
+    pub enter: bool,
+    /// 1 to this many.
+    pub digits: usize,
+    /// The 0 key: every terminal.
+    pub all: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    Show,
+    Hide,
+    Keys(Keys),
+    StartMic { turn: u64 },
+    /// Close the microphone and throw the audio away.
+    DropMic,
+    /// Close the microphone and transcribe what it heard.
+    Transcribe { turn: u64 },
+    Send { turn: u64, targets: Vec<Row>, text: String },
+    Timer { turn: u64, ms: u64 },
+    /// The numbers to draw on the panels of the main window; empty clears them.
+    Number(Vec<Row>),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Conversation {
+    pub state: State,
+    /// Bumped on every transition.
+    pub turn: u64,
+}
+
+impl Conversation {
+    /// The state moves; everything the state needs is returned as effects.
+    pub fn step(&mut self, event: Event) -> Vec<Effect> {
+        let stale = match &event {
+            Event::MicFailed { turn, .. }
+            | Event::SpeechEnded { turn }
+            | Event::NothingSaid { turn }
+            | Event::Transcribed { turn, .. }
+            | Event::Sent { turn, .. }
+            | Event::TimedOut { turn } => *turn != self.turn,
+            _ => false,
+        };
+        if stale {
+            return Vec::new();
+        }
+        let next = match (&self.state, event) {
+            (State::Closed | State::Done { .. } | State::Failed { .. }, Event::Toggle { rows }) => open(rows),
+            (State::Listing { .. }, Event::Toggle { .. }) => State::Closed,
+            (State::Dictating { targets }, Event::Toggle { .. } | Event::SpeechEnded { .. } | Event::TimedOut { .. }) => {
+                State::Transcribing { targets: targets.clone() }
+            }
+            (State::Listing { rows }, Event::Pick(n)) => match picked(rows, n) {
+                Some(targets) => State::Dictating { targets },
+                None => return Vec::new(),
+            },
+            (State::Dictating { .. }, Event::MicFailed { message, .. }) => State::Failed { message },
+            (State::Dictating { .. }, Event::NothingSaid { .. }) => State::Failed { message: "No te he oído.".into() },
+            (State::Transcribing { targets }, Event::Transcribed { result, .. }) => match result {
+                Err(message) => State::Failed { message },
+                Ok(text) if text.is_empty() => State::Failed { message: "No se oyó nada que escribir.".into() },
+                // On a permission prompt, these answer it.
+                Ok(text) if super::postprocess::answers_a_prompt(&text) => {
+                    State::Failed { message: format!("«{text}» podría aprobar un permiso, así que no se envía por voz.") }
+                }
+                Ok(text) => State::Preview { targets: targets.clone(), text },
+            },
+            (State::Preview { .. }, Event::Confirm | Event::TimedOut { .. }) => State::Sending,
+            (State::Sending, Event::Sent { result, .. }) => match result {
+                Ok(names) => State::Done { message: format!("Enviado a {names}") },
+                Err(message) => State::Failed { message },
+            },
+            (State::Listing { .. } | State::Done { .. } | State::Failed { .. }, Event::TimedOut { .. }) => State::Closed,
+            // Once it is being typed there is nothing left to cancel.
+            (State::Closed | State::Sending, _) => return Vec::new(),
+            (_, Event::Cancel) => State::Closed,
+            _ => return Vec::new(),
+        };
+        self.enter(next)
+    }
+
+    fn enter(&mut self, next: State) -> Vec<Effect> {
+        let before = std::mem::replace(&mut self.state, next);
+        self.turn += 1;
+        let turn = self.turn;
+        let mut fx = Vec::new();
+
+        // Give back first, so nothing borrowed outlives what needed it.
+        let transcribing = matches!(self.state, State::Transcribing { .. });
+        if matches!(before, State::Dictating { .. }) && !transcribing {
+            fx.push(Effect::DropMic);
+        }
+        if matches!(before, State::Listing { .. }) {
+            fx.push(Effect::Number(Vec::new()));
+        }
+        fx.push(Effect::Keys(keys(&self.state)));
+        if self.state == State::Closed {
+            fx.push(Effect::Hide);
+        } else if before == State::Closed {
+            fx.push(Effect::Show);
+        }
+
+        match &self.state {
+            State::Closed => {}
+            State::Listing { rows } => {
+                fx.push(Effect::Number(rows.clone()));
+                fx.push(Effect::Timer { turn, ms: LIST_MS });
+            }
+            State::Dictating { .. } => {
+                fx.push(Effect::StartMic { turn });
+                fx.push(Effect::Timer { turn, ms: DICTATING_MS });
+            }
+            State::Transcribing { .. } => fx.push(Effect::Transcribe { turn }),
+            State::Preview { .. } => fx.push(Effect::Timer { turn, ms: PREVIEW_MS }),
+            State::Sending => {
+                let State::Preview { targets, text } = before else { unreachable!("only a preview is sent") };
+                fx.push(Effect::Send { turn, targets, text });
+            }
+            State::Done { .. } => fx.push(Effect::Timer { turn, ms: DONE_MS }),
+            State::Failed { .. } => fx.push(Effect::Timer { turn, ms: FAILED_MS }),
+        }
+        fx
+    }
+}
+
+/// With one terminal there is nothing to choose.
+fn open(rows: Vec<Row>) -> State {
+    match rows.len() {
+        0 => State::Failed { message: "No hay terminales en el layout central.".into() },
+        1 => State::Dictating { targets: rows },
+        _ => State::Listing { rows },
+    }
+}
+
+fn picked(rows: &[Row], n: usize) -> Option<Vec<Row>> {
+    if n == 0 {
+        return Some(rows.to_vec());
+    }
+    rows.iter().find(|r| r.number == n).map(|r| vec![r.clone()])
+}
+
+fn keys(state: &State) -> Keys {
+    match state {
+        // Done and Sending are over in a moment, and Esc is how an agent is
+        // interrupted: leave it alone.
+        State::Closed | State::Done { .. } | State::Sending => Keys::default(),
+        State::Listing { rows } => Keys { esc: true, enter: false, digits: rows.len().min(9), all: true },
+        State::Dictating { .. } | State::Transcribing { .. } | State::Failed { .. } => Keys { esc: true, ..Keys::default() },
+        State::Preview { .. } => Keys { esc: true, enter: true, ..Keys::default() },
+    }
+}
+
+/// The terminals on screen, numbered the way the grid shows them: `order` is
+/// what the Terminals screen last published, anything it doesn't know yet goes
+/// after, and one folded into the rail is left out even if it was published.
+pub fn number_rows(order: &[String], rows: Vec<(String, String, TerminalState, bool)>) -> Vec<Row> {
+    let mut open: Vec<_> = rows.into_iter().filter(|(_, _, state, minimized)| !minimized && *state != TerminalState::Exited).collect();
+    let at = |id: &str| order.iter().position(|o| o == id).unwrap_or(usize::MAX);
+    open.sort_by(|a, b| at(&a.0).cmp(&at(&b.0)).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())).then_with(|| a.0.cmp(&b.0)));
+    open.into_iter().enumerate().map(|(i, (id, name, state, _))| Row { number: i + 1, id, name, state }).collect()
+}
+
+/// `api`, `api y web`, `api, web y 2 más`.
+pub fn names(rows: &[Row]) -> String {
+    let n: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    match n.as_slice() {
+        [] => String::new(),
+        [a] => a.to_string(),
+        [a, b] => format!("{a} y {b}"),
+        [a, b, c] => format!("{a}, {b} y {c}"),
+        [a, b, rest @ ..] => format!("{a}, {b} y {} más", rest.len()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(n: usize) -> Vec<Row> {
+        (1..=n).map(|i| Row { number: i, id: format!("t{i}"), name: format!("term{i}"), state: TerminalState::Idle }).collect()
+    }
+
+    /// What the outside world holds for the bubble, kept by replaying effects.
+    #[derive(Default, Debug)]
+    struct World {
+        visible: bool,
+        mic: bool,
+        keys: Keys,
+        numbered: usize,
+        sent: Vec<(Vec<String>, String)>,
+    }
+
+    impl World {
+        fn apply(&mut self, fx: &[Effect]) {
+            for e in fx {
+                match e {
+                    Effect::Show => self.visible = true,
+                    Effect::Hide => self.visible = false,
+                    Effect::Keys(k) => self.keys = *k,
+                    Effect::StartMic { .. } => {
+                        assert!(!self.mic, "the microphone was opened twice");
+                        self.mic = true;
+                    }
+                    Effect::DropMic | Effect::Transcribe { .. } => self.mic = false,
+                    Effect::Number(r) => self.numbered = r.len(),
+                    Effect::Send { targets, text, .. } => self.sent.push((targets.iter().map(|t| t.id.clone()).collect(), text.clone())),
+                    Effect::Timer { .. } => {}
+                }
+            }
+        }
+
+        fn check(&self, c: &Conversation) {
+            let s = &c.state;
+            assert_eq!(self.mic, matches!(s, State::Dictating { .. }), "mic in {s:?}");
+            assert_eq!(self.visible, *s != State::Closed, "visible in {s:?}");
+            assert_eq!(self.keys, keys(s), "keys in {s:?}");
+            assert_eq!(self.numbered > 0, matches!(s, State::Listing { .. }), "numbers in {s:?}");
+            if *s == State::Closed {
+                assert_eq!(self.keys, Keys::default(), "a closed bubble holds no keys");
+            }
+        }
+    }
+
+    fn drive(events: &[fn(u64) -> Event]) -> (Conversation, World) {
+        let (mut c, mut w) = (Conversation::default(), World::default());
+        for e in events {
+            let fx = c.step(e(c.turn));
+            w.apply(&fx);
+            w.check(&c);
+        }
+        (c, w)
+    }
+
+    const OPEN3: fn(u64) -> Event = |_| Event::Toggle { rows: rows(3) };
+    const SAID: fn(u64) -> Event = |turn| Event::Transcribed { turn, result: Ok("corre los tests".into()) };
+    const QUIET: fn(u64) -> Event = |turn| Event::SpeechEnded { turn };
+    const TIMEOUT: fn(u64) -> Event = |turn| Event::TimedOut { turn };
+    const SENT: fn(u64) -> Event = |turn| Event::Sent { turn, result: Ok("term3".into()) };
+
+    #[test]
+    fn picking_three_dictates_to_the_third_terminal_only() {
+        let (c, w) = drive(&[OPEN3, |_| Event::Pick(3), QUIET, SAID, TIMEOUT, SENT]);
+        assert_eq!(w.sent, vec![(vec!["t3".to_string()], "corre los tests".to_string())]);
+        assert_eq!(c.state, State::Done { message: "Enviado a term3".into() });
+    }
+
+    #[test]
+    fn zero_is_every_terminal_in_the_list() {
+        let (_, w) = drive(&[OPEN3, |_| Event::Pick(0), QUIET, SAID, |_| Event::Confirm]);
+        assert_eq!(w.sent[0].0, vec!["t1", "t2", "t3"]);
+    }
+
+    #[test]
+    fn a_number_that_is_not_listed_does_nothing() {
+        let (c, w) = drive(&[OPEN3, |_| Event::Pick(7)]);
+        assert!(matches!(c.state, State::Listing { .. }));
+        assert!(!w.mic);
+    }
+
+    #[test]
+    fn with_one_terminal_it_goes_straight_to_dictating() {
+        let (c, w) = drive(&[|_| Event::Toggle { rows: rows(1) }]);
+        assert!(matches!(c.state, State::Dictating { .. }) && w.mic);
+    }
+
+    #[test]
+    fn with_none_it_says_so_and_never_opens_the_microphone() {
+        let (c, w) = drive(&[|_| Event::Toggle { rows: vec![] }]);
+        assert!(matches!(c.state, State::Failed { .. }) && !w.mic);
+    }
+
+    #[test]
+    fn esc_in_the_preview_types_nothing() {
+        let (c, w) = drive(&[OPEN3, |_| Event::Pick(1), QUIET, SAID, |_| Event::Cancel]);
+        assert_eq!(c.state, State::Closed);
+        assert!(w.sent.is_empty());
+    }
+
+    #[test]
+    fn the_shortcut_ends_the_dictation_and_closes_the_list() {
+        let (c, w) = drive(&[OPEN3, |_| Event::Pick(2), OPEN3]);
+        assert!(matches!(c.state, State::Transcribing { .. }) && !w.mic);
+        let (c, _) = drive(&[OPEN3, OPEN3]);
+        assert_eq!(c.state, State::Closed);
+    }
+
+    #[test]
+    fn an_unanswered_list_closes_itself() {
+        let (c, _) = drive(&[OPEN3, TIMEOUT]);
+        assert_eq!(c.state, State::Closed);
+    }
+
+    #[test]
+    fn a_result_from_an_earlier_bubble_is_dropped() {
+        let mut c = Conversation::default();
+        c.step(OPEN3(0));
+        c.step(Event::Pick(1));
+        c.step(QUIET(c.turn));
+        let old = c.turn;
+        c.step(Event::Cancel);
+        c.step(OPEN3(0));
+        c.step(Event::Pick(2));
+        assert!(c.step(Event::Transcribed { turn: old, result: Ok("viejo".into()) }).is_empty());
+        assert!(c.step(Event::TimedOut { turn: old }).is_empty());
+        assert!(matches!(c.state, State::Dictating { .. }));
+    }
+
+    #[test]
+    fn text_that_would_answer_a_permission_prompt_is_never_sent() {
+        for t in ["1", "y", "Sí.", "yes", "No", " 2 "] {
+            let (mut c, mut w) = drive(&[OPEN3, |_| Event::Pick(1), QUIET]);
+            let fx = c.step(Event::Transcribed { turn: c.turn, result: Ok(t.into()) });
+            w.apply(&fx);
+            w.check(&c);
+            assert!(matches!(c.state, State::Failed { .. }), "{t:?} was accepted");
+            let fx = c.step(Event::Confirm);
+            w.apply(&fx);
+            assert!(w.sent.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_text_is_sent_exactly_once_even_if_confirm_and_timeout_race() {
+        let (mut c, mut w) = drive(&[OPEN3, |_| Event::Pick(1), QUIET, SAID]);
+        let turn = c.turn;
+        for e in [Event::Confirm, Event::TimedOut { turn }, Event::Confirm] {
+            let fx = c.step(e);
+            w.apply(&fx);
+        }
+        assert_eq!(w.sent.len(), 1);
+    }
+
+    /// Whatever happens, in whatever order: the microphone is open only while
+    /// dictating, and a closed bubble holds no keys.
+    #[test]
+    fn no_sequence_of_events_leaks_the_microphone_or_the_keys() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..400 {
+            let (mut c, mut w) = (Conversation::default(), World::default());
+            for _ in 0..60 {
+                // Mostly the current turn, sometimes a stale one.
+                let turn = if rnd(5) == 0 { c.turn.saturating_sub(1) } else { c.turn };
+                let e = match rnd(11) {
+                    0 | 1 => Event::Toggle { rows: rows(rnd(5) as usize) },
+                    2 | 3 => Event::Pick(rnd(6) as usize),
+                    4 => Event::Cancel,
+                    5 => Event::Confirm,
+                    6 => Event::MicFailed { turn, message: "x".into() },
+                    7 => Event::SpeechEnded { turn },
+                    8 => Event::NothingSaid { turn },
+                    9 => Event::Transcribed { turn, result: if rnd(3) == 0 { Err("x".into()) } else { Ok("haz push".into()) } },
+                    _ if rnd(2) == 0 => Event::Sent { turn, result: Ok("x".into()) },
+                    _ => Event::TimedOut { turn },
+                };
+                let fx = c.step(e);
+                w.apply(&fx);
+                w.check(&c);
+            }
+        }
+    }
+
+    #[test]
+    fn rows_follow_the_grid_and_leave_out_what_is_not_on_it() {
+        use TerminalState::*;
+        let all = vec![
+            ("c".to_string(), "docs".to_string(), Idle, false),
+            ("a".into(), "api".into(), Working, false),
+            ("m".into(), "minimized".into(), Waiting, true),
+            ("x".into(), "gone".into(), Exited, false),
+            ("z".into(), "new".into(), Idle, false),
+            ("b".into(), "web".into(), Waiting, false),
+        ];
+        let order = ["b", "m", "c", "a", "closed"].map(String::from);
+        let got: Vec<_> = number_rows(&order, all).into_iter().map(|r| (r.number, r.name)).collect();
+        assert_eq!(got, vec![(1, "web".into()), (2, "docs".into()), (3, "api".into()), (4, "new".into())]);
+    }
+
+    #[test]
+    fn before_the_grid_was_ever_shown_rows_go_by_name() {
+        let all = vec![("1".to_string(), "Web".to_string(), TerminalState::Idle, false), ("2".into(), "api".into(), TerminalState::Idle, false)];
+        assert_eq!(number_rows(&[], all).into_iter().map(|r| r.name).collect::<Vec<_>>(), vec!["api", "Web"]);
+    }
+
+    #[test]
+    fn only_nine_digits_exist_but_the_tenth_row_can_still_be_clicked() {
+        assert_eq!(keys(&State::Listing { rows: rows(12) }).digits, 9);
+        assert_eq!(picked(&rows(12), 11).unwrap()[0].id, "t11");
+    }
+
+    #[test]
+    fn names_read_like_the_dictation_panel() {
+        assert_eq!(names(&rows(1)), "term1");
+        assert_eq!(names(&rows(2)), "term1 y term2");
+        assert_eq!(names(&rows(3)), "term1, term2 y term3");
+        assert_eq!(names(&rows(5)), "term1, term2 y 3 más");
+    }
+}

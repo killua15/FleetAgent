@@ -1,0 +1,126 @@
+//! Debug builds only: opens, uses and closes the bubble by delivering to this
+//! process the same Carbon event a real key press would, with `HANGAR_VOICE_SELFTEST`
+//! set to the file to write the outcome to.
+//!
+//! It exists because the first prototype hung the moment a *real* shortcut
+//! arrived, and every check that opened the bubble by calling the function
+//! directly passed. It touches neither the user's keyboard (keys nobody types
+//! stand in) nor the microphone.
+
+use super::conversation::{Row, State};
+use super::settings::VoiceSettings;
+use crate::terminals::TerminalState;
+use std::io::Write;
+use std::sync::Mutex;
+use std::time::Duration;
+use tauri::AppHandle;
+
+const OPEN: &str = "F17";
+static LAST: Mutex<Option<(String, usize)>> = Mutex::new(None);
+
+pub fn active() -> bool {
+    std::env::var_os("HANGAR_VOICE_SELFTEST").is_some()
+}
+
+pub fn stand_in(key: &str) -> &'static str {
+    match key {
+        "Digit1" => "F13",
+        "Digit2" => "F14",
+        "Digit3" => "F15",
+        "Digit0" => "F19",
+        "Enter" => "F18",
+        _ => "F16", // Escape
+    }
+}
+
+pub fn rows() -> Vec<Row> {
+    (1..=3).map(|n| Row { number: n, id: format!("selftest-{n}"), name: format!("panel {n}"), state: TerminalState::Waiting }).collect()
+}
+
+pub fn settings(want: bool, ready: Result<(), String>, mut s: VoiceSettings) -> (bool, Result<(), String>, VoiceSettings) {
+    if !active() {
+        return (want, ready, s);
+    }
+    s.bubble_shortcut = OPEN.to_string();
+    (true, Ok(()), s)
+}
+
+pub fn note(state: &State, held: usize) {
+    if active() {
+        let name = format!("{state:?}").split([' ', '{']).next().unwrap_or_default().to_string();
+        if let Ok(mut last) = LAST.lock() {
+            *last = Some((name, held));
+        }
+    }
+}
+
+fn press(key: &str) {
+    #[repr(C)]
+    struct HotKeyId {
+        signature: u32,
+        id: u32,
+    }
+    #[link(name = "Carbon", kind = "framework")]
+    extern "C" {
+        fn CreateEvent(allocator: *const u8, class: u32, kind: u32, when: f64, attributes: u32, out: *mut *mut u8) -> i32;
+        fn SetEventParameter(event: *mut u8, name: u32, kind: u32, size: usize, data: *const HotKeyId) -> i32;
+        fn SendEventToEventTarget(event: *mut u8, target: *mut u8) -> i32;
+        fn GetApplicationEventTarget() -> *mut u8;
+        fn ReleaseEvent(event: *mut u8);
+    }
+    let Ok(shortcut) = key.parse::<tauri_plugin_global_shortcut::Shortcut>() else { return };
+    let code = |s: &[u8; 4]| u32::from_be_bytes(*s);
+    let id = HotKeyId { signature: code(b"htrs"), id: shortcut.id() };
+    // SAFETY: plain Carbon calls on the main thread; `id` outlives them all.
+    unsafe {
+        let mut event = std::ptr::null_mut();
+        if CreateEvent(std::ptr::null(), code(b"keyb"), 5, 0.0, 0, &mut event) == 0 {
+            SetEventParameter(event, code(b"----"), code(b"hkid"), std::mem::size_of::<HotKeyId>(), &id);
+            SendEventToEventTarget(event, GetApplicationEventTarget());
+            ReleaseEvent(event);
+        }
+    }
+}
+
+pub fn start(app: &AppHandle) {
+    let Some(path) = std::env::var_os("HANGAR_VOICE_SELFTEST") else { return };
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let say = |line: String| {
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                let _ = writeln!(f, "{line}");
+            }
+        };
+        std::thread::sleep(Duration::from_secs(5));
+        // key, state it must lead to, keys it must hold then
+        let steps = [
+            (OPEN, "Listing", 5),
+            ("F16", "Closed", 0),
+            (OPEN, "Listing", 5),
+            ("F14", "Failed", 1), // the microphone stays closed on purpose
+            ("F16", "Closed", 0),
+            (OPEN, "Listing", 5),
+            (OPEN, "Closed", 0),
+        ];
+        let mut ok = true;
+        for (key, state, keys) in steps {
+            if app.run_on_main_thread(move || press(key)).is_err() {
+                ok = false;
+            }
+            std::thread::sleep(Duration::from_millis(1500));
+            let visible = super::bubble::is_visible(&app);
+            let last = LAST.lock().ok().and_then(|l| l.clone());
+            let good = last == Some((state.to_string(), keys)) && visible == Ok(state != "Closed");
+            ok &= good;
+            say(format!("{} {key}: {last:?} visible={visible:?} page={:?}", if good { "ok " } else { "BAD" }, super::page_height()));
+        }
+        // Left open: it has to close by itself.
+        let _ = app.run_on_main_thread(|| press(OPEN));
+        std::thread::sleep(Duration::from_millis(super::conversation::LIST_MS + 1500));
+        let last = LAST.lock().ok().and_then(|l| l.clone());
+        let good = last == Some(("Closed".to_string(), 0)) && super::bubble::is_visible(&app) == Ok(false);
+        say(format!("{} unanswered list closed itself: {last:?}", if good { "ok " } else { "BAD" }));
+        say(if ok && good { "SELFTEST PASSED" } else { "SELFTEST FAILED" }.to_string());
+        app.exit(0);
+    });
+}

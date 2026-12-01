@@ -2344,6 +2344,20 @@ pub(crate) fn tray_rows<R: Runtime>(app: &AppHandle<R>) -> Vec<(String, String, 
     rows
 }
 
+/// Every terminal with what the voice bubble needs to number it: id, name,
+/// state and whether it is folded into the rail. In no particular order.
+#[cfg(target_os = "macos")]
+pub(crate) fn grid_rows<R: Runtime>(app: &AppHandle<R>) -> Vec<(String, String, TerminalState, bool)> {
+    let Some(registry) = app.try_state::<TerminalRegistry>() else { return Vec::new() };
+    let Ok(map) = registry.0.lock() else { return Vec::new() };
+    map.values()
+        .map(|h| {
+            let state = h.activity.lock().map(|a| a.state).unwrap_or(TerminalState::Idle);
+            (h.info.id.clone(), h.info.display_name.clone().unwrap_or_else(|| h.info.title.clone()), state, h.info.minimized)
+        })
+        .collect()
+}
+
 /// Ages `Working` into `Waiting` once a terminal has been quiet long enough,
 /// and tells the user when it happens.
 ///

@@ -15,6 +15,16 @@ export default defineConfig(async () => ({
     },
   },
 
+  build: {
+    rollupOptions: {
+      // The main window and the voice bubble, each with its own page.
+      input: {
+        main: fileURLToPath(new URL("./index.html", import.meta.url)),
+        voice: fileURLToPath(new URL("./voice.html", import.meta.url)),
+      },
+    },
+  },
+
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
   // 1. prevent Vite from obscuring rust errors
