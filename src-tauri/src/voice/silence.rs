@@ -3,9 +3,11 @@
 /// Readings arrive every ~50 ms (`capture::LEVEL_EVERY`).
 const QUIET_READINGS: u32 = 30; // 1.5 s
 const GIVE_UP_READINGS: u32 = 160; // 8 s
-/// Consecutive loud readings that count as speech, so a click or a key press
-/// doesn't start the countdown to silence.
+/// Loud readings, out of the last ten, that count as speech. One alone is a
+/// click or a key press. They needn't be consecutive: each reading is a 10 ms
+/// glimpse every 50, and from two metres away syllables fall between them.
 const ONSET_READINGS: u32 = 3;
+const ONSET_WINDOW: u32 = 0x3ff;
 /// Speech is at least this loud and this far above the room.
 const MIN_LEVEL: f32 = 0.008;
 const ABOVE_ROOM: f32 = 2.5;
@@ -22,6 +24,7 @@ pub enum Verdict {
 #[derive(Debug)]
 pub struct Silence {
     room: f32,
+    /// The last readings, newest in the lowest bit: 1 is loud.
     loud: u32,
     quiet: u32,
     heard: bool,
@@ -44,13 +47,13 @@ impl Silence {
         let level = if level.is_finite() { level.max(0.0) } else { 0.0 };
         self.total += 1;
         if level > (self.room * ABOVE_ROOM).max(MIN_LEVEL) {
-            self.loud += 1;
+            self.loud = ((self.loud << 1) | 1) & ONSET_WINDOW;
             self.quiet = 0;
-            if self.loud >= ONSET_READINGS {
+            if self.loud.count_ones() >= ONSET_READINGS {
                 self.heard = true;
             }
         } else {
-            self.loud = 0;
+            self.loud = (self.loud << 1) & ONSET_WINDOW;
             self.quiet += 1;
             // The room is learnt only from what isn't speech.
             self.room += (level - self.room) * 0.1;
@@ -115,6 +118,12 @@ mod tests {
     fn a_key_press_is_not_speech() {
         let clicks = (0..400).map(|i| if i % 40 == 0 { 0.2 } else { 0.002 });
         assert_eq!(run(clicks).0, Verdict::NothingSaid);
+    }
+
+    #[test]
+    fn a_short_phrase_heard_in_glimpses_counts() {
+        let far = [0.002, 0.02, 0.003, 0.018, 0.004, 0.002, 0.025, 0.003].into_iter();
+        assert_eq!(run(far.chain(std::iter::repeat_n(0.002, 60))).0, Verdict::Finished);
     }
 
     #[test]
