@@ -100,6 +100,8 @@ pub fn run() {
     // exits before anything else starts. See Cargo.toml for why not on macOS.
     #[cfg(not(target_os = "macos"))]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| tray::show_main(app)));
+    #[cfg(target_os = "macos")]
+    let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
     builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -173,6 +175,13 @@ pub fn run() {
             // After everything it reads (terminals, notifications, task cache)
             // is managed.
             tray::init(&app.handle());
+            // After the tray: the bubble hangs from its icon.
+            #[cfg(target_os = "macos")]
+            {
+                voice::assistant::init(app.handle());
+                #[cfg(debug_assertions)]
+                voice::selftest::start(app.handle());
+            }
             let tray_handle = app.handle().clone();
             heartbeat("tray", move || {
                 std::thread::sleep(tray::TICK);
@@ -630,6 +639,13 @@ pub fn run() {
             voice::voice_stop,
             voice::voice_cancel,
             voice::voice_status,
+            voice::voice_bubble_status,
+            voice::voice_publish_grid,
+            voice::voice_bubble_resize,
+            voice::voice_bubble_view,
+            voice::voice_bubble_pick,
+            voice::voice_bubble_cancel,
+            voice::voice_bubble_confirm,
             voice::settings::get_voice_settings,
             voice::settings::set_voice_settings,
             bridge::session::get_default_terminal_mode,
@@ -671,6 +687,13 @@ pub fn run() {
                 if window.label() == "main" && tray::hides_on_close(window.app_handle()) {
                     api.prevent_close();
                     let _ = window.hide();
+                } else if window.label() == "main" {
+                    // The voice bubble is a window too, and hidden: without
+                    // this the app would live on with nothing on screen.
+                    #[cfg(target_os = "macos")]
+                    if voice::bubble::exists(window.app_handle()) {
+                        window.app_handle().exit(0);
+                    }
                 }
             }
         })
@@ -687,8 +710,13 @@ pub fn run() {
             }
             // Clicking the Dock icon while the window is hidden in the menu bar.
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { has_visible_windows: false, .. } = event {
-                tray::show_main(app_handle);
+            if let tauri::RunEvent::Reopen { has_visible_windows, .. } = event {
+                // The voice bubble counts as a visible window, so macOS's word
+                // alone isn't enough to know the main one is out.
+                let main_out = app_handle.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false));
+                if !has_visible_windows || !main_out {
+                    tray::show_main(app_handle);
+                }
             }
         });
 }

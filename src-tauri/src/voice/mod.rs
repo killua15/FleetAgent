@@ -6,10 +6,24 @@
 //! and which ones the user marked. It types through the same `write_terminal`
 //! the keyboard uses.
 
+#[cfg(target_os = "macos")]
+pub mod assistant;
+#[cfg(target_os = "macos")]
+pub mod bubble;
 pub mod capture;
+// The bubble is macOS only; its rules are tested everywhere.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub mod conversation;
 pub mod engine;
+#[cfg(target_os = "macos")]
+pub mod hotkeys;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod postprocess;
+#[cfg(all(target_os = "macos", debug_assertions))]
+pub mod selftest;
 pub mod settings;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub mod silence;
 pub mod wav;
 
 use crate::blocking::run_blocking;
@@ -23,8 +37,18 @@ use tauri::{AppHandle, Emitter, Manager};
 /// Clips shorter than this are a mis-tap, not speech.
 const MIN_SECONDS: f32 = 0.3;
 
+/// Who is using the microphone. Each side only ever stops its own recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owner {
+    /// ⌥Space, the panel in the main window.
+    Panel,
+    /// The menu-bar bubble.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Bubble,
+}
+
 pub struct VoiceState {
-    recording: Mutex<Option<capture::Recording>>,
+    recording: Mutex<Option<(Owner, capture::Recording)>>,
     pub engine: engine::Engine,
 }
 
@@ -37,9 +61,39 @@ impl VoiceState {
         self.recording.lock().map(|r| r.is_some()).unwrap_or(false)
     }
 
+    /// Opens the microphone for `owner`, unless the other side has it.
+    pub fn record(&self, owner: Owner, open: impl FnOnce() -> Result<capture::Recording, String>) -> Result<(), String> {
+        let mut slot = self.recording.lock().map_err(|_| "voice state lock poisoned".to_string())?;
+        if let Some((current, _)) = slot.as_ref() {
+            if *current != owner {
+                return Err(match current {
+                    Owner::Panel => "El panel de dictado está usando el micrófono.",
+                    Owner::Bubble => "La burbuja de voz está usando el micrófono.",
+                }
+                .to_string());
+            }
+        }
+        // A recording its owner no longer knows about — a reload while
+        // talking — would otherwise refuse every start until restart.
+        if let Some((_, stale)) = slot.take() {
+            let _ = stale.finish();
+        }
+        *slot = Some((owner, open()?));
+        Ok(())
+    }
+
+    /// The recording in progress, if it is `owner`'s.
+    pub fn take(&self, owner: Owner) -> Option<capture::Recording> {
+        let mut slot = self.recording.lock().ok()?;
+        if slot.as_ref().is_some_and(|(current, _)| *current == owner) {
+            return slot.take().map(|(_, recording)| recording);
+        }
+        None
+    }
+
     /// Drops any recording in progress and stops the server.
     pub fn shutdown(&self) {
-        if let Some(recording) = self.recording.lock().ok().and_then(|mut r| r.take()) {
+        if let Some((_, recording)) = self.recording.lock().ok().and_then(|mut r| r.take()) {
             let _ = recording.finish();
         }
         self.engine.shutdown();
@@ -66,6 +120,26 @@ pub struct VoiceStatus {
     pub vad_found: bool,
 }
 
+/// What was said, ready to type. Shared by the panel and the bubble.
+fn transcribe(app: &AppHandle, captured: capture::Captured) -> Result<Dictation, String> {
+    let seconds = captured.seconds();
+    if seconds < MIN_SECONDS {
+        return Ok(Dictation { text: String::new(), seconds, transcribe_ms: 0 });
+    }
+    if captured.peak() == 0.0 {
+        return Err(
+            "the microphone delivered pure silence — Hangar probably has no microphone permission (System Settings → Privacy & Security → Microphone)"
+                .to_string(),
+        );
+    }
+
+    let settings = settings::read(&app.state::<DbConnection>());
+    let wav = wav::encode_pcm16_mono(&captured.samples, captured.sample_rate);
+    let started = Instant::now();
+    let raw = app.state::<VoiceState>().engine.transcribe(wav, &settings)?;
+    Ok(Dictation { text: postprocess::clean(&raw), seconds, transcribe_ms: started.elapsed().as_millis() as u64 })
+}
+
 /// Starts recording from the default microphone. Also warms the whisper server
 /// in the background, so the model loads while the user is still talking.
 #[tauri::command]
@@ -79,19 +153,12 @@ pub async fn voice_start(app: AppHandle) -> Result<(), String> {
         // only once you've finished speaking wastes the sentence.
         engine::preflight(&settings)?;
 
-        let state = app.state::<VoiceState>();
-        let mut slot = state.recording.lock().map_err(|_| "voice state lock poisoned".to_string())?;
-        // A recording the frontend no longer knows about — a reload while
-        // talking — would otherwise refuse every start until restart. Only
-        // the frontend calls this, so whatever is here is orphaned.
-        if let Some(stale) = slot.take() {
-            let _ = stale.finish();
-        }
         let level_app = app.clone();
-        *slot = Some(capture::start(move |level| {
-            let _ = level_app.emit("voice-level", level);
-        })?);
-        drop(slot);
+        app.state::<VoiceState>().record(Owner::Panel, move || {
+            capture::start(move |level| {
+                let _ = level_app.emit("voice-level", level);
+            })
+        })?;
 
         let warm_app = app.clone();
         std::thread::spawn(move || {
@@ -108,25 +175,8 @@ pub async fn voice_start(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub async fn voice_stop(app: AppHandle) -> Result<Dictation, String> {
     run_blocking(move || {
-        let state = app.state::<VoiceState>();
-        let recording = state.recording.lock().map_err(|_| "voice state lock poisoned".to_string())?.take().ok_or("not recording")?;
-        let captured = recording.finish()?;
-        let seconds = captured.seconds();
-        if seconds < MIN_SECONDS {
-            return Ok(Dictation { text: String::new(), seconds, transcribe_ms: 0 });
-        }
-        if captured.peak() == 0.0 {
-            return Err(
-                "the microphone delivered pure silence — Hangar probably has no microphone permission (System Settings → Privacy & Security → Microphone)"
-                    .to_string(),
-            );
-        }
-
-        let settings = settings::read(&app.state::<DbConnection>());
-        let wav = wav::encode_pcm16_mono(&captured.samples, captured.sample_rate);
-        let started = Instant::now();
-        let raw = state.engine.transcribe(wav, &settings)?;
-        Ok(Dictation { text: postprocess::clean(&raw), seconds, transcribe_ms: started.elapsed().as_millis() as u64 })
+        let recording = app.state::<VoiceState>().take(Owner::Panel).ok_or("not recording")?;
+        transcribe(&app, recording.finish()?)
     })
     .await?
 }
@@ -135,8 +185,7 @@ pub async fn voice_stop(app: AppHandle) -> Result<Dictation, String> {
 #[tauri::command]
 pub async fn voice_cancel(app: AppHandle) -> Result<(), String> {
     run_blocking(move || {
-        let state = app.state::<VoiceState>();
-        let recording = state.recording.lock().ok().and_then(|mut r| r.take());
+        let recording = app.state::<VoiceState>().take(Owner::Panel);
         if let Some(recording) = recording {
             let _ = recording.finish();
         }
@@ -148,6 +197,9 @@ pub async fn voice_cancel(app: AppHandle) -> Result<(), String> {
 /// place. No process is spawned.
 #[tauri::command]
 pub async fn voice_status(app: AppHandle) -> Result<VoiceStatus, String> {
+    // "Check again" is also how the bubble learns whisper was just installed.
+    #[cfg(target_os = "macos")]
+    assistant::send(&app, assistant::Msg::Reload);
     run_blocking(move || {
         let settings = settings::read(&app.state::<DbConnection>());
         let state = app.state::<VoiceState>();
@@ -161,3 +213,108 @@ pub async fn voice_status(app: AppHandle) -> Result<VoiceStatus, String> {
     })
     .await
 }
+
+/// Whether the menu-bar bubble can be opened, for the settings screen.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BubbleStatus {
+    pub supported: bool,
+    pub registered: bool,
+    pub error: Option<String>,
+}
+
+#[tauri::command]
+pub fn voice_bubble_status(app: AppHandle) -> BubbleStatus {
+    #[cfg(target_os = "macos")]
+    {
+        let s = assistant::shortcut(&app);
+        BubbleStatus { supported: true, registered: s.registered, error: s.error }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        BubbleStatus { supported: false, registered: false, error: None }
+    }
+}
+
+/// The terminals on the central grid, in order. Numbers follow it.
+#[tauri::command]
+pub fn voice_publish_grid(app: AppHandle, ids: Vec<String>) {
+    #[cfg(target_os = "macos")]
+    assistant::set_order(&app, ids);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, ids);
+}
+
+#[cfg(target_os = "macos")]
+static PAGE_HEIGHT: Mutex<Option<f64>> = Mutex::new(None);
+
+/// The last height the bubble's page asked for: proof that it is alive.
+#[cfg(all(target_os = "macos", debug_assertions))]
+pub fn page_height() -> Option<f64> {
+    PAGE_HEIGHT.lock().ok().and_then(|h| *h)
+}
+
+/// The page is as tall as this now. Async, so it never waits on the main
+/// thread from the main thread.
+#[tauri::command]
+pub async fn voice_bubble_resize(app: AppHandle, height: f64) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(mut h) = PAGE_HEIGHT.lock() {
+            *h = Some(height);
+        }
+        run_blocking(move || bubble::resize(&app, height)).await?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, height);
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod bubble_commands {
+    use super::assistant::{self, Msg, View};
+    use super::conversation::Event;
+    use tauri::AppHandle;
+
+    /// What to draw, for a page that has just loaded and missed the event.
+    #[tauri::command]
+    pub fn voice_bubble_view(app: AppHandle) -> View {
+        assistant::view(&app)
+    }
+
+    #[tauri::command]
+    pub fn voice_bubble_pick(app: AppHandle, number: usize) {
+        assistant::send(&app, Msg::Event(Event::Pick(number)));
+    }
+
+    #[tauri::command]
+    pub fn voice_bubble_cancel(app: AppHandle) {
+        assistant::send(&app, Msg::Event(Event::Cancel));
+    }
+
+    #[tauri::command]
+    pub fn voice_bubble_confirm(app: AppHandle) {
+        assistant::send(&app, Msg::Event(Event::Confirm));
+    }
+}
+
+/// Same names on every platform, so the command list in `lib.rs` is one.
+#[cfg(not(target_os = "macos"))]
+mod bubble_commands {
+    #[tauri::command]
+    pub fn voice_bubble_view() -> serde_json::Value {
+        serde_json::json!({ "phase": "closed" })
+    }
+    #[tauri::command]
+    pub fn voice_bubble_pick(number: usize) {
+        let _ = number;
+    }
+    #[tauri::command]
+    pub fn voice_bubble_cancel() {}
+    #[tauri::command]
+    pub fn voice_bubble_confirm() {}
+}
+pub use bubble_commands::*;

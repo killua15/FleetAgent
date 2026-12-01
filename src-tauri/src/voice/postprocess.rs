@@ -89,6 +89,22 @@ fn looks_like_tag(inner: &str) -> bool {
     words > 0 && words <= 2
 }
 
+/// One line of printable text: the last guard before raw bytes reach a PTY,
+/// where a stray `\r` submits and an `\x1b` starts an escape sequence. The same
+/// rule as `sanitizeForPty` in `src/voice/targets.ts`.
+pub fn for_pty(text: &str) -> String {
+    text.chars().map(|c| if c.is_ascii_control() { ' ' } else { c }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether this text, followed by Enter, could answer a permission prompt:
+/// agents ask "1. Yes 2. No", and hands-free there may be nobody reading it.
+pub fn answers_a_prompt(text: &str) -> bool {
+    let n = normalised(text).replace('.', "");
+    n.chars().count() <= 1
+        || n.chars().all(|c| c.is_ascii_digit())
+        || matches!(n.as_str(), "sí" | "si" | "no" | "yes" | "ok" | "okay" | "vale" | "sim" | "não" | "nao" | "uno" | "dos" | "tres" | "one" | "two" | "three" | "um" | "dois" | "três")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,5 +146,23 @@ mod tests {
     #[test]
     fn long_parentheticals_are_speech_not_tags() {
         assert_eq!(clean("crea la rama (desde dev, no desde main)"), "crea la rama (desde dev, no desde main)");
+    }
+
+    #[test]
+    fn nothing_that_submits_or_escapes_reaches_a_pty() {
+        assert_eq!(for_pty("a\rb\nc"), "a b c");
+        assert_eq!(for_pty("\u{1b}[31mrojo\u{7f}"), "[31mrojo");
+        assert_eq!(for_pty("  revisa   el log  "), "revisa el log");
+        assert_eq!(for_pty("\r\n\t"), "");
+    }
+
+    #[test]
+    fn bare_answers_are_recognised_and_instructions_are_not() {
+        for t in ["1", "y", "¡Sí!", "Yes.", "no", "2.", "12", "Tres", "", " . "] {
+            assert!(answers_a_prompt(t), "{t:?}");
+        }
+        for t in ["no toques ese archivo", "sí, corre los tests", "haz push", "versión 3", "dos commits"] {
+            assert!(!answers_a_prompt(t), "{t:?}");
+        }
     }
 }

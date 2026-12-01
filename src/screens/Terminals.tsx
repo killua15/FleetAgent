@@ -505,6 +505,11 @@ export function Terminals() {
   // Hidden terminals no longer need their own list: the sidebar shows every
   // terminal and marks which ones have a panel on screen.
   const panels = terminals.filter((t) => !collapsed[t.id]);
+  // The voice bubble numbers the panels the way they are laid out here.
+  const gridIds = panels.map((t) => t.id).join(' ');
+  useEffect(() => {
+    invoke('voice_publish_grid', { ids: gridIds ? gridIds.split(' ') : [] }).catch(() => {});
+  }, [gridIds]);
   const effectiveGridColumns = gridColumns === 'auto' ? autoGridColumns(panels.length) : gridColumns;
 
   // What the pickers offer. The sidebar still gets every project: a terminal
@@ -781,6 +786,7 @@ export function Terminals() {
                   className={`${focusedId === t.id ? styles.cardFocused : styles.card}${voice.enabled && voice.marked.has(t.id) ? ` ${styles.cardVoiceTarget}` : ''}`}
                 >
                   <div className={styles.cardHeader}>
+                    {voice.numbers.has(t.id) && <span className={styles.voiceNumber}>{voice.numbers.get(t.id)}</span>}
                     <span className={styles.kindBadge} style={{ background: t.kind === 'session' ? 'var(--tealD)' : 'var(--accD)', color: t.kind === 'session' ? 'var(--teal)' : 'var(--acc)' }}>
                       {t.kind === 'session' ? '⑃' : '▣'}
                     </span>

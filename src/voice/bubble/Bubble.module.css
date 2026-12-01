@@ -1,0 +1,249 @@
+/* The voice bubble. The window behind it is transparent and exactly this size,
+   so nothing here may draw outside `.root`. */
+
+:global(html),
+:global(body) {
+  background: transparent !important;
+  overflow: hidden;
+}
+
+:global(#root) {
+  height: auto !important;
+}
+
+.root {
+  padding: 6px 10px 18px;
+  user-select: none;
+}
+
+.bubble {
+  --tone: var(--acc);
+  --tone2: var(--teal);
+
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 520px;
+  padding: 12px 14px 14px;
+  border: 1px solid transparent;
+  border-radius: var(--r-lg);
+  background:
+    linear-gradient(var(--overlay), var(--overlay)) padding-box,
+    linear-gradient(120deg, var(--tone), var(--overlay-line) 35%, var(--overlay-line) 65%, var(--tone2)) border-box;
+  /* Short on purpose: it has to fit in the root's padding. */
+  box-shadow: 0 6px 14px rgba(0, 0, 0, 0.35);
+  color: var(--txt);
+  font-family: var(--font-ui);
+  font-size: var(--fs-sm);
+  animation: bubble-in var(--dur) var(--ease);
+}
+
+.bubble[data-phase='failed'] {
+  --tone: var(--red);
+  --tone2: var(--red);
+}
+
+.bubble[data-phase='done'] {
+  --tone: var(--grn);
+  --tone2: var(--grn);
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex: none;
+}
+
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--tone);
+  box-shadow: 0 0 10px var(--tone);
+  flex: none;
+}
+
+.bubble[data-phase='dictating'] .dot {
+  background: var(--red);
+  box-shadow: 0 0 10px var(--red);
+  animation: bubble-dot 1.2s ease-in-out infinite;
+}
+
+.title {
+  font: 600 var(--fs-2xs) var(--font-mono);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--mut);
+}
+
+.spacer {
+  flex: 1;
+}
+
+.waveBox {
+  flex: 0 1 40px;
+  min-height: 28px;
+  margin: 0 -14px;
+}
+
+.bubble[data-phase='dictating'] .waveBox {
+  flex-basis: 96px;
+}
+
+.rows {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  text-align: left;
+}
+
+.row:hover {
+  background: var(--card-2);
+}
+
+.number {
+  flex: none;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 5px;
+  box-sizing: border-box;
+  display: grid;
+  place-items: center;
+  border-radius: 7px;
+  background: var(--accD);
+  color: var(--acc);
+  font: 700 var(--fs-xs) var(--font-mono);
+}
+
+.name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.state {
+  flex: none;
+  font-size: var(--fs-2xs);
+  color: var(--dim);
+}
+
+.state[data-state='waiting'] {
+  color: var(--amber);
+}
+
+.state[data-state='working'] {
+  color: var(--teal);
+}
+
+.foot {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  flex: none;
+  font-size: var(--fs-2xs);
+  color: var(--dim);
+}
+
+.link {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+}
+
+.link:hover {
+  color: var(--txt);
+}
+
+.target {
+  flex: none;
+  align-self: center;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-xs);
+  color: var(--tone);
+}
+
+.text {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 220px;
+  overflow-y: auto;
+  font-size: var(--fs-md);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.actions {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  flex: none;
+}
+
+.bubble kbd {
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  opacity: 0.75;
+}
+
+.countdown {
+  flex: none;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--well);
+  overflow: hidden;
+}
+
+.countdownFill {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, var(--acc), var(--teal));
+  animation: bubble-drain linear forwards;
+}
+
+@keyframes bubble-drain {
+  to {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes bubble-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+}
+
+@keyframes bubble-dot {
+  50% {
+    opacity: 0.4;
+  }
+}

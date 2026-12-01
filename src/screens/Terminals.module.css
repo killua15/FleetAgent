@@ -889,6 +889,21 @@
   outline-offset: 2px;
 }
 
+/* The number the voice bubble gave this panel, while its list is open. */
+.voiceNumber {
+  flex: none;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 5px;
+  box-sizing: border-box;
+  display: grid;
+  place-items: center;
+  border-radius: 7px;
+  background: var(--acc);
+  color: var(--acc-ink);
+  font: 700 var(--fs-xs) var(--font-mono);
+}
+
 /* One control for the sidebar, in one place, that never moves.
    The previous design had two — a chevron inside the sidebar to close it and a
    strip at the window edge to reopen it — so the control you needed depended on

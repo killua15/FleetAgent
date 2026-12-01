@@ -37,6 +37,12 @@ function systemPrefersDark(): boolean {
   return window.matchMedia('(prefers-color-scheme: dark)').matches;
 }
 
+/** The theme in effect, for a page that isn't under the provider. */
+export function resolveStoredTheme(): ResolvedTheme {
+  const theme = readStoredTheme();
+  return theme === 'system' ? (systemPrefersDark() ? 'dark' : 'light') : theme;
+}
+
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const [theme, setThemeState] = useState<Theme>(readStoredTheme);
   const [systemDark, setSystemDark] = useState(systemPrefersDark);

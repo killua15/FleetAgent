@@ -41,7 +41,14 @@ pub struct VoiceSettings {
     /// Passed to whisper as its initial prompt: names and jargon it should
     /// prefer spelling this way ("Hangar, worktree, commit, Tauri").
     pub vocabulary: String,
+    /// The menu-bar bubble and its global shortcut (macOS).
+    pub bubble_enabled: bool,
+    /// In the plugin's spelling: `Control+Alt+KeyH`.
+    pub bubble_shortcut: String,
 }
+
+/// Not ⌃⌥Space: macOS uses it to switch keyboard layouts.
+const DEFAULT_BUBBLE_SHORTCUT: &str = "Control+Alt+KeyH";
 
 impl Default for VoiceSettings {
     fn default() -> Self {
@@ -53,6 +60,8 @@ impl Default for VoiceSettings {
             send_mode: SendMode::Countdown,
             countdown_ms: 1500,
             vocabulary: "Hangar, Claude, commit, push, pull request, branch, worktree, merge, rebase, deploy, Tauri, Rust, React, TypeScript".to_string(),
+            bubble_enabled: true,
+            bubble_shortcut: DEFAULT_BUBBLE_SHORTCUT.to_string(),
         }
     }
 }
@@ -79,6 +88,10 @@ impl VoiceSettings {
         self.vad_model_path = self.vad_model_path.trim().to_string();
         self.countdown_ms = self.countdown_ms.clamp(300, 10_000);
         self.vocabulary = self.vocabulary.trim().to_string();
+        self.bubble_shortcut = self.bubble_shortcut.trim().to_string();
+        if self.bubble_shortcut.is_empty() {
+            self.bubble_shortcut = DEFAULT_BUBBLE_SHORTCUT.to_string();
+        }
         self
     }
 }
@@ -104,7 +117,7 @@ pub fn get_voice_settings(db: tauri::State<DbConnection>) -> VoiceSettings {
 }
 
 #[tauri::command]
-pub fn set_voice_settings(db: tauri::State<DbConnection>, settings: VoiceSettings) -> Result<VoiceSettings, String> {
+pub fn set_voice_settings(app: tauri::AppHandle, db: tauri::State<DbConnection>, settings: VoiceSettings) -> Result<VoiceSettings, String> {
     let json = serde_json::to_string(&settings.sanitised()).map_err(|e| e.to_string())?;
     {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
@@ -114,6 +127,10 @@ pub fn set_voice_settings(db: tauri::State<DbConnection>, settings: VoiceSetting
         )
         .map_err(|e| e.to_string())?;
     }
+    #[cfg(target_os = "macos")]
+    super::assistant::send(&app, super::assistant::Msg::Reload);
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
     Ok(read(&db))
 }
 

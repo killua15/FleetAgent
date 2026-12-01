@@ -89,6 +89,13 @@ tauri-plugin-single-instance = "2"
 # See `credential_vault::secrets_survive_the_process` for the guard.
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
+# The voice bubble (`voice::bubble`, `voice::hotkeys`). Pinned: 2.4 needs a
+# newer Tauri than this app is on.
+tauri-plugin-global-shortcut = "=2.3.2"
+# An NSPanel, the only kind of window that shows over a full-screen app.
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSColor", "NSGraphics", "NSPanel", "NSResponder", "NSScreen", "NSView", "NSWindow"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }

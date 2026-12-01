@@ -1,13 +1,15 @@
 /** Settings → Voz: whether dictation can run on this Mac, and how it behaves. */
 
 import { useEffect, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import { invoke } from '../lib/invoke';
 import { toastError } from '../components/ErrorOverlay';
 import { Button } from '../components/ui/button';
 import { Checkbox } from '../components/ui/checkbox';
 import { Input } from '../components/ui/input';
 import { Textarea } from '../components/ui/textarea';
-import type { VoiceSendMode, VoiceSettings, VoiceStatus } from '../types/voice';
+import type { BubbleStatus, VoiceSendMode, VoiceSettings, VoiceStatus } from '../types/voice';
+import { shortcutFromEvent, shortcutLabel } from './bubble/view';
 import { publishEnabled } from './voiceStore';
 import styles from '../screens/GeneralSettings.module.css';
 
@@ -27,6 +29,7 @@ const SEND_MODES: { id: VoiceSendMode; label: string; blurb: string }[] = [
 export function VoiceSettingsPanel() {
   const [settings, setSettings] = useState<VoiceSettings | null>(null);
   const [status, setStatus] = useState<VoiceStatus | null>(null);
+  const [bubble, setBubble] = useState<BubbleStatus | null>(null);
   const [checking, setChecking] = useState(false);
 
   const refreshStatus = () => {
@@ -42,6 +45,17 @@ export function VoiceSettingsPanel() {
       .then(setSettings)
       .catch((e) => toastError(String(e)));
     refreshStatus();
+    const refreshBubble = () => {
+      invoke<BubbleStatus>('voice_bubble_status')
+        .then(setBubble)
+        .catch(() => {});
+    };
+    refreshBubble();
+    // The shortcut is registered in the background, after the setting is saved.
+    const off = listen('voice-bubble-shortcut', refreshBubble);
+    return () => {
+      off.then((f) => f());
+    };
   }, []);
 
   const save = async (patch: Partial<VoiceSettings>) => {
@@ -79,6 +93,35 @@ export function VoiceSettingsPanel() {
           </label>
         </div>
       </section>
+
+      {bubble?.supported && (
+        <section className={styles.section}>
+          <span className={styles.sectionLabel}>BURBUJA EN LA BARRA DE MENÚS</span>
+          <span className={styles.hint}>
+            Pulsa <strong>{shortcutLabel(settings.bubbleShortcut)}</strong> desde cualquier app, también a pantalla completa: salen las
+            terminales del layout central numeradas. Elige con 1–9, 0 para todas o un clic, y habla. Al callarte se transcribe y tienes 3
+            segundos para cancelar. El micrófono solo se abre al elegir (o al pulsar el atajo, si
+            solo hay una terminal).
+          </span>
+          <div className={styles.notifList}>
+            <label className={styles.notifRow}>
+              <Checkbox checked={settings.bubbleEnabled} onCheckedChange={(v) => save({ bubbleEnabled: v === true })} />
+              <span className={styles.notifInfo}>
+                <span className={styles.notifLabel}>Activar el atajo global</span>
+                <span className={styles.notifDescription}>Mientras la burbuja está abierta, Esc y los números que enseña van a ella.</span>
+              </span>
+            </label>
+            <ShortcutField value={settings.bubbleShortcut} onSave={(bubbleShortcut) => save({ bubbleShortcut })} />
+            {settings.enabled && settings.bubbleEnabled && (
+              <StatusLine
+                ok={bubble.registered}
+                label="Atajo"
+                detail={bubble.registered ? `${shortcutLabel(settings.bubbleShortcut)} está activo` : (bubble.error ?? 'todavía no está activo')}
+              />
+            )}
+          </div>
+        </section>
+      )}
 
       <section className={styles.section}>
         <span className={styles.sectionLabel}>ESTADO</span>
@@ -162,6 +205,35 @@ function StatusLine({ ok, warnOnly, label, detail }: { ok: boolean; warnOnly?: b
         <span className={styles.notifLabel}>{label}</span>
         <span className={styles.notifDescription}>{detail}</span>
       </span>
+    </div>
+  );
+}
+
+/** Click, press the combination, done. Esc leaves it as it was. */
+function ShortcutField({ value, onSave }: { value: string; onSave: (v: string) => void }) {
+  const [listening, setListening] = useState(false);
+  useEffect(() => {
+    if (!listening) return;
+    // Capture phase: the combination must not also trigger what it does today.
+    const onKey = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.code === 'Escape') return setListening(false);
+      const next = shortcutFromEvent(e);
+      if (!next) return;
+      setListening(false);
+      if (next !== value) onSave(next);
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [listening, value, onSave]);
+  return (
+    <div className={styles.notifRow} style={{ cursor: 'default', alignItems: 'center' }}>
+      <span className={styles.notifLabel}>Atajo</span>
+      <span style={{ flex: 1 }} />
+      <Button size="sm" variant="outline" aria-pressed={listening} onClick={() => setListening((l) => !l)}>
+        {listening ? 'Pulsa la combinación… (Esc cancela)' : shortcutLabel(value)}
+      </Button>
     </div>
   );
 }
