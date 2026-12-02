@@ -35,6 +35,8 @@ pub enum Msg {
     Hush,
     /// Try the held notices again.
     Retry,
+    /// «Hangar, ¿estás ahí?» was heard.
+    Wake,
 }
 
 /// What the bubble's page draws.
@@ -184,6 +186,14 @@ fn run(app: AppHandle, tx: Sender<Msg>, rx: Receiver<Msg>) {
                 continue;
             }
             Msg::Event(event) => event,
+            Msg::Wake => {
+                // Only into an idle bubble, and never over ⌥Space recording.
+                let idle = matches!(conversation.state, State::Closed | State::Done { .. } | State::Failed { .. } | State::Notice { .. });
+                if !idle || app.state::<VoiceState>().is_recording() {
+                    continue;
+                }
+                Event::Wake { rows: rows(&app) }
+            }
             Msg::Toggle => {
                 // ⌥Space is recording: one microphone, one owner.
                 if conversation.state == State::Closed && app.state::<VoiceState>().is_recording() {

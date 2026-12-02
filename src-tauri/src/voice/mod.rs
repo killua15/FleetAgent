@@ -18,6 +18,10 @@ pub mod engine;
 #[cfg(target_os = "macos")]
 pub mod hotkeys;
 #[cfg(target_os = "macos")]
+pub mod listener;
+#[cfg(target_os = "macos")]
+pub mod macaudio;
+#[cfg(target_os = "macos")]
 pub mod speaker;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod postprocess;
@@ -29,6 +33,8 @@ pub mod silence;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod watch;
 pub mod wav;
+#[cfg(target_os = "macos")]
+pub mod wake;
 
 use crate::blocking::run_blocking;
 use crate::db::DbConnection;
@@ -319,6 +325,30 @@ mod bubble_commands {
     #[tauri::command]
     pub fn voice_bubble_confirm(app: AppHandle) {
         assistant::send(&app, Msg::Event(Event::Confirm));
+    }
+}
+
+/// The wake phrase's state, for the settings screen.
+#[tauri::command]
+pub fn voice_wake_status(app: AppHandle) -> serde_json::Value {
+    #[cfg(target_os = "macos")]
+    return serde_json::to_value(listener::status(&app)).unwrap_or_default();
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        serde_json::json!({ "state": "unsupported" })
+    }
+}
+
+/// Downloads the Spanish model the wake phrase needs.
+#[tauri::command]
+pub async fn voice_wake_install(app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    return run_blocking(move || listener::install(&app)).await?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Err("solo en macOS".to_string())
     }
 }
 

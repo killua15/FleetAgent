@@ -1752,6 +1752,7 @@ dependencies = [
  "crypto_secretbox",
  "keyring",
  "libc",
+ "libloading",
  "log",
  "objc2",
  "objc2-app-kit",

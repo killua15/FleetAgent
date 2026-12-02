@@ -147,6 +147,33 @@ pub fn start(app: &AppHandle) {
         ok &= missing.is_empty();
         say(format!("{} {} clips bundled, missing {missing:?}", if missing.is_empty() { "ok " } else { "BAD" }, clips.len() - missing.len()));
 
+        // The wake phrase, through the library inside this bundle: proof that
+        // macOS lets the signed app load it. The recording stands in for the
+        // microphone, which stays closed.
+        if let (Some(model), Some(wav)) = (std::env::var_os("HANGAR_VOICE_SELFTEST_WAKE_MODEL"), std::env::var_os("HANGAR_VOICE_SELFTEST_WAKE_WAV")) {
+            let lib = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.parent()?.join("Frameworks/libvosk.dylib")));
+            let heard = (|| {
+                let model = super::wake::Model::load(lib.as_deref().ok_or("no app path")?, std::path::Path::new(&model))?;
+                let filler: Vec<String> = serde_json::from_str(include_str!("../../resources/voice/wake-filler.json")).map_err(|e| e.to_string())?;
+                let bytes = std::fs::read(&wav).map_err(|e| e.to_string())?;
+                let rate = u32::from_le_bytes(bytes[24..28].try_into().map_err(|_| "bad wav")?);
+                let mut d = super::wake::Detector::new(model, rate, &super::wake::grammar(&filler))?;
+                let mut pcm: Vec<i16> = bytes[44..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+                pcm.extend(vec![0; rate as usize]);
+                Ok::<bool, String>(pcm.chunks(rate as usize / 10).fold(false, |h, c| d.feed(c) || h))
+            })();
+            say(format!("{} bundled libvosk loaded and heard the phrase: {heard:?}", if heard == Ok(true) { "ok " } else { "BAD" }));
+            ok &= heard == Ok(true);
+            super::assistant::send(&app, super::assistant::Msg::Wake);
+            std::thread::sleep(Duration::from_millis(1500));
+            let last = LAST.lock().ok().and_then(|l| l.clone());
+            let good = last == Some(("Listing".to_string(), 5)) && super::bubble::is_visible(&app) == Ok(true);
+            ok &= good;
+            say(format!("{} the wake phrase opens the list: {last:?}", if good { "ok " } else { "BAD" }));
+            let _ = app.run_on_main_thread(|| press("F16"));
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+
         // Left open: it has to close by itself.
         let _ = app.run_on_main_thread(|| press(OPEN));
         std::thread::sleep(Duration::from_millis(super::conversation::LIST_MS + 1500));

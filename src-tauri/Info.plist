@@ -5,6 +5,6 @@
 	<!-- Merged by Tauri into the bundle's Info.plist. Without it macOS refuses
 	     microphone access outright, which voice dictation needs. -->
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Hangar listens only while you dictate (⌥Space, or the bubble you open with ⌃⌥H) and transcribes on this Mac with Whisper; the audio never leaves it.</string>
+	<string>Hangar listens while you dictate (⌥Space, or the bubble you open with ⌃⌥H) and, only if you turn it on in Settings → Voz, for «Hangar, ¿estás ahí?». Everything is recognised on this Mac; the audio never leaves it and is never stored.</string>
 </dict>
 </plist>

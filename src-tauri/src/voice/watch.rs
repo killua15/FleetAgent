@@ -39,6 +39,7 @@ impl Watch {
         }
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.sent_at.is_empty()
     }

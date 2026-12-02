@@ -38,6 +38,8 @@ pub(crate) struct Snapshot {
     pub unread: i64,
     /// Per board: label, total, and `(status, count)` in board order.
     pub boards: Vec<(String, usize, Vec<(String, usize)>)>,
+    /// The wake phrase: `None` when off, else whether it is paused.
+    pub wake: Option<bool>,
 }
 
 /// What the menu and the title last showed, so neither is redone for nothing.
@@ -109,13 +111,22 @@ fn snapshot<R: Runtime>(app: &AppHandle<R>) -> Snapshot {
                 .collect()
         })
         .unwrap_or_default();
-    Snapshot { terminals: terminals::tray_rows(app), unread, boards }
+    #[cfg(target_os = "macos")]
+    let wake = crate::voice::listener::menu_state(app);
+    #[cfg(not(target_os = "macos"))]
+    let wake = None;
+    Snapshot { terminals: terminals::tray_rows(app), unread, boards, wake }
 }
 
 fn build_menu<R: Runtime>(app: &AppHandle<R>, snap: &Snapshot) -> tauri::Result<Menu<R>> {
     let mut menu = MenuBuilder::new(app).text("open", "Open Hangar");
     if cfg!(target_os = "macos") {
         menu = menu.text("voice", "🎙  Talk to a terminal");
+    }
+    match snap.wake {
+        Some(false) => menu = menu.text("wake-pause", "⏸  Pause listening for «Hangar»"),
+        Some(true) => menu = menu.text("wake-resume", "▶  Resume listening for «Hangar»"),
+        None => {}
     }
     menu = menu.separator();
 
@@ -191,6 +202,13 @@ fn on_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
         "quit" => app.exit(0),
         "open" => show_main(app),
         "voice" => talk(app),
+        #[cfg(target_os = "macos")]
+        "wake-pause" | "wake-resume" => {
+            if let Some(l) = app.try_state::<crate::voice::listener::Listener>() {
+                l.pause(id == "wake-pause");
+            }
+            refresh_menu(app);
+        }
         "notifications" => {
             show_main(app);
             let _ = app.emit("tray-open-notifications", ());
@@ -282,7 +300,7 @@ pub(crate) fn refresh_title<R: Runtime>(app: &AppHandle<R>) {
     let Some(tray) = app.tray_by_id(TRAY_ID) else { return };
     // Only what the title shows — the boards (every task, with its body) are
     // the menu's business, not something to copy every few seconds.
-    let next = title(&Snapshot { terminals: terminals::tray_rows(app), unread: unread(app), boards: Vec::new() });
+    let next = title(&Snapshot { terminals: terminals::tray_rows(app), unread: unread(app), boards: Vec::new(), wake: None });
     {
         let state = app.state::<TrayState>();
         let Ok(mut last) = state.title.lock() else { return };
@@ -315,7 +333,7 @@ mod tests {
 
     #[test]
     fn the_title_is_empty_when_nothing_needs_you() {
-        let snap = Snapshot { terminals: vec![("a".into(), "x".into(), TerminalState::Working)], unread: 0, boards: vec![] };
+        let snap = Snapshot { terminals: vec![("a".into(), "x".into(), TerminalState::Working)], unread: 0, boards: vec![], wake: None };
         assert_eq!(title(&snap), "");
     }
 
@@ -329,6 +347,7 @@ mod tests {
             ],
             unread: 3,
             boards: vec![],
+            wake: None,
         };
         assert_eq!(title(&snap), "●3 ◐2");
     }
