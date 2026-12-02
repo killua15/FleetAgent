@@ -39,6 +39,9 @@
     "macOS": {
       "signingIdentity": "Hangar",
       "entitlements": "./Entitlements.plist"
+    },
+    "resources": {
+      "resources/voice/*.m4a": "resources/voice/"
     }
   },
   "plugins": {

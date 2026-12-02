@@ -17,6 +17,8 @@ pub mod conversation;
 pub mod engine;
 #[cfg(target_os = "macos")]
 pub mod hotkeys;
+#[cfg(target_os = "macos")]
+pub mod speaker;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod postprocess;
 #[cfg(all(target_os = "macos", debug_assertions))]
@@ -24,6 +26,8 @@ pub mod selftest;
 pub mod settings;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod silence;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub mod watch;
 pub mod wav;
 
 use crate::blocking::run_blocking;
@@ -153,6 +157,9 @@ pub async fn voice_start(app: AppHandle) -> Result<(), String> {
         // only once you've finished speaking wastes the sentence.
         engine::preflight(&settings)?;
 
+        // Dora must not end up in the dictation.
+        #[cfg(target_os = "macos")]
+        assistant::send(&app, assistant::Msg::Hush);
         let level_app = app.clone();
         app.state::<VoiceState>().record(Owner::Panel, move || {
             capture::start(move |level| {
@@ -248,6 +255,14 @@ pub fn voice_publish_grid(app: AppHandle, ids: Vec<String>) {
 
 #[cfg(target_os = "macos")]
 static PAGE_HEIGHT: Mutex<Option<f64>> = Mutex::new(None);
+#[cfg(all(target_os = "macos", debug_assertions))]
+static PAGE_PHASE: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
+
+/// The state the page last drew, and when.
+#[cfg(all(target_os = "macos", debug_assertions))]
+pub fn page_phase() -> Option<(String, std::time::Instant)> {
+    PAGE_PHASE.lock().ok().and_then(|p| p.clone())
+}
 
 /// The last height the bubble's page asked for: proof that it is alive.
 #[cfg(all(target_os = "macos", debug_assertions))]
@@ -258,7 +273,13 @@ pub fn page_height() -> Option<f64> {
 /// The page is as tall as this now. Async, so it never waits on the main
 /// thread from the main thread.
 #[tauri::command]
-pub async fn voice_bubble_resize(app: AppHandle, height: f64) -> Result<(), String> {
+pub async fn voice_bubble_resize(app: AppHandle, height: f64, phase: Option<String>) -> Result<(), String> {
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if let (Some(phase), Ok(mut p)) = (phase.clone(), PAGE_PHASE.lock()) {
+        *p = Some((phase, std::time::Instant::now()));
+    }
+    #[cfg(not(all(target_os = "macos", debug_assertions)))]
+    let _ = phase;
     #[cfg(target_os = "macos")]
     {
         if let Ok(mut h) = PAGE_HEIGHT.lock() {

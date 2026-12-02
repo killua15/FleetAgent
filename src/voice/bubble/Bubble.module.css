@@ -47,7 +47,8 @@
   --tone2: var(--red);
 }
 
-.bubble[data-phase='done'] {
+.bubble[data-phase='done'],
+.bubble[data-phase='notice'] {
   --tone: var(--grn);
   --tone2: var(--grn);
 }

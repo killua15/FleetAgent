@@ -12,6 +12,7 @@ pub const LIST_MS: u64 = 10_000;
 /// the user may be looking at another app.
 pub const PREVIEW_MS: u64 = 3_000;
 const DONE_MS: u64 = 1_600;
+const NOTICE_MS: u64 = 4_000;
 const FAILED_MS: u64 = 6_000;
 /// A safety net above the recorder's own cap.
 const DICTATING_MS: u64 = (super::capture::MAX_SECONDS as u64) * 1000;
@@ -43,13 +44,47 @@ pub enum State {
         targets: Vec<Row>,
         text: String,
     },
-    Sending,
+    /// Being typed. The targets are remembered to watch them once it lands.
+    Sending {
+        targets: Vec<Row>,
+    },
     Done {
         message: String,
     },
     Failed {
         message: String,
     },
+    /// "docs ha terminado": shown for a moment, holding no keys.
+    Notice {
+        message: String,
+    },
+}
+
+/// What Dora can say. The file names are in `resources/voice/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clip {
+    Here,
+    Sent,
+    Cancelled,
+    Unheard,
+    /// The number the terminal has now, if it is one Dora can say.
+    Finished(Option<usize>),
+}
+
+/// Clips exist for "La uno" to "La veinte".
+pub const SPOKEN_NUMBERS: usize = 20;
+
+impl Clip {
+    pub fn name(self) -> String {
+        match self {
+            Clip::Here => "here".into(),
+            Clip::Sent => "sent".into(),
+            Clip::Cancelled => "cancelled".into(),
+            Clip::Unheard => "unheard".into(),
+            Clip::Finished(Some(n)) if (1..=SPOKEN_NUMBERS).contains(&n) => format!("finished-{n}"),
+            Clip::Finished(_) => "finished".into(),
+        }
+    }
 }
 
 /// Everything that takes time carries the `turn` it was started in; a result
@@ -72,6 +107,9 @@ pub enum Event {
     Transcribed { turn: u64, result: Result<String, String> },
     Sent { turn: u64, result: Result<String, String> },
     TimedOut { turn: u64 },
+    /// A terminal the bubble sent to has finished. `number` is its place in
+    /// the grid now.
+    Finished { name: String, number: Option<usize> },
 }
 
 /// The keys the bubble takes from whatever app is in front, for exactly as
@@ -100,6 +138,11 @@ pub enum Effect {
     Timer { turn: u64, ms: u64 },
     /// The numbers to draw on the panels of the main window; empty clears them.
     Number(Vec<Row>),
+    Say(Clip),
+    /// Stop talking: a microphone is about to open.
+    Hush,
+    /// Remember these terminals, to say when they finish.
+    Watch(Vec<String>),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -124,8 +167,15 @@ impl Conversation {
         if stale {
             return Vec::new();
         }
+        let cancelled = event == Event::Cancel;
+        let announced = match &event {
+            Event::Finished { number, .. } => *number,
+            _ => None,
+        };
         let next = match (&self.state, event) {
-            (State::Closed | State::Done { .. } | State::Failed { .. }, Event::Toggle { rows }) => open(rows),
+            (State::Closed | State::Done { .. } | State::Failed { .. } | State::Notice { .. }, Event::Toggle { rows }) => open(rows),
+            // Only into an idle bubble: the driver holds it until then.
+            (State::Closed, Event::Finished { name, .. }) => State::Notice { message: format!("{name} ha terminado") },
             (State::Listing { .. }, Event::Toggle { .. }) => State::Closed,
             (State::Dictating { targets }, Event::Toggle { .. } | Event::SpeechEnded { .. } | Event::TimedOut { .. }) => {
                 State::Transcribing { targets: targets.clone() }
@@ -135,7 +185,7 @@ impl Conversation {
                 None => return Vec::new(),
             },
             (State::Dictating { .. }, Event::MicFailed { message, .. }) => State::Failed { message },
-            (State::Dictating { .. }, Event::NothingSaid { .. }) => State::Failed { message: "No te he oído.".into() },
+            (State::Dictating { .. }, Event::NothingSaid { .. }) => State::Failed { message: UNHEARD.into() },
             (State::Transcribing { targets }, Event::Transcribed { result, .. }) => match result {
                 Err(message) => State::Failed { message },
                 Ok(text) if text.is_empty() => State::Failed { message: "No se oyó nada que escribir.".into() },
@@ -145,18 +195,30 @@ impl Conversation {
                 }
                 Ok(text) => State::Preview { targets: targets.clone(), text },
             },
-            (State::Preview { .. }, Event::Confirm | Event::TimedOut { .. }) => State::Sending,
-            (State::Sending, Event::Sent { result, .. }) => match result {
+            (State::Preview { targets, .. }, Event::Confirm | Event::TimedOut { .. }) => State::Sending { targets: targets.clone() },
+            (State::Sending { .. }, Event::Sent { result, .. }) => match result {
                 Ok(names) => State::Done { message: format!("Enviado a {names}") },
                 Err(message) => State::Failed { message },
             },
-            (State::Listing { .. } | State::Done { .. } | State::Failed { .. }, Event::TimedOut { .. }) => State::Closed,
+            (State::Listing { .. } | State::Done { .. } | State::Failed { .. } | State::Notice { .. }, Event::TimedOut { .. }) => State::Closed,
             // Once it is being typed there is nothing left to cancel.
-            (State::Closed | State::Sending, _) => return Vec::new(),
+            (State::Closed | State::Sending { .. }, _) => return Vec::new(),
             (_, Event::Cancel) => State::Closed,
             _ => return Vec::new(),
         };
-        self.enter(next)
+        // Closing a notice is not cancelling anything.
+        let said = match (&self.state, &next) {
+            (State::Notice { .. }, _) => None,
+            (_, State::Closed) if cancelled => Some(Clip::Cancelled),
+            (_, State::Failed { message }) if message == UNHEARD => Some(Clip::Unheard),
+            (_, State::Notice { .. }) => Some(Clip::Finished(announced)),
+            _ => None,
+        };
+        let mut fx = self.enter(next);
+        if let Some(clip) = said {
+            fx.push(Effect::Say(clip));
+        }
+        fx
     }
 
     fn enter(&mut self, next: State) -> Vec<Effect> {
@@ -183,25 +245,38 @@ impl Conversation {
         match &self.state {
             State::Closed => {}
             State::Listing { rows } => {
+                fx.push(Effect::Say(Clip::Here));
                 fx.push(Effect::Number(rows.clone()));
                 fx.push(Effect::Timer { turn, ms: LIST_MS });
             }
             State::Dictating { .. } => {
+                fx.push(Effect::Hush);
                 fx.push(Effect::StartMic { turn });
                 fx.push(Effect::Timer { turn, ms: DICTATING_MS });
             }
             State::Transcribing { .. } => fx.push(Effect::Transcribe { turn }),
             State::Preview { .. } => fx.push(Effect::Timer { turn, ms: PREVIEW_MS }),
-            State::Sending => {
+            State::Sending { .. } => {
                 let State::Preview { targets, text } = before else { unreachable!("only a preview is sent") };
                 fx.push(Effect::Send { turn, targets, text });
             }
-            State::Done { .. } => fx.push(Effect::Timer { turn, ms: DONE_MS }),
+            State::Done { .. } => {
+                // Only now: typing the text looks like the user typing, and
+                // that cancels a watch.
+                if let State::Sending { targets } = &before {
+                    fx.push(Effect::Watch(targets.iter().map(|t| t.id.clone()).collect()));
+                }
+                fx.push(Effect::Say(Clip::Sent));
+                fx.push(Effect::Timer { turn, ms: DONE_MS });
+            }
+            State::Notice { .. } => fx.push(Effect::Timer { turn, ms: NOTICE_MS }),
             State::Failed { .. } => fx.push(Effect::Timer { turn, ms: FAILED_MS }),
         }
         fx
     }
 }
+
+const UNHEARD: &str = "No te he oído.";
 
 /// With one terminal there is nothing to choose.
 fn open(rows: Vec<Row>) -> State {
@@ -223,7 +298,7 @@ fn keys(state: &State) -> Keys {
     match state {
         // Done and Sending are over in a moment, and Esc is how an agent is
         // interrupted: leave it alone.
-        State::Closed | State::Done { .. } | State::Sending => Keys::default(),
+        State::Closed | State::Done { .. } | State::Sending { .. } | State::Notice { .. } => Keys::default(),
         State::Listing { rows } => Keys { esc: true, enter: false, digits: rows.len().min(9), all: true },
         State::Dictating { .. } | State::Transcribing { .. } | State::Failed { .. } => Keys { esc: true, ..Keys::default() },
         State::Preview { .. } => Keys { esc: true, enter: true, ..Keys::default() },
@@ -268,6 +343,8 @@ mod tests {
         keys: Keys,
         numbered: usize,
         sent: Vec<(Vec<String>, String)>,
+        speaking: bool,
+        said: Vec<Clip>,
     }
 
     impl World {
@@ -278,13 +355,20 @@ mod tests {
                     Effect::Hide => self.visible = false,
                     Effect::Keys(k) => self.keys = *k,
                     Effect::StartMic { .. } => {
+                        assert!(!self.speaking, "the microphone opened while Dora was talking");
                         assert!(!self.mic, "the microphone was opened twice");
                         self.mic = true;
                     }
                     Effect::DropMic | Effect::Transcribe { .. } => self.mic = false,
                     Effect::Number(r) => self.numbered = r.len(),
                     Effect::Send { targets, text, .. } => self.sent.push((targets.iter().map(|t| t.id.clone()).collect(), text.clone())),
-                    Effect::Timer { .. } => {}
+                    Effect::Timer { .. } | Effect::Watch(_) => {}
+                    Effect::Say(clip) => {
+                        assert!(!self.mic, "Dora talked into an open microphone");
+                        self.speaking = true;
+                        self.said.push(*clip);
+                    }
+                    Effect::Hush => self.speaking = false,
                 }
             }
         }
@@ -435,6 +519,7 @@ mod tests {
                     7 => Event::SpeechEnded { turn },
                     8 => Event::NothingSaid { turn },
                     9 => Event::Transcribed { turn, result: if rnd(3) == 0 { Err("x".into()) } else { Ok("haz push".into()) } },
+                    10 if rnd(3) == 0 => Event::Finished { name: "docs".into(), number: Some(rnd(25) as usize) },
                     _ if rnd(2) == 0 => Event::Sent { turn, result: Ok("x".into()) },
                     _ => Event::TimedOut { turn },
                 };
@@ -443,6 +528,63 @@ mod tests {
                 w.check(&c);
             }
         }
+    }
+
+    #[test]
+    fn dora_says_what_happened() {
+        let (_, w) = drive(&[OPEN3, |_| Event::Pick(3), QUIET, SAID, TIMEOUT, SENT]);
+        assert_eq!(w.said, vec![Clip::Here, Clip::Sent]);
+        let (_, w) = drive(&[OPEN3, |_| Event::Cancel]);
+        assert_eq!(w.said, vec![Clip::Here, Clip::Cancelled]);
+        let (_, w) = drive(&[OPEN3, |_| Event::Pick(1), |turn| Event::NothingSaid { turn }]);
+        assert_eq!(w.said, vec![Clip::Here, Clip::Unheard]);
+        // Closing by itself is not news.
+        let (_, w) = drive(&[OPEN3, TIMEOUT]);
+        assert_eq!(w.said, vec![Clip::Here]);
+    }
+
+    #[test]
+    fn with_one_terminal_it_listens_straight_away_without_talking_over_you() {
+        let (_, w) = drive(&[|_| Event::Toggle { rows: rows(1) }]);
+        assert!(w.said.is_empty() && w.mic);
+    }
+
+    #[test]
+    fn a_finished_terminal_is_announced_without_taking_a_key() {
+        let (c, w) = drive(&[|_| Event::Finished { name: "docs".into(), number: Some(3) }]);
+        assert_eq!(c.state, State::Notice { message: "docs ha terminado".into() });
+        assert_eq!(w.said, vec![Clip::Finished(Some(3))]);
+        assert_eq!(w.keys, Keys::default());
+        let (c, w) = drive(&[|_| Event::Finished { name: "docs".into(), number: Some(3) }, |_| Event::Cancel]);
+        assert_eq!(c.state, State::Closed);
+        assert_eq!(w.said, vec![Clip::Finished(Some(3))], "closing a notice says nothing");
+    }
+
+    #[test]
+    fn a_notice_never_interrupts_a_bubble_in_use() {
+        let (c, w) = drive(&[OPEN3, |_| Event::Finished { name: "docs".into(), number: Some(3) }]);
+        assert!(matches!(c.state, State::Listing { .. }));
+        assert_eq!(w.said, vec![Clip::Here]);
+    }
+
+    #[test]
+    fn clips_exist_only_for_numbers_dora_can_say() {
+        assert_eq!(Clip::Finished(Some(3)).name(), "finished-3");
+        assert_eq!(Clip::Finished(Some(20)).name(), "finished-20");
+        assert_eq!(Clip::Finished(Some(21)).name(), "finished");
+        assert_eq!(Clip::Finished(Some(0)).name(), "finished");
+        assert_eq!(Clip::Finished(None).name(), "finished");
+    }
+
+    #[test]
+    fn only_what_was_sent_is_watched() {
+        let (mut c, _) = drive(&[OPEN3, |_| Event::Pick(0), QUIET, SAID]);
+        assert!(!c.step(Event::Confirm).iter().any(|e| matches!(e, Effect::Watch(_))), "not before it is typed");
+        let fx = c.step(Event::Sent { turn: c.turn, result: Ok("x".into()) });
+        assert!(fx.contains(&Effect::Watch(vec!["t1".into(), "t2".into(), "t3".into()])));
+        let (mut c, _) = drive(&[OPEN3, |_| Event::Pick(1), QUIET, SAID, |_| Event::Confirm]);
+        let fx = c.step(Event::Sent { turn: c.turn, result: Err("closed".into()) });
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Watch(_))), "nor when it failed");
     }
 
     #[test]

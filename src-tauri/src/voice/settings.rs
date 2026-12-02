@@ -45,6 +45,10 @@ pub struct VoiceSettings {
     pub bubble_enabled: bool,
     /// In the plugin's spelling: `Control+Alt+KeyH`.
     pub bubble_shortcut: String,
+    /// Dora says what the bubble did.
+    pub speak_replies: bool,
+    /// The bubble says when a terminal it sent to has finished.
+    pub announce_finished: bool,
 }
 
 /// Not ⌃⌥Space: macOS uses it to switch keyboard layouts.
@@ -62,6 +66,8 @@ impl Default for VoiceSettings {
             vocabulary: "Hangar, Claude, commit, push, pull request, branch, worktree, merge, rebase, deploy, Tauri, Rust, React, TypeScript".to_string(),
             bubble_enabled: true,
             bubble_shortcut: DEFAULT_BUBBLE_SHORTCUT.to_string(),
+            speak_replies: true,
+            announce_finished: true,
         }
     }
 }

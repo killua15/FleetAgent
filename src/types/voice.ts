@@ -16,6 +16,10 @@ export interface VoiceSettings {
   bubbleEnabled: boolean;
   /** In the plugin's spelling: `Control+Alt+KeyH`. */
   bubbleShortcut: string;
+  /** Dora says what the bubble did. */
+  speakReplies: boolean;
+  /** The bubble says when a terminal it sent to has finished. */
+  announceFinished: boolean;
 }
 
 /** Mirrors `voice::BubbleStatus`. */

@@ -20,7 +20,8 @@ export type BubbleView =
   | { phase: 'preview'; targets: string; text: string; ms: number }
   | { phase: 'sending' }
   | { phase: 'done'; message: string }
-  | { phase: 'failed'; message: string };
+  | { phase: 'failed'; message: string }
+  | { phase: 'notice'; message: string };
 
 export const STATE_LABEL: Record<TerminalState, string> = {
   working: 'trabajando',
@@ -38,6 +39,7 @@ export const TITLES: Record<BubbleView['phase'], string> = {
   sending: 'Enviando',
   done: 'Hecho',
   failed: 'No pudo ser',
+  notice: 'Ha terminado',
 };
 
 /** Which of the dictation wave's moods each phase uses. */
@@ -49,6 +51,7 @@ export function wavePhase(phase: BubbleView['phase']): DictationPhase {
     case 'sending':
       return 'transcribing';
     case 'done':
+    case 'notice':
       return 'done';
     case 'failed':
       return 'error';

@@ -1750,6 +1750,8 @@ pub fn write_terminal<R: Runtime>(app: AppHandle<R>, id: String, data: String) -
     };
     // The user took over: whatever they typed is the next move, not ours.
     if crate::auto_continue::is_user_input(&data) {
+        #[cfg(target_os = "macos")]
+        crate::voice::assistant::note(&app, crate::voice::assistant::Msg::Forget(id.clone()));
         if let Ok(mut auto) = auto.lock() {
             if auto.resume_at.take().is_some() {
                 log::info!("terminal {id}: auto-continue cancelled — the user typed first");
@@ -1807,6 +1809,8 @@ pub fn close_terminal<R: Runtime>(app: AppHandle<R>, id: String) -> Result<(), S
     if let Ok(root) = crate::app_data::root(&app) {
         crate::auto_continue::forget_terminal(&root, &id);
     }
+    #[cfg(target_os = "macos")]
+    crate::voice::assistant::note(&app, crate::voice::assistant::Msg::Forget(id.clone()));
     Ok(())
 }
 
@@ -2409,6 +2413,9 @@ pub fn tick_terminal_states<R: Runtime>(app: &AppHandle<R>) {
         // A queued run finishes when its agent stops talking — the only
         // completion signal available from outside the CLI.
         crate::run_queue::note_terminal_waiting(app, &id);
+        // And so does a text the voice bubble sent.
+        #[cfg(target_os = "macos")]
+        crate::voice::assistant::note(app, crate::voice::assistant::Msg::Waiting(id.clone()));
         // No notification here: one per finished turn, across twenty panels,
         // buried everything else. `agent_digest` sums them up every half hour.
     }
@@ -2549,6 +2556,9 @@ fn set_terminal_auto_continue_blocking<R: Runtime>(app: &AppHandle<R>, id: &str,
 /// transcript is there and starts fresh otherwise — the same decision a restore
 /// makes, for the same reasons.
 fn relaunch_terminal<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<TerminalInfo, String> {
+    // A new process with a new id: what the old one was doing is not news.
+    #[cfg(target_os = "macos")]
+    crate::voice::assistant::note(app, crate::voice::assistant::Msg::Forget(id.to_string()));
     let old = {
         let registry = app.state::<TerminalRegistry>();
         let map = registry.0.lock().map_err(|e| e.to_string())?;
