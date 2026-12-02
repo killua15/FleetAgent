@@ -49,6 +49,9 @@ pub struct VoiceSettings {
     pub speak_replies: bool,
     /// The bubble says when a terminal it sent to has finished.
     pub announce_finished: bool,
+    /// Listen for «Hangar, ¿estás ahí?» (macOS, beta). The microphone stays
+    /// open while it's on.
+    pub wake_enabled: bool,
 }
 
 /// Not ⌃⌥Space: macOS uses it to switch keyboard layouts.
@@ -68,6 +71,7 @@ impl Default for VoiceSettings {
             bubble_shortcut: DEFAULT_BUBBLE_SHORTCUT.to_string(),
             speak_replies: true,
             announce_finished: true,
+            wake_enabled: false,
         }
     }
 }

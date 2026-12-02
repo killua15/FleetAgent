@@ -179,6 +179,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             {
                 voice::assistant::init(app.handle());
+                voice::listener::init(app.handle());
                 #[cfg(debug_assertions)]
                 voice::selftest::start(app.handle());
             }
@@ -640,6 +641,8 @@ pub fn run() {
             voice::voice_cancel,
             voice::voice_status,
             voice::voice_bubble_status,
+            voice::voice_wake_status,
+            voice::voice_wake_install,
             voice::voice_publish_grid,
             voice::voice_bubble_resize,
             voice::voice_bubble_view,

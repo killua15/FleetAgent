@@ -8,7 +8,7 @@ import { Button } from '../components/ui/button';
 import { Checkbox } from '../components/ui/checkbox';
 import { Input } from '../components/ui/input';
 import { Textarea } from '../components/ui/textarea';
-import type { BubbleStatus, VoiceSendMode, VoiceSettings, VoiceStatus } from '../types/voice';
+import type { BubbleStatus, VoiceSendMode, WakeStatus, VoiceSettings, VoiceStatus } from '../types/voice';
 import { shortcutFromEvent, shortcutLabel } from './bubble/view';
 import { publishEnabled } from './voiceStore';
 import styles from '../screens/GeneralSettings.module.css';
@@ -30,6 +30,7 @@ export function VoiceSettingsPanel() {
   const [settings, setSettings] = useState<VoiceSettings | null>(null);
   const [status, setStatus] = useState<VoiceStatus | null>(null);
   const [bubble, setBubble] = useState<BubbleStatus | null>(null);
+  const [wake, setWake] = useState<WakeStatus | null>(null);
   const [checking, setChecking] = useState(false);
 
   const refreshStatus = () => {
@@ -53,8 +54,13 @@ export function VoiceSettingsPanel() {
     refreshBubble();
     // The shortcut is registered in the background, after the setting is saved.
     const off = listen('voice-bubble-shortcut', refreshBubble);
+    invoke<WakeStatus>('voice_wake_status')
+      .then(setWake)
+      .catch(() => {});
+    const offWake = listen<WakeStatus>('voice-wake-status', (e) => setWake(e.payload));
     return () => {
       off.then((f) => f());
+      offWake.then((f) => f());
     };
   }, []);
 
@@ -136,6 +142,28 @@ export function VoiceSettingsPanel() {
                 detail={bubble.registered ? `${shortcutLabel(settings.bubbleShortcut)} está activo` : (bubble.error ?? 'todavía no está activo')}
               />
             )}
+          </div>
+        </section>
+      )}
+
+      {bubble?.supported && (
+        <section className={styles.section}>
+          <span className={styles.sectionLabel}>LLAMAR A HANGAR CON LA VOZ · BETA</span>
+          <span className={styles.hint}>
+            Di <strong>«Hangar, ¿estás ahí?»</strong> y se abre la burbuja, como con {shortcutLabel(settings.bubbleShortcut)}. Mientras esté
+            activado, el micrófono queda abierto y macOS muestra el punto naranja. Se reconoce en este Mac, sin guardar nada de lo que oye.
+            Con tu voz acertó 7 de 7 cerca y 6 de 7 a dos metros, pero con un vídeo o música fuerte de fondo puede no oírte: ahí usa el
+            atajo. Se pausa solo con la pantalla bloqueada, con un micrófono Bluetooth o si otra app usa el micrófono.
+          </span>
+          <div className={styles.notifList}>
+            <label className={styles.notifRow}>
+              <Checkbox checked={settings.wakeEnabled} onCheckedChange={(v) => save({ wakeEnabled: v === true })} />
+              <span className={styles.notifInfo}>
+                <span className={styles.notifLabel}>Escuchar «Hangar, ¿estás ahí?»</span>
+                <span className={styles.notifDescription}>La primera vez descarga el reconocedor en español (39 MB).</span>
+              </span>
+            </label>
+            {settings.wakeEnabled && wake && <WakeLine wake={wake} onInstall={() => invoke('voice_wake_install').catch((e) => toastError(String(e)))} />}
           </div>
         </section>
       )}
@@ -224,6 +252,34 @@ function StatusLine({ ok, warnOnly, label, detail }: { ok: boolean; warnOnly?: b
       </span>
     </div>
   );
+}
+
+function WakeLine({ wake, onInstall }: { wake: WakeStatus; onInstall: () => void }) {
+  switch (wake.state) {
+    case 'listening':
+      return <StatusLine ok label="Escuchando" detail="Di «Hangar, ¿estás ahí?» desde cualquier app" />;
+    case 'needsModel':
+      return (
+        <div className={styles.notifRow} style={{ cursor: 'default', alignItems: 'center' }}>
+          <span className={styles.notifInfo}>
+            <span className={styles.notifLabel}>Falta el reconocedor en español</span>
+            <span className={styles.notifDescription}>39 MB desde alphacephei.com, comprobados antes de usarse.</span>
+          </span>
+          <span style={{ flex: 1 }} />
+          <Button size="sm" onClick={onInstall}>
+            Descargar
+          </Button>
+        </div>
+      );
+    case 'installing':
+      return <StatusLine ok warnOnly label="Descargando" detail={wake.total ? `${Math.round((wake.done / wake.total) * 100)} %` : `${Math.round(wake.done / 1e6)} MB`} />;
+    case 'paused':
+      return <StatusLine ok={false} warnOnly label="En pausa" detail={wake.reason} />;
+    case 'failed':
+      return <StatusLine ok={false} label="No puede escuchar" detail={wake.message} />;
+    default:
+      return null;
+  }
 }
 
 /** Click, press the combination, done. Esc leaves it as it was. */

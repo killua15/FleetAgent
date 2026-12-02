@@ -38,10 +38,14 @@
     "createUpdaterArtifacts": true,
     "macOS": {
       "signingIdentity": "Hangar",
-      "entitlements": "./Entitlements.plist"
+      "entitlements": "./Entitlements.plist",
+      "frameworks": [
+        "libs/libvosk.dylib"
+      ]
     },
     "resources": {
-      "resources/voice/*.m4a": "resources/voice/"
+      "resources/voice/*.m4a": "resources/voice/",
+      "resources/voice/*.json": "resources/voice/"
     }
   },
   "plugins": {

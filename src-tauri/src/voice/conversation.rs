@@ -93,6 +93,9 @@ impl Clip {
 pub enum Event {
     /// The shortcut, with the terminals as they are now.
     Toggle { rows: Vec<Row> },
+    /// The wake phrase. Opens the list even for one terminal: nobody chose
+    /// anything yet, so no microphone opens for dictation. Never closes.
+    Wake { rows: Vec<Row> },
     /// A number key or a click. 0 is every terminal in the list.
     Pick(usize),
     /// Esc or the close button.
@@ -174,6 +177,9 @@ impl Conversation {
         };
         let next = match (&self.state, event) {
             (State::Closed | State::Done { .. } | State::Failed { .. } | State::Notice { .. }, Event::Toggle { rows }) => open(rows),
+            (State::Closed | State::Done { .. } | State::Failed { .. } | State::Notice { .. }, Event::Wake { rows }) => {
+                if rows.is_empty() { open(rows) } else { State::Listing { rows } }
+            }
             // Only into an idle bubble: the driver holds it until then.
             (State::Closed, Event::Finished { name, .. }) => State::Notice { message: format!("{name} ha terminado") },
             (State::Listing { .. }, Event::Toggle { .. }) => State::Closed,
@@ -511,6 +517,7 @@ mod tests {
                 // Mostly the current turn, sometimes a stale one.
                 let turn = if rnd(5) == 0 { c.turn.saturating_sub(1) } else { c.turn };
                 let e = match rnd(11) {
+                    0 if rnd(2) == 0 => Event::Wake { rows: rows(rnd(5) as usize) },
                     0 | 1 => Event::Toggle { rows: rows(rnd(5) as usize) },
                     2 | 3 => Event::Pick(rnd(6) as usize),
                     4 => Event::Cancel,
@@ -528,6 +535,16 @@ mod tests {
                 w.check(&c);
             }
         }
+    }
+
+    #[test]
+    fn the_wake_phrase_lists_even_one_terminal_and_never_closes_anything() {
+        let (c, w) = drive(&[|_| Event::Wake { rows: rows(1) }]);
+        assert!(matches!(c.state, State::Listing { .. }) && !w.mic, "no dictation before a choice");
+        let (c, _) = drive(&[OPEN3, |_| Event::Wake { rows: rows(3) }]);
+        assert!(matches!(c.state, State::Listing { .. }), "saying it again keeps the list open");
+        let (c, _) = drive(&[OPEN3, |_| Event::Pick(2), |_| Event::Wake { rows: rows(3) }]);
+        assert!(matches!(c.state, State::Dictating { .. }), "nor does it interrupt a dictation");
     }
 
     #[test]

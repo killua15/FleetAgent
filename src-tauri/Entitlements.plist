@@ -7,5 +7,11 @@
 	     delivers zeros. Needed by voice dictation. -->
 	<key>com.apple.security.device.audio-input</key>
 	<true/>
+	<!-- The wake phrase loads libvosk from this bundle (voice::wake). The app is
+	     signed without a Team ID, and library validation refuses any library
+	     whose Team ID doesn't match the process's, even one signed with the same
+	     certificate. Hangar only ever loads it from Contents/Frameworks. -->
+	<key>com.apple.security.cs.disable-library-validation</key>
+	<true/>
 </dict>
 </plist>

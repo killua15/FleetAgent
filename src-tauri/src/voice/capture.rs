@@ -147,6 +147,92 @@ where
         .map_err(|e| format!("the microphone can't be opened: {e}"))
 }
 
+/// The microphone left open for the wake phrase: nothing is kept, every chunk
+/// goes to `on_chunk` (mono, at `rate`) and is forgotten.
+pub struct Listening {
+    stop: mpsc::Sender<()>,
+    handle: Option<JoinHandle<()>>,
+    pub rate: u32,
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Opens the default microphone and streams it to `on_chunk` until dropped.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn listen(on_chunk: impl FnMut(&[f32]) + Send + 'static) -> Result<Listening, String> {
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let sink = Arc::new(Mutex::new(on_chunk));
+    let handle = std::thread::Builder::new()
+        .name("voice-wake-capture".into())
+        .spawn(move || {
+            let opened = (|| {
+                let host = cpal::default_host();
+                let device = host.default_input_device().ok_or("no microphone found — is an input device connected?")?;
+                let supported = device.default_input_config().map_err(|e| format!("the microphone can't be opened: {e}"))?;
+                let config = supported.config();
+                let rate = config.sample_rate;
+                let channels = usize::from(config.channels.max(1));
+                let stream = match supported.sample_format() {
+                    cpal::SampleFormat::F32 => stream_to::<f32>(&device, config, channels, sink),
+                    cpal::SampleFormat::I16 => stream_to::<i16>(&device, config, channels, sink),
+                    cpal::SampleFormat::U16 => stream_to::<u16>(&device, config, channels, sink),
+                    cpal::SampleFormat::I32 => stream_to::<i32>(&device, config, channels, sink),
+                    cpal::SampleFormat::F64 => stream_to::<f64>(&device, config, channels, sink),
+                    other => return Err(format!("the microphone uses a sample format dictation doesn't handle ({other:?})")),
+                }?;
+                stream.play().map_err(|e| format!("the microphone can't start recording: {e}"))?;
+                Ok::<_, String>((stream, rate))
+            })();
+            match opened {
+                Ok((stream, rate)) => {
+                    let _ = ready_tx.send(Ok(rate));
+                    let _ = stop_rx.recv();
+                    drop(stream);
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                }
+            }
+        })
+        .map_err(|e| format!("could not start the listening thread: {e}"))?;
+    match ready_rx.recv() {
+        Ok(Ok(rate)) => Ok(Listening { stop: stop_tx, handle: Some(handle), rate }),
+        Ok(Err(e)) => {
+            let _ = handle.join();
+            Err(e)
+        }
+        Err(_) => Err("the listening thread exited before opening the microphone".to_string()),
+    }
+}
+
+fn stream_to<T>(device: &cpal::Device, config: cpal::StreamConfig, channels: usize, sink: Arc<Mutex<impl FnMut(&[f32]) + Send + 'static>>) -> Result<cpal::Stream, String>
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    device
+        .build_input_stream::<T, _, _>(
+            config,
+            move |data: &[T], _| {
+                let mono = downmix(data, channels);
+                if let Ok(mut f) = sink.lock() {
+                    f(&mono);
+                }
+            },
+            |e| log::warn!("voice: listening stream error: {e}"),
+            None,
+        )
+        .map_err(|e| format!("the microphone can't be opened: {e}"))
+}
+
 /// Interleaved frames to mono by averaging channels.
 fn downmix<T>(data: &[T], channels: usize) -> Vec<f32>
 where

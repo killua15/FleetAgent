@@ -20,7 +20,16 @@ export interface VoiceSettings {
   speakReplies: boolean;
   /** The bubble says when a terminal it sent to has finished. */
   announceFinished: boolean;
+  /** Listen for «Hangar, ¿estás ahí?» (macOS, beta). */
+  wakeEnabled: boolean;
 }
+
+/** Mirrors `voice::listener::WakeStatus`. */
+export type WakeStatus =
+  | { state: 'off' | 'needsModel' | 'listening' | 'unsupported' }
+  | { state: 'installing'; done: number; total: number }
+  | { state: 'paused'; reason: string }
+  | { state: 'failed'; message: string };
 
 /** Mirrors `voice::BubbleStatus`. */
 export interface BubbleStatus {
