@@ -44,7 +44,7 @@ pub enum Msg {
 #[serde(tag = "phase", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum View {
     Closed,
-    Listing { rows: Vec<Row>, ms: u64 },
+    Listing { rows: Vec<Row>, ms: u64, voice: bool },
     Dictating { targets: String, number: Option<usize> },
     Transcribing { targets: String },
     Preview { targets: String, text: String, ms: u64 },
@@ -58,7 +58,7 @@ impl View {
     fn of(state: &State) -> Self {
         match state {
             State::Closed => View::Closed,
-            State::Listing { rows } => View::Listing { rows: rows.clone(), ms: conversation::LIST_MS },
+            State::Listing { rows } => View::Listing { rows: rows.clone(), ms: conversation::LIST_MS, voice: false },
             State::Dictating { targets } => {
                 View::Dictating { targets: conversation::names(targets), number: (targets.len() == 1).then(|| targets[0].number) }
             }
@@ -132,6 +132,8 @@ struct Driver {
     speak: bool,
     announce: bool,
     started: Instant,
+    /// The list's microphone, while it listens for «la tres».
+    chooser: Option<capture::Listening>,
 }
 
 impl Driver {
@@ -151,6 +153,7 @@ fn run(app: AppHandle, tx: Sender<Msg>, rx: Receiver<Msg>) {
         speak: true,
         announce: true,
         started: Instant::now(),
+        chooser: None,
     };
     while let Ok(msg) = rx.recv() {
         let conversation = &mut d.conversation;
@@ -244,7 +247,10 @@ fn release(app: &AppHandle, tx: &Sender<Msg>, d: &mut Driver) {
     }
 }
 
-fn publish(app: &AppHandle, view: View) {
+fn publish(app: &AppHandle, mut view: View) {
+    if let View::Listing { voice, .. } = &mut view {
+        *voice = can_choose_by_voice(app);
+    }
     if let Ok(mut v) = app.state::<Assistant>().view.lock() {
         *v = view.clone();
     }
@@ -311,6 +317,18 @@ fn carry_out(app: &AppHandle, tx: &Sender<Msg>, d: &mut Driver, effect: Effect) 
             let now = d.now();
             d.watch.sent(ids, now);
         }
+        Effect::AwaitSpeech => d.speaker.wait(Duration::from_millis(1500)),
+        Effect::StopChooser => d.chooser = None,
+        Effect::StartChooser { turn, count } => {
+            if can_choose_by_voice(app) {
+                // After «Aquí estoy», or the list would hear her.
+                d.speaker.wait(Duration::from_millis(1500));
+                match start_chooser(app, tx, turn, count) {
+                    Ok(listening) => d.chooser = Some(listening),
+                    Err(e) => log::warn!("voice: the list can't listen: {e}"),
+                }
+            }
+        }
         Effect::StartMic { turn } => {
             if let Err(message) = start_mic(app, tx, turn) {
                 let _ = tx.send(Msg::Event(Event::MicFailed { turn, message }));
@@ -340,6 +358,60 @@ fn carry_out(app: &AppHandle, tx: &Sender<Msg>, d: &mut Driver, effect: Effect) 
             let _ = app.emit_to("main", "voice-bubble-numbers", rows);
         }
     }
+}
+
+/// Choosing by voice is on and its model is on disk.
+fn can_choose_by_voice(app: &AppHandle) -> bool {
+    #[cfg(debug_assertions)]
+    if super::selftest::active() {
+        return super::selftest::chooser_audio().is_some();
+    }
+    settings::read(&app.state::<DbConnection>()).choose_by_voice && super::listener::model_installed(app)
+}
+
+/// Opens the list's microphone with the command grammar. Every finished
+/// utterance that is a clear command becomes an event; the rest is dropped.
+fn start_chooser(app: &AppHandle, tx: &Sender<Msg>, turn: u64, count: usize) -> Result<capture::Listening, String> {
+    let model = super::listener::model(app)?;
+    let grammar = super::wake::command_grammar(count, &super::listener::filler(app)?);
+    let (chunks_tx, chunks_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(64);
+    let level_app = app.clone();
+    #[cfg(debug_assertions)]
+    let listening = match super::selftest::chooser_audio() {
+        Some(wav) => super::selftest::play_into(wav, chunks_tx)?,
+        None => capture::listen(move |chunk| {
+            let _ = level_app.emit_to(bubble::LABEL, "voice-bubble-level", rms(chunk));
+            let _ = chunks_tx.try_send(chunk.to_vec());
+        })?,
+    };
+    #[cfg(not(debug_assertions))]
+    let listening = capture::listen(move |chunk| {
+        let _ = level_app.emit_to(bubble::LABEL, "voice-bubble-level", rms(chunk));
+        let _ = chunks_tx.try_send(chunk.to_vec());
+    })?;
+    let mut recognizer = super::wake::Recognizer::new(model, listening.rate, &grammar)?;
+    let tx = tx.clone();
+    std::thread::Builder::new()
+        .name("voice-chooser".into())
+        .spawn(move || {
+            while let Ok(chunk) = chunks_rx.recv() {
+                if let Some(spoken) = recognizer.feed(&super::wake::to_i16(&chunk)).and_then(|r| super::wake::choice(&r, count)) {
+                    log::info!("voice: heard a choice: {spoken:?}");
+                    #[cfg(debug_assertions)]
+                    super::selftest::heard(spoken);
+                    let _ = tx.send(Msg::Event(Event::Heard { turn, spoken }));
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(listening)
+}
+
+fn rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
 }
 
 fn start_mic(app: &AppHandle, tx: &Sender<Msg>, turn: u64) -> Result<(), String> {

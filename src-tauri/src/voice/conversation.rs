@@ -69,6 +69,10 @@ pub enum Clip {
     Unheard,
     /// The number the terminal has now, if it is one Dora can say.
     Finished(Option<usize>),
+    /// What she heard when a terminal was chosen by voice: «La tres».
+    Picked(usize),
+    /// «Todas».
+    PickedAll,
 }
 
 /// Clips exist for "La uno" to "La veinte".
@@ -83,8 +87,20 @@ impl Clip {
             Clip::Unheard => "unheard".into(),
             Clip::Finished(Some(n)) if (1..=SPOKEN_NUMBERS).contains(&n) => format!("finished-{n}"),
             Clip::Finished(_) => "finished".into(),
+            Clip::Picked(n) if (1..=SPOKEN_NUMBERS).contains(&n) => format!("pick-{n}"),
+            // Past twenty there is no clip; the bubble shows the number.
+            Clip::Picked(_) => "here".into(),
+            Clip::PickedAll => "pick-all".into(),
         }
     }
+}
+
+/// A choice said aloud while the list is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spoken {
+    Pick(usize),
+    All,
+    Cancel,
 }
 
 /// Everything that takes time carries the `turn` it was started in; a result
@@ -110,6 +126,8 @@ pub enum Event {
     Transcribed { turn: u64, result: Result<String, String> },
     Sent { turn: u64, result: Result<String, String> },
     TimedOut { turn: u64 },
+    /// A choice heard by the list's own microphone.
+    Heard { turn: u64, spoken: Spoken },
     /// A terminal the bubble sent to has finished. `number` is its place in
     /// the grid now.
     Finished { name: String, number: Option<usize> },
@@ -146,6 +164,13 @@ pub enum Effect {
     Hush,
     /// Remember these terminals, to say when they finish.
     Watch(Vec<String>),
+    /// Listen for «la tres», «todas», «cancela» while the list is open. The
+    /// driver waits for Dora to finish first. `count` is how many rows there
+    /// are: only those numbers can be said.
+    StartChooser { turn: u64, count: usize },
+    StopChooser,
+    /// Let Dora finish what she is saying before the next effect.
+    AwaitSpeech,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -153,6 +178,8 @@ pub struct Conversation {
     pub state: State,
     /// Bumped on every transition.
     pub turn: u64,
+    /// Set while entering a dictation chosen by voice: Dora says it back.
+    confirm: Option<Clip>,
 }
 
 impl Conversation {
@@ -164,6 +191,7 @@ impl Conversation {
             | Event::NothingSaid { turn }
             | Event::Transcribed { turn, .. }
             | Event::Sent { turn, .. }
+            | Event::Heard { turn, .. }
             | Event::TimedOut { turn } => *turn != self.turn,
             _ => false,
         };
@@ -190,6 +218,17 @@ impl Conversation {
                 Some(targets) => State::Dictating { targets },
                 None => return Vec::new(),
             },
+            (State::Listing { rows }, Event::Heard { spoken, .. }) => {
+                let (n, clip) = match spoken {
+                    Spoken::Cancel => return self.cancel_from_voice(),
+                    Spoken::All => (0, Clip::PickedAll),
+                    Spoken::Pick(n) => (n, Clip::Picked(n)),
+                };
+                // A number that isn't in the list: keep listening.
+                let Some(targets) = (n != 0 || !rows.is_empty()).then(|| picked(rows, n)).flatten() else { return Vec::new() };
+                self.confirm = Some(clip);
+                State::Dictating { targets }
+            }
             (State::Dictating { .. }, Event::MicFailed { message, .. }) => State::Failed { message },
             (State::Dictating { .. }, Event::NothingSaid { .. }) => State::Failed { message: UNHEARD.into() },
             (State::Transcribing { targets }, Event::Transcribed { result, .. }) => match result {
@@ -227,13 +266,25 @@ impl Conversation {
         fx
     }
 
+    /// «Cancela» heard in the list: the same as Esc.
+    fn cancel_from_voice(&mut self) -> Vec<Effect> {
+        let mut fx = self.enter(State::Closed);
+        fx.push(Effect::Say(Clip::Cancelled));
+        fx
+    }
+
     fn enter(&mut self, next: State) -> Vec<Effect> {
         let before = std::mem::replace(&mut self.state, next);
         self.turn += 1;
         let turn = self.turn;
         let mut fx = Vec::new();
+        let confirm = self.confirm.take();
 
-        // Give back first, so nothing borrowed outlives what needed it.
+        // Give back first, so nothing borrowed outlives what needed it. The
+        // list's microphone goes before any other can open.
+        if matches!(before, State::Listing { .. }) {
+            fx.push(Effect::StopChooser);
+        }
         let transcribing = matches!(self.state, State::Transcribing { .. });
         if matches!(before, State::Dictating { .. }) && !transcribing {
             fx.push(Effect::DropMic);
@@ -253,10 +304,19 @@ impl Conversation {
             State::Listing { rows } => {
                 fx.push(Effect::Say(Clip::Here));
                 fx.push(Effect::Number(rows.clone()));
+                fx.push(Effect::StartChooser { turn, count: rows.len() });
                 fx.push(Effect::Timer { turn, ms: LIST_MS });
             }
             State::Dictating { .. } => {
-                fx.push(Effect::Hush);
+                // Chosen by voice: Dora says what she understood, and the
+                // dictation opens once she's done, so it doesn't hear her.
+                // Chosen by key: nothing to say, so she just stops.
+                if let Some(clip) = confirm {
+                    fx.push(Effect::Say(clip));
+                    fx.push(Effect::AwaitSpeech);
+                } else {
+                    fx.push(Effect::Hush);
+                }
                 fx.push(Effect::StartMic { turn });
                 fx.push(Effect::Timer { turn, ms: DICTATING_MS });
             }
@@ -351,6 +411,7 @@ mod tests {
         sent: Vec<(Vec<String>, String)>,
         speaking: bool,
         said: Vec<Clip>,
+        chooser: bool,
     }
 
     impl World {
@@ -362,6 +423,7 @@ mod tests {
                     Effect::Keys(k) => self.keys = *k,
                     Effect::StartMic { .. } => {
                         assert!(!self.speaking, "the microphone opened while Dora was talking");
+                        assert!(!self.chooser, "the dictation opened with the list still listening");
                         assert!(!self.mic, "the microphone was opened twice");
                         self.mic = true;
                     }
@@ -369,8 +431,16 @@ mod tests {
                     Effect::Number(r) => self.numbered = r.len(),
                     Effect::Send { targets, text, .. } => self.sent.push((targets.iter().map(|t| t.id.clone()).collect(), text.clone())),
                     Effect::Timer { .. } | Effect::Watch(_) => {}
+                    Effect::StartChooser { .. } => {
+                        assert!(!self.mic && !self.chooser, "the list listened over another microphone");
+                        // The driver lets Dora finish first.
+                        self.speaking = false;
+                        self.chooser = true;
+                    }
+                    Effect::StopChooser => self.chooser = false,
+                    Effect::AwaitSpeech => self.speaking = false,
                     Effect::Say(clip) => {
-                        assert!(!self.mic, "Dora talked into an open microphone");
+                        assert!(!self.mic && !self.chooser, "Dora talked into an open microphone");
                         self.speaking = true;
                         self.said.push(*clip);
                     }
@@ -385,6 +455,7 @@ mod tests {
             assert_eq!(self.visible, *s != State::Closed, "visible in {s:?}");
             assert_eq!(self.keys, keys(s), "keys in {s:?}");
             assert_eq!(self.numbered > 0, matches!(s, State::Listing { .. }), "numbers in {s:?}");
+            assert_eq!(self.chooser, matches!(s, State::Listing { .. }), "list microphone in {s:?}");
             if *s == State::Closed {
                 assert_eq!(self.keys, Keys::default(), "a closed bubble holds no keys");
             }
@@ -527,6 +598,14 @@ mod tests {
                     8 => Event::NothingSaid { turn },
                     9 => Event::Transcribed { turn, result: if rnd(3) == 0 { Err("x".into()) } else { Ok("haz push".into()) } },
                     10 if rnd(3) == 0 => Event::Finished { name: "docs".into(), number: Some(rnd(25) as usize) },
+                    10 if rnd(2) == 0 => Event::Heard {
+                        turn,
+                        spoken: match rnd(4) {
+                            0 => Spoken::All,
+                            1 => Spoken::Cancel,
+                            _ => Spoken::Pick(rnd(7) as usize),
+                        },
+                    },
                     _ if rnd(2) == 0 => Event::Sent { turn, result: Ok("x".into()) },
                     _ => Event::TimedOut { turn },
                 };
@@ -545,6 +624,52 @@ mod tests {
         assert!(matches!(c.state, State::Listing { .. }), "saying it again keeps the list open");
         let (c, _) = drive(&[OPEN3, |_| Event::Pick(2), |_| Event::Wake { rows: rows(3) }]);
         assert!(matches!(c.state, State::Dictating { .. }), "nor does it interrupt a dictation");
+    }
+
+    const SAY3: fn(u64) -> Event = |turn| Event::Heard { turn, spoken: Spoken::Pick(3) };
+
+    #[test]
+    fn saying_la_tres_dictates_to_the_third_after_dora_says_it_back() {
+        let (mut c, mut w) = drive(&[OPEN3]);
+        let fx = c.step(SAY3(c.turn));
+        w.apply(&fx);
+        w.check(&c);
+        assert!(matches!(&c.state, State::Dictating { targets } if targets[0].id == "t3"));
+        let order: Vec<_> = fx.iter().filter(|e| matches!(e, Effect::StopChooser | Effect::Say(_) | Effect::AwaitSpeech | Effect::StartMic { .. })).collect();
+        assert_eq!(order, [&Effect::StopChooser, &Effect::Say(Clip::Picked(3)), &Effect::AwaitSpeech, &Effect::StartMic { turn: c.turn }]);
+    }
+
+    #[test]
+    fn todas_and_cancela_work_like_zero_and_esc() {
+        let (c, w) = drive(&[OPEN3, |turn| Event::Heard { turn, spoken: Spoken::All }]);
+        assert!(matches!(&c.state, State::Dictating { targets } if targets.len() == 3));
+        assert_eq!(w.said.last(), Some(&Clip::PickedAll));
+        let (c, w) = drive(&[OPEN3, |turn| Event::Heard { turn, spoken: Spoken::Cancel }]);
+        assert_eq!(c.state, State::Closed);
+        assert_eq!(w.said.last(), Some(&Clip::Cancelled));
+        assert!(!w.chooser);
+    }
+
+    #[test]
+    fn a_number_not_in_the_list_is_ignored_and_it_keeps_listening() {
+        let (c, w) = drive(&[OPEN3, |turn| Event::Heard { turn, spoken: Spoken::Pick(9) }]);
+        assert!(matches!(c.state, State::Listing { .. }) && w.chooser);
+    }
+
+    #[test]
+    fn a_key_beats_what_was_heard_late() {
+        let (mut c, _) = drive(&[OPEN3]);
+        let listing = c.turn;
+        c.step(Event::Pick(1));
+        assert!(c.step(Event::Heard { turn: listing, spoken: Spoken::Pick(3) }).is_empty());
+        assert!(matches!(&c.state, State::Dictating { targets } if targets[0].id == "t1"));
+    }
+
+    #[test]
+    fn picked_clips_exist_only_for_numbers_dora_can_say() {
+        assert_eq!(Clip::Picked(3).name(), "pick-3");
+        assert_eq!(Clip::PickedAll.name(), "pick-all");
+        assert_eq!(Clip::Picked(21).name(), "here");
     }
 
     #[test]

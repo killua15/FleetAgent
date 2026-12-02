@@ -17,6 +17,43 @@ use tauri::AppHandle;
 
 const OPEN: &str = "F17";
 static LAST: Mutex<Option<(String, usize)>> = Mutex::new(None);
+static HEARD: Mutex<Option<super::conversation::Spoken>> = Mutex::new(None);
+
+static CHOOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A recording to play into the list instead of the microphone, only during
+/// the step that tests it: every other list stays deaf.
+pub fn chooser_audio() -> Option<std::path::PathBuf> {
+    if !CHOOSING.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    std::env::var_os("HANGAR_VOICE_SELFTEST_CHOOSE_WAV").map(Into::into)
+}
+
+pub fn heard(spoken: super::conversation::Spoken) {
+    if let Ok(mut h) = HEARD.lock() {
+        *h = Some(spoken);
+    }
+}
+
+/// Streams a 16-bit mono WAV in real time, then silence, until stopped.
+pub fn play_into(wav: std::path::PathBuf, tx: std::sync::mpsc::SyncSender<Vec<f32>>) -> Result<super::capture::Listening, String> {
+    let bytes = std::fs::read(&wav).map_err(|e| e.to_string())?;
+    let rate = u32::from_le_bytes(bytes.get(24..28).ok_or("bad wav")?.try_into().map_err(|_| "bad wav")?);
+    let mut samples: Vec<f32> = bytes[44..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+    samples.extend(vec![0.0; rate as usize * 3]);
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let handle = std::thread::spawn(move || {
+        for chunk in samples.chunks(rate as usize / 10) {
+            if stop_rx.try_recv().is_ok() || tx.send(chunk.to_vec()).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = stop_rx.recv();
+    });
+    Ok(super::capture::Listening::from_thread(stop_tx, handle, rate))
+}
 
 pub fn active() -> bool {
     std::env::var_os("HANGAR_VOICE_SELFTEST").is_some()
@@ -170,6 +207,24 @@ pub fn start(app: &AppHandle) {
             let good = last == Some(("Listing".to_string(), 5)) && super::bubble::is_visible(&app) == Ok(true);
             ok &= good;
             say(format!("{} the wake phrase opens the list: {last:?}", if good { "ok " } else { "BAD" }));
+            let _ = app.run_on_main_thread(|| press("F16"));
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+
+        // Choosing by voice: the list hears «La tres» (a recording stands in
+        // for the microphone) and goes on to dictate in the third terminal.
+        if std::env::var_os("HANGAR_VOICE_SELFTEST_CHOOSE_WAV").is_some() {
+            CHOOSING.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = app.run_on_main_thread(|| press(OPEN));
+            std::thread::sleep(Duration::from_millis(5000));
+            let heard = HEARD.lock().ok().and_then(|h| *h);
+            let last = LAST.lock().ok().and_then(|l| l.clone());
+            // The dictation's own microphone stays closed in the self-test, so
+            // it ends in Failed: what matters is that it left the list.
+            let good = heard == Some(super::conversation::Spoken::Pick(3)) && last.as_ref().is_some_and(|l| l.0 == "Failed");
+            ok &= good;
+            say(format!("{} the list heard {heard:?} and went on to dictate: {last:?}", if good { "ok " } else { "BAD" }));
+            CHOOSING.store(false, std::sync::atomic::Ordering::Relaxed);
             let _ = app.run_on_main_thread(|| press("F16"));
             std::thread::sleep(Duration::from_millis(1500));
         }

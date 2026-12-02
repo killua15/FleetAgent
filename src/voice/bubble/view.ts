@@ -14,7 +14,7 @@ export interface BubbleRow {
 
 export type BubbleView =
   | { phase: 'closed' }
-  | { phase: 'listing'; rows: BubbleRow[]; ms: number }
+  | { phase: 'listing'; rows: BubbleRow[]; ms: number; voice: boolean }
   | { phase: 'dictating'; targets: string; number: number | null }
   | { phase: 'transcribing'; targets: string }
   | { phase: 'preview'; targets: string; text: string; ms: number }
@@ -43,7 +43,9 @@ export const TITLES: Record<BubbleView['phase'], string> = {
 };
 
 /** Which of the dictation wave's moods each phase uses. */
-export function wavePhase(phase: BubbleView['phase']): DictationPhase {
+export function wavePhase(phase: BubbleView['phase'], listening = false): DictationPhase {
+  // The list listening for «la tres» moves with the voice, like dictation.
+  if (phase === 'listing' && listening) return 'recording';
   switch (phase) {
     case 'dictating':
       return 'recording';
@@ -66,6 +68,11 @@ export function wavePhase(phase: BubbleView['phase']): DictationPhase {
  * clicked. */
 export function listHint(count: number): string {
   return count > 9 ? '1–9 o clic · 0 todas' : `1–${count} o clic · 0 todas`;
+}
+
+/** What to say, for a list that listens. Never a number past the list. */
+export function voiceHint(count: number): string {
+  return `Di «la ${Math.min(3, count)}», «todas» o «cancela»`;
 }
 
 /** `Control+Alt+KeyH` as a Mac spells it: `⌃⌥H`. */

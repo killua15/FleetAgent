@@ -10,7 +10,7 @@ import { resolveStoredTheme } from '../../theme/ThemeProvider';
 import { Button } from '../../components/ui/button';
 import { VoiceWave } from '../VoiceWave';
 import { pushLevel, silence } from '../waveform';
-import { listHint, STATE_LABEL, TITLES, wavePhase, type BubbleView } from './view';
+import { listHint, STATE_LABEL, TITLES, voiceHint, wavePhase, type BubbleView } from './view';
 import styles from './Bubble.module.css';
 
 const applyTheme = () => document.documentElement.setAttribute('data-theme', resolveStoredTheme());
@@ -28,7 +28,7 @@ export function Bubble() {
       if (!alive) return;
       // The theme is picked in the other window; this one finds out on opening.
       applyTheme();
-      if (next.phase !== 'dictating') levels.current = silence();
+      if (next.phase !== 'dictating' && next.phase !== 'listing') levels.current = silence();
       setView(next);
     };
     const offView = listen<BubbleView>('voice-bubble', (e) => {
@@ -96,7 +96,7 @@ export function Bubble() {
           </header>
 
           <div className={styles.waveBox}>
-            <VoiceWave phase={wavePhase(view.phase)} levels={levels} />
+            <VoiceWave phase={wavePhase(view.phase, view.phase === 'listing' && view.voice)} levels={levels} />
           </div>
 
           {view.phase === 'listing' && (
@@ -113,6 +113,7 @@ export function Bubble() {
                 ))}
               </div>
               <Countdown ms={view.ms} />
+              {view.voice && <span className={styles.target}>{voiceHint(view.rows.length)}</span>}
               <div className={styles.foot}>
                 <button className={styles.link} onClick={() => pick(0)}>
                   {listHint(view.rows.length)}

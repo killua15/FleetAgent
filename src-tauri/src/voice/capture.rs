@@ -155,6 +155,15 @@ pub struct Listening {
     pub rate: u32,
 }
 
+impl Listening {
+    /// For the self-test: a thread that plays a recording instead of the
+    /// microphone, stopped the same way.
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    pub(crate) fn from_thread(stop: mpsc::Sender<()>, handle: JoinHandle<()>, rate: u32) -> Self {
+        Self { stop, handle: Some(handle), rate }
+    }
+}
+
 impl Drop for Listening {
     fn drop(&mut self) {
         let _ = self.stop.send(());
