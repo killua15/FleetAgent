@@ -114,16 +114,16 @@ impl Drop for Model {
     }
 }
 
-/// One recognizer over one stream of audio.
-pub struct Detector {
+/// One recognizer over one stream of audio, under one grammar.
+pub struct Recognizer {
     model: Arc<Model>,
     ptr: *mut c_void,
 }
 
-// SAFETY: used from one thread at a time (the listener's worker).
-unsafe impl Send for Detector {}
+// SAFETY: used from one thread at a time (a listener's worker).
+unsafe impl Send for Recognizer {}
 
-impl Detector {
+impl Recognizer {
     pub fn new(model: Arc<Model>, rate: u32, grammar: &str) -> Result<Self, String> {
         let g = CString::new(grammar).map_err(|e| e.to_string())?;
         // SAFETY: the model outlives the recognizer through the Arc.
@@ -135,28 +135,95 @@ impl Detector {
         Ok(Self { model, ptr })
     }
 
-    /// Feeds audio. True when an utterance ended and it held the phrase.
-    pub fn feed(&mut self, samples: &[i16]) -> bool {
+    /// Feeds audio. The JSON result when an utterance has just ended.
+    pub fn feed(&mut self, samples: &[i16]) -> Option<String> {
         if samples.is_empty() {
-            return false;
+            return None;
         }
         let lib = &self.model.lib;
         // SAFETY: the slice is valid for its length; the result string is
         // owned by the recognizer and valid until the next call.
         unsafe {
             if (lib.recognizer_accept_waveform_s)(self.ptr, samples.as_ptr(), samples.len() as c_int) != 1 {
-                return false;
+                return None;
             }
             let result = (lib.recognizer_result)(self.ptr);
-            !result.is_null() && has_phrase(&CStr::from_ptr(result).to_string_lossy())
+            (!result.is_null()).then(|| CStr::from_ptr(result).to_string_lossy().into_owned())
         }
     }
 }
 
-impl Drop for Detector {
+impl Drop for Recognizer {
     fn drop(&mut self) {
         // SAFETY: created by recognizer_new_grm, freed once.
         unsafe { (self.model.lib.recognizer_free)(self.ptr) }
+    }
+}
+
+/// The wake phrase, over a [`Recognizer`].
+pub struct Detector(Recognizer);
+
+impl Detector {
+    pub fn new(model: Arc<Model>, rate: u32, grammar: &str) -> Result<Self, String> {
+        Recognizer::new(model, rate, grammar).map(Self)
+    }
+
+    /// True when an utterance ended and it held the phrase.
+    pub fn feed(&mut self, samples: &[i16]) -> bool {
+        self.0.feed(samples).is_some_and(|r| has_phrase(&r))
+    }
+}
+
+const NUMBERS: [&str; 20] = [
+    "uno", "dos", "tres", "cuatro", "cinco", "seis", "siete", "ocho", "nueve", "diez", "once", "doce", "trece", "catorce", "quince", "dieciséis",
+    "diecisiete", "dieciocho", "diecinueve", "veinte",
+];
+/// Below this confidence on the number, a command is ignored. Set on half the
+/// synthetic voices (December 2026): the lowest at which none of them was
+/// taken for the wrong number, and no phrase that isn't a command chose one.
+pub const CHOICE_CONFIDENCE: f32 = 0.94;
+
+/// Every way to say a choice to a list of `count` terminals: «la tres»,
+/// «número tres», «tres», «todas», «cancela». Only numbers that are in the
+/// list: «dieciocho» can't be mistaken for «ocho» if there are twelve.
+fn commands(count: usize) -> Vec<String> {
+    let numbers = &NUMBERS[..count.min(NUMBERS.len())];
+    let mut out: Vec<String> = numbers.iter().flat_map(|n| [format!("la {n}"), format!("número {n}"), n.to_string()]).collect();
+    out.extend(["todas", "todas las terminales", "cancela", "cancelar"].map(String::from));
+    out
+}
+
+/// The grammar for choosing: the commands, then ordinary words for anything
+/// else to land on. No number is a filler word, so a number is only ever
+/// heard as a command.
+pub fn command_grammar(count: usize, filler: &[String]) -> String {
+    let reserved = |w: &str| NUMBERS.contains(&w) || matches!(w, "todas" | "cancela" | "cancelar" | "número");
+    let mut entries = commands(count);
+    entries.extend(filler.iter().filter(|w| !reserved(w)).cloned());
+    entries.push("[unk]".to_string());
+    serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// What a finished utterance chose, if it was a command and nothing else, and
+/// the number was heard clearly enough.
+pub fn choice(result: &str, count: usize) -> Option<super::conversation::Spoken> {
+    use super::conversation::Spoken;
+    let v: serde_json::Value = serde_json::from_str(result).ok()?;
+    let words: Vec<(&str, f32)> = v.get("result")?.as_array()?.iter().filter_map(|w| Some((w.get("word")?.as_str()?, w.get("conf")?.as_f64()? as f32))).collect();
+    let text = words.iter().map(|w| w.0).collect::<Vec<_>>().join(" ");
+    if !commands(count).contains(&text) {
+        return None;
+    }
+    // «la» and «número» only frame it: the number is what has to be clear.
+    let confidence = words.iter().filter(|w| !matches!(w.0, "la" | "número" | "las" | "terminales")).map(|w| w.1).fold(1.0f32, f32::min);
+    if confidence < CHOICE_CONFIDENCE {
+        return None;
+    }
+    let last = words.last()?.0;
+    match last {
+        "todas" | "terminales" => Some(Spoken::All),
+        "cancela" | "cancelar" => Some(Spoken::Cancel),
+        n => NUMBERS.iter().position(|x| *x == n).map(|i| Spoken::Pick(i + 1)),
     }
 }
 
@@ -298,6 +365,82 @@ mod tests {
             }
         }
         println!("right {right}/{total}; wrong: {wrong:#?}");
+    }
+
+    /// Like `detects_the_phrase_in_real_recordings`, for choosing: lines of
+    /// `expected<TAB>path.wav` in `HANGAR_TEST_VOSK_CMDS` (n, 0 = todas,
+    /// -1 = cancela, x = nothing), against a list of twelve.
+    #[test]
+    #[ignore]
+    fn chooses_from_real_recordings() {
+        use super::super::conversation::Spoken;
+        let (Some(lib), Some(model), Some(list)) =
+            (std::env::var_os("HANGAR_TEST_VOSK_LIB"), std::env::var_os("HANGAR_TEST_VOSK_MODEL"), std::env::var_os("HANGAR_TEST_VOSK_CMDS"))
+        else {
+            return;
+        };
+        let model = Model::load(Path::new(&lib), Path::new(&model)).unwrap();
+        let filler: Vec<String> = serde_json::from_str(include_str!("../../resources/voice/wake-filler.json")).unwrap();
+        let grammar = command_grammar(12, &filler);
+        let (mut right, mut wrong, mut missed, mut false_picks) = (0, Vec::new(), 0, 0);
+        for line in std::fs::read_to_string(list).unwrap().lines() {
+            let (want, path) = line.split_once('\t').unwrap();
+            let bytes = std::fs::read(path).unwrap();
+            let rate = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+            let mut pcm: Vec<i16> = vec![0; rate as usize / 2];
+            pcm.extend(bytes[44..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+            pcm.extend(vec![0; rate as usize]);
+            let mut r = Recognizer::new(model.clone(), rate, &grammar).unwrap();
+            let got = pcm.chunks(rate as usize / 10).find_map(|c| r.feed(c).and_then(|res| choice(&res, 12)));
+            let expect = match want {
+                "x" => None,
+                "0" => Some(Spoken::All),
+                "-1" => Some(Spoken::Cancel),
+                n => Some(Spoken::Pick(n.parse().unwrap())),
+            };
+            match (expect, got) {
+                (None, Some(_)) => false_picks += 1,
+                (None, None) => right += 1,
+                (Some(_), None) => missed += 1,
+                (Some(e), Some(g)) if e == g => right += 1,
+                (Some(_), Some(g)) => wrong.push(format!("{want} -> {g:?} {path}")),
+            }
+        }
+        println!("right {right}, missed {missed}, wrong {}, picked from non-commands {false_picks}: {wrong:#?}", wrong.len());
+    }
+
+    fn said(words: &[(&str, f64)]) -> String {
+        let r: Vec<_> = words.iter().map(|(w, c)| serde_json::json!({ "word": w, "conf": c })).collect();
+        serde_json::json!({ "result": r }).to_string()
+    }
+
+    #[test]
+    fn a_number_alone_or_framed_is_a_choice() {
+        use super::super::conversation::Spoken;
+        assert_eq!(choice(&said(&[("la", 0.5), ("tres", 1.0)]), 12), Some(Spoken::Pick(3)));
+        assert_eq!(choice(&said(&[("número", 1.0), ("doce", 0.99)]), 12), Some(Spoken::Pick(12)));
+        assert_eq!(choice(&said(&[("siete", 0.97)]), 12), Some(Spoken::Pick(7)));
+        assert_eq!(choice(&said(&[("todas", 1.0)]), 3), Some(Spoken::All));
+        assert_eq!(choice(&said(&[("todas", 1.0), ("las", 0.4), ("terminales", 1.0)]), 3), Some(Spoken::All));
+        assert_eq!(choice(&said(&[("cancela", 1.0)]), 3), Some(Spoken::Cancel));
+    }
+
+    #[test]
+    fn a_number_in_a_sentence_a_doubtful_one_or_one_past_the_list_is_not() {
+        assert_eq!(choice(&said(&[("hay", 1.0), ("que", 1.0), ("cargar", 1.0), ("la", 1.0), ("tres", 1.0)]), 12), None);
+        assert_eq!(choice(&said(&[("la", 1.0), ("tres", 0.6)]), 12), None);
+        assert_eq!(choice(&said(&[("la", 1.0), ("quince", 1.0)]), 12), None);
+        assert_eq!(choice(r#"{"text": ""}"#, 12), None);
+        assert_eq!(choice("not json", 12), None);
+    }
+
+    #[test]
+    fn the_command_grammar_offers_only_the_numbers_in_the_list() {
+        let g: Vec<String> = serde_json::from_str(&command_grammar(3, &["de".into(), "tres".into(), "seis".into(), "casa".into()])).unwrap();
+        assert!(g.contains(&"la tres".to_string()) && g.contains(&"casa".to_string()) && g.contains(&"[unk]".to_string()));
+        assert!(!g.iter().any(|w| w.contains("cuatro")), "no fourth terminal");
+        assert!(!g.contains(&"seis".to_string()), "a number is never a filler word");
+        assert_eq!(g.iter().filter(|w| w.as_str() == "tres").count(), 1);
     }
 
     #[test]

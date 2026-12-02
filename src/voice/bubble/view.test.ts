@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { listHint, shortcutFromEvent, shortcutLabel } from './view';
+import { listHint, shortcutFromEvent, shortcutLabel, voiceHint, wavePhase } from './view';
 
 describe('shortcutLabel', () => {
   it('reads the way macOS writes it, modifiers in its order', () => {
@@ -28,6 +28,18 @@ describe('shortcutFromEvent', () => {
   it('uses the physical key, so ⌥ turning H into ˙ does not matter', () => {
     expect(shortcutFromEvent(key('KeyH', { ctrlKey: true, altKey: true }))).toBe('Control+Alt+KeyH');
     expect(shortcutFromEvent(key('Space', { metaKey: true, shiftKey: true }))).toBe('Shift+Super+Space');
+  });
+});
+
+describe('voiceHint', () => {
+  it('suggests a number that is in the list', () => {
+    expect(voiceHint(12)).toBe('Di «la 3», «todas» o «cancela»');
+    expect(voiceHint(2)).toBe('Di «la 2», «todas» o «cancela»');
+  });
+
+  it('moves the wave with the voice only while the list listens', () => {
+    expect(wavePhase('listing', true)).toBe('recording');
+    expect(wavePhase('listing', false)).toBe('starting');
   });
 });
 

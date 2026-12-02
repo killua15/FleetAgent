@@ -33,6 +33,10 @@ CLIPS = {
     "unheard": "No te he oído.",
     "finished": "Ha terminado.",
     **{f"finished-{i}": f"La {word} ha terminado." for i, word in enumerate(NUMBERS, 1)},
+    # What Dora heard when a terminal is chosen by voice, said back before
+    # the dictation opens.
+    **{f"pick-{i}": f"La {word}." for i, word in enumerate(NUMBERS, 1)},
+    "pick-all": "Todas.",
 }
 
 

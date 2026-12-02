@@ -37,6 +37,45 @@ pub struct Listener {
     status: Mutex<WakeStatus>,
     paused_by_user: AtomicBool,
     installing: AtomicBool,
+    /// Loaded once, shared with the bubble's list (`assistant`).
+    model: Mutex<Option<Arc<wake::Model>>>,
+    filler: Mutex<Option<Arc<Vec<String>>>>,
+}
+
+/// Whether the Spanish model is on disk.
+pub fn model_installed(app: &AppHandle) -> bool {
+    models_dir(app).is_some_and(|d| wake::model_installed(&d))
+}
+
+/// The Vosk model, loaded on first use (about a second) and then kept.
+pub fn model(app: &AppHandle) -> Result<Arc<wake::Model>, String> {
+    let l = app.state::<Listener>();
+    let mut slot = l.model.lock().map_err(|_| "voice model lock poisoned".to_string())?;
+    if let Some(m) = slot.as_ref() {
+        return Ok(m.clone());
+    }
+    let lib = std::env::current_exe().map_err(|e| e.to_string())?.parent().and_then(|p| p.parent()).map(|c| c.join("Frameworks/libvosk.dylib")).ok_or("no se encuentra la app")?;
+    if !lib.is_file() {
+        return Err("esta build no incluye el motor de voz".to_string());
+    }
+    let dir = models_dir(app).map(|d| wake::model_dir(&d)).ok_or("no hay carpeta de datos")?;
+    let m = wake::Model::load(&lib, &dir)?;
+    *slot = Some(m.clone());
+    Ok(m)
+}
+
+/// The ordinary words both grammars put around their phrases.
+pub fn filler(app: &AppHandle) -> Result<Arc<Vec<String>>, String> {
+    let l = app.state::<Listener>();
+    let mut slot = l.filler.lock().map_err(|_| "voice filler lock poisoned".to_string())?;
+    if let Some(f) = slot.as_ref() {
+        return Ok(f.clone());
+    }
+    let path = app.path().resolve("resources/voice/wake-filler.json", BaseDirectory::Resource).map_err(|e| e.to_string())?;
+    let words: Vec<String> = serde_json::from_str(&std::fs::read_to_string(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let words = Arc::new(words);
+    *slot = Some(words.clone());
+    Ok(words)
 }
 
 pub fn status(app: &AppHandle) -> WakeStatus {
@@ -175,19 +214,21 @@ fn start(app: &AppHandle, model: &Arc<wake::Model>, grammar: &str) -> Result<Run
 }
 
 pub fn init(app: &AppHandle) {
-    app.manage(Listener { status: Mutex::new(WakeStatus::Off), paused_by_user: AtomicBool::new(false), installing: AtomicBool::new(false) });
+    app.manage(Listener { status: Mutex::new(WakeStatus::Off), paused_by_user: AtomicBool::new(false), installing: AtomicBool::new(false), model: Mutex::new(None), filler: Mutex::new(None) });
     let app = app.clone();
     let _ = std::thread::Builder::new().name("voice-wake-supervisor".into()).spawn(move || {
         let mut running: Option<Running> = None;
-        let mut model: Option<Arc<wake::Model>> = None;
         let mut grammar: Option<String> = None;
         loop {
             match wanted(&app) {
                 Err(why) => {
                     running = None;
                     if why == WakeStatus::Off {
-                        // Off for good: give the model's memory back.
-                        model = None;
+                        // Off for good: give the model's memory back (the
+                        // list keeps its own reference while it listens).
+                        if let Ok(mut m) = app.state::<Listener>().model.lock() {
+                            *m = None;
+                        }
                     }
                     set_status(&app, why);
                 }
@@ -198,20 +239,11 @@ pub fn init(app: &AppHandle) {
                     }
                     if running.is_none() {
                         let opened = (|| {
-                            if model.is_none() {
-                                let lib = std::env::current_exe().map_err(|e| e.to_string())?.parent().and_then(|p| p.parent()).map(|c| c.join("Frameworks/libvosk.dylib")).ok_or("no se encuentra la app")?;
-                                if !lib.is_file() {
-                                    return Err("esta build no incluye el motor de voz".to_string());
-                                }
-                                let dir = models_dir(&app).map(|d| wake::model_dir(&d)).ok_or("no hay carpeta de datos")?;
-                                model = Some(wake::Model::load(&lib, &dir)?);
-                            }
+                            let model = model(&app)?;
                             if grammar.is_none() {
-                                let path = app.path().resolve("resources/voice/wake-filler.json", BaseDirectory::Resource).map_err(|e| e.to_string())?;
-                                let filler: Vec<String> = serde_json::from_str(&std::fs::read_to_string(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-                                grammar = Some(wake::grammar(&filler));
+                                grammar = Some(wake::grammar(&filler(&app)?));
                             }
-                            start(&app, model.as_ref().expect("loaded above"), grammar.as_deref().expect("built above"))
+                            start(&app, &model, grammar.as_deref().expect("built above"))
                         })();
                         match opened {
                             Ok(r) => {

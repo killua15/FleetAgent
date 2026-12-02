@@ -52,6 +52,8 @@ pub struct VoiceSettings {
     /// Listen for «Hangar, ¿estás ahí?» (macOS, beta). The microphone stays
     /// open while it's on.
     pub wake_enabled: bool,
+    /// In the bubble's list, choose by saying «la tres» (needs the same model).
+    pub choose_by_voice: bool,
 }
 
 /// Not ⌃⌥Space: macOS uses it to switch keyboard layouts.
@@ -72,6 +74,7 @@ impl Default for VoiceSettings {
             speak_replies: true,
             announce_finished: true,
             wake_enabled: false,
+            choose_by_voice: true,
         }
     }
 }

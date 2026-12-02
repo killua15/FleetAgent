@@ -164,6 +164,16 @@ export function VoiceSettingsPanel() {
               </span>
             </label>
             {settings.wakeEnabled && wake && <WakeLine wake={wake} onInstall={() => invoke('voice_wake_install').catch((e) => toastError(String(e)))} />}
+            <label className={styles.notifRow}>
+              <Checkbox checked={settings.chooseByVoice} onCheckedChange={(v) => save({ chooseByVoice: v === true })} />
+              <span className={styles.notifInfo}>
+                <span className={styles.notifLabel}>Elegir terminal hablando</span>
+                <span className={styles.notifDescription}>
+                  Con la lista abierta, di «la 3», «todas» o «cancela»; Dora repite lo que entendió antes de abrir el dictado. Usa el mismo
+                  reconocedor, así que necesita la descarga de arriba. Solo admite números de la lista, y si duda no elige.
+                </span>
+              </span>
+            </label>
           </div>
         </section>
       )}

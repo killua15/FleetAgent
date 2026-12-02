@@ -23,6 +23,18 @@ impl Speaker {
         }
     }
 
+    /// Lets the current clip finish, up to `max`.
+    pub fn wait(&mut self, max: std::time::Duration) {
+        let started = std::time::Instant::now();
+        while let Some(child) = self.playing.as_mut() {
+            if !matches!(child.try_wait(), Ok(None)) || started.elapsed() >= max {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        self.hush();
+    }
+
     pub fn hush(&mut self) {
         if let Some(mut child) = self.playing.take() {
             if matches!(child.try_wait(), Ok(None)) {

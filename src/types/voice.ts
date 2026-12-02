@@ -22,6 +22,8 @@ export interface VoiceSettings {
   announceFinished: boolean;
   /** Listen for «Hangar, ¿estás ahí?» (macOS, beta). */
   wakeEnabled: boolean;
+  /** In the bubble's list, choose by saying «la tres». */
+  chooseByVoice: boolean;
 }
 
 /** Mirrors `voice::listener::WakeStatus`. */
