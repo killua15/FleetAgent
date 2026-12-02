@@ -62,13 +62,20 @@ export function Bubble() {
       const height = Math.ceil(el.getBoundingClientRect().height);
       if (height === last || height === 0) return;
       last = height;
-      invoke('voice_bubble_resize', { height }).catch(() => {});
+      invoke('voice_bubble_resize', { height, phase: el.dataset.phase ?? null }).catch(() => {});
     };
     const ro = new ResizeObserver(report);
     ro.observe(el);
     report();
     return () => ro.disconnect();
   }, []);
+
+  // Which state is on screen, for the self-test to time it.
+  useLayoutEffect(() => {
+    const el = root.current;
+    if (el) el.dataset.phase = view.phase;
+    invoke('voice_bubble_resize', { height: Math.ceil(el?.getBoundingClientRect().height ?? 0), phase: view.phase }).catch(() => {});
+  }, [view]);
 
   const cancel = () => invoke('voice_bubble_cancel').catch(() => {});
   const pick = (number: number) => invoke('voice_bubble_pick', { number }).catch(() => {});
@@ -150,7 +157,7 @@ export function Bubble() {
             </>
           )}
 
-          {(view.phase === 'done' || view.phase === 'failed') && <div className={styles.text}>{view.message}</div>}
+          {(view.phase === 'done' || view.phase === 'failed' || view.phase === 'notice') && <div className={styles.text}>{view.message}</div>}
         </section>
       )}
     </div>

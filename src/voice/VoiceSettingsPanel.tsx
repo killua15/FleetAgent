@@ -112,6 +112,23 @@ export function VoiceSettingsPanel() {
               </span>
             </label>
             <ShortcutField value={settings.bubbleShortcut} onSave={(bubbleShortcut) => save({ bubbleShortcut })} />
+            <label className={styles.notifRow}>
+              <Checkbox checked={settings.speakReplies} onCheckedChange={(v) => save({ speakReplies: v === true })} />
+              <span className={styles.notifInfo}>
+                <span className={styles.notifLabel}>Hangar habla</span>
+                <span className={styles.notifDescription}>«Aquí estoy», «Enviado», «Cancelado»… con la voz de Dora. Se calla en cuanto se abre el micrófono.</span>
+              </span>
+            </label>
+            <label className={styles.notifRow}>
+              <Checkbox checked={settings.announceFinished} onCheckedChange={(v) => save({ announceFinished: v === true })} />
+              <span className={styles.notifInfo}>
+                <span className={styles.notifLabel}>Avisar cuando termine</span>
+                <span className={styles.notifDescription}>
+                  Cuando una terminal a la que enviaste algo acaba su turno, la burbuja lo dice 4 segundos («La tres ha terminado»), sin
+                  quitarte ninguna tecla. Una vez por envío.
+                </span>
+              </span>
+            </label>
             {settings.enabled && settings.bubbleEnabled && (
               <StatusLine
                 ok={bubble.registered}

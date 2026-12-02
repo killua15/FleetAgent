@@ -7,12 +7,15 @@
 use super::conversation::{self, Conversation, Effect, Event, Row, State};
 use super::hotkeys::Hotkeys;
 use super::silence::{Silence, Verdict};
+use super::speaker::Speaker;
+use super::watch::Watch;
 use super::{bubble, capture, engine, postprocess, settings, Owner, VoiceState};
 use crate::db::DbConnection;
 use serde::Serialize;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
 /// Gap between the text and its Enter, so a TUI never reads both as one paste.
@@ -24,6 +27,14 @@ pub enum Msg {
     Event(Event),
     /// The settings changed, or whisper was installed.
     Reload,
+    /// A terminal went quiet: maybe one the bubble sent to.
+    Waiting(String),
+    /// The user typed into a terminal, or it closed: no notice for it.
+    Forget(String),
+    /// The ⌥Space panel is about to record.
+    Hush,
+    /// Try the held notices again.
+    Retry,
 }
 
 /// What the bubble's page draws.
@@ -38,6 +49,7 @@ pub enum View {
     Sending,
     Done { message: String },
     Failed { message: String },
+    Notice { message: String },
 }
 
 impl View {
@@ -50,9 +62,10 @@ impl View {
             }
             State::Transcribing { targets } => View::Transcribing { targets: conversation::names(targets) },
             State::Preview { targets, text } => View::Preview { targets: conversation::names(targets), text: text.clone(), ms: conversation::PREVIEW_MS },
-            State::Sending => View::Sending,
+            State::Sending { .. } => View::Sending,
             State::Done { message } => View::Done { message: message.clone() },
             State::Failed { message } => View::Failed { message: message.clone() },
+            State::Notice { message } => View::Notice { message: message.clone() },
         }
     }
 }
@@ -80,6 +93,13 @@ impl Assistant {
     }
 }
 
+/// From code generic over the runtime (the terminals).
+pub fn note<R: tauri::Runtime>(app: &tauri::AppHandle<R>, msg: Msg) {
+    if let Some(assistant) = app.try_state::<Assistant>() {
+        assistant.send(msg);
+    }
+}
+
 pub fn send(app: &AppHandle, msg: Msg) {
     if let Some(assistant) = app.try_state::<Assistant>() {
         assistant.send(msg);
@@ -98,13 +118,69 @@ pub fn init(app: &AppHandle) {
     }
 }
 
+/// What the thread keeps between messages.
+struct Driver {
+    conversation: Conversation,
+    hotkeys: Hotkeys,
+    speaker: Speaker,
+    watch: Watch,
+    /// Notices that arrived while the bubble or a microphone was busy.
+    held: VecDeque<Event>,
+    retrying: bool,
+    speak: bool,
+    announce: bool,
+    started: Instant,
+}
+
+impl Driver {
+    fn now(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+}
+
 fn run(app: AppHandle, tx: Sender<Msg>, rx: Receiver<Msg>) {
-    let mut conversation = Conversation::default();
-    let mut hotkeys = Hotkeys::new(tx.clone());
+    let mut d = Driver {
+        conversation: Conversation::default(),
+        hotkeys: Hotkeys::new(tx.clone()),
+        speaker: Speaker::default(),
+        watch: Watch::default(),
+        held: VecDeque::new(),
+        retrying: false,
+        speak: true,
+        announce: true,
+        started: Instant::now(),
+    };
     while let Ok(msg) = rx.recv() {
+        let conversation = &mut d.conversation;
         let event = match msg {
             Msg::Reload => {
-                reload(&app, &mut hotkeys);
+                (d.speak, d.announce) = reload(&app, &mut d.hotkeys);
+                continue;
+            }
+            Msg::Hush => {
+                d.speaker.hush();
+                continue;
+            }
+            Msg::Forget(id) => {
+                d.watch.forget(&id);
+                continue;
+            }
+            Msg::Waiting(id) => {
+                let now = d.now();
+                if !d.announce || !d.watch.finished(&id, now) {
+                    continue;
+                }
+                // Its place in the grid now, not when it was sent.
+                let row = rows(&app).into_iter().find(|r| r.id == id);
+                let name = row.as_ref().map(|r| r.name.clone()).or_else(|| crate::terminals::grid_rows(&app).into_iter().find(|r| r.0 == id).map(|r| r.1));
+                let Some(name) = name else { continue };
+                d.held.push_back(Event::Finished { name, number: row.map(|r| r.number) });
+                release(&app, &tx, &mut d);
+                continue;
+            }
+            Msg::Retry => {
+                d.retrying = false;
+                release(&app, &tx, &mut d);
                 continue;
             }
             Msg::Event(event) => event,
@@ -117,17 +193,44 @@ fn run(app: AppHandle, tx: Sender<Msg>, rx: Receiver<Msg>) {
                 Event::Toggle { rows: rows(&app) }
             }
         };
-        let effects = conversation.step(event);
-        if effects.is_empty() {
-            continue;
+        step(&app, &tx, &mut d, event);
+        release(&app, &tx, &mut d);
+    }
+}
+
+fn step(app: &AppHandle, tx: &Sender<Msg>, d: &mut Driver, event: Event) {
+    let effects = d.conversation.step(event);
+    if effects.is_empty() {
+        return;
+    }
+    // Before the effects, so the page is already right when it appears.
+    publish(app, View::of(&d.conversation.state));
+    for effect in effects {
+        carry_out(app, tx, d, effect);
+    }
+    #[cfg(debug_assertions)]
+    super::selftest::note(&d.conversation.state, d.hotkeys.held());
+}
+
+/// Shows the next held notice, once nothing else is going on: never over a
+/// bubble in use, and never while someone is dictating.
+fn release(app: &AppHandle, tx: &Sender<Msg>, d: &mut Driver) {
+    if d.held.is_empty() || d.conversation.state != State::Closed {
+        return;
+    }
+    if app.state::<VoiceState>().is_recording() {
+        if !d.retrying {
+            d.retrying = true;
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(2));
+                let _ = tx.send(Msg::Retry);
+            });
         }
-        // Before the effects, so the page is already right when it appears.
-        publish(&app, View::of(&conversation.state));
-        for effect in effects {
-            carry_out(&app, &tx, &mut hotkeys, effect);
-        }
-        #[cfg(debug_assertions)]
-        super::selftest::note(&conversation.state, hotkeys.held());
+        return;
+    }
+    if let Some(event) = d.held.pop_front() {
+        step(app, tx, d, event);
     }
 }
 
@@ -147,8 +250,11 @@ fn rows(app: &AppHandle) -> Vec<Row> {
     conversation::number_rows(&order, crate::terminals::grid_rows(app))
 }
 
-fn reload(app: &AppHandle, hotkeys: &mut Hotkeys) {
+/// Registers the shortcut as the settings say, and returns whether Dora talks
+/// and whether finished terminals are announced.
+fn reload(app: &AppHandle, hotkeys: &mut Hotkeys) -> (bool, bool) {
     let s = settings::read(&app.state::<DbConnection>());
+    let voice = (s.speak_replies, s.announce_finished);
     // Without whisper the shortcut would only take a key from other apps.
     let ready = if s.enabled && s.bubble_enabled { engine::preflight(&s) } else { Ok(()) };
     let want = s.enabled && s.bubble_enabled && ready.is_ok();
@@ -162,9 +268,15 @@ fn reload(app: &AppHandle, hotkeys: &mut Hotkeys) {
         *status = ShortcutStatus { registered: want && result.is_ok(), error: result.err() };
     }
     let _ = app.emit_to("main", "voice-bubble-shortcut", ());
+    #[cfg(debug_assertions)]
+    if super::selftest::active() {
+        // It runs while the user works: not a sound.
+        return (false, voice.1);
+    }
+    voice
 }
 
-fn carry_out(app: &AppHandle, tx: &Sender<Msg>, hotkeys: &mut Hotkeys, effect: Effect) {
+fn carry_out(app: &AppHandle, tx: &Sender<Msg>, d: &mut Driver, effect: Effect) {
     match effect {
         Effect::Show => {
             if let Err(e) = bubble::show(app) {
@@ -178,7 +290,17 @@ fn carry_out(app: &AppHandle, tx: &Sender<Msg>, hotkeys: &mut Hotkeys, effect: E
                 log::error!("voice: the bubble can't be hidden: {e}");
             }
         }
-        Effect::Keys(keys) => hotkeys.borrow(app, keys),
+        Effect::Keys(keys) => d.hotkeys.borrow(app, keys),
+        Effect::Say(clip) => {
+            if d.speak {
+                d.speaker.say(app, clip);
+            }
+        }
+        Effect::Hush => d.speaker.hush(),
+        Effect::Watch(ids) => {
+            let now = d.now();
+            d.watch.sent(ids, now);
+        }
         Effect::StartMic { turn } => {
             if let Err(message) = start_mic(app, tx, turn) {
                 let _ = tx.send(Msg::Event(Event::MicFailed { turn, message }));

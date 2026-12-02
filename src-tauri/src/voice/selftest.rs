@@ -107,13 +107,46 @@ pub fn start(app: &AppHandle) {
             if app.run_on_main_thread(move || press(key)).is_err() {
                 ok = false;
             }
-            std::thread::sleep(Duration::from_millis(1500));
+            // How long the page takes to draw the new state: a page that is
+            // behind shows the old one, cut to the old height.
+            let t = std::time::Instant::now();
+            let want = state.to_lowercase();
+            let mut drawn = None;
+            while t.elapsed() < Duration::from_millis(1500) {
+                std::thread::sleep(Duration::from_millis(10));
+                if drawn.is_none() {
+                    if let Some((phase, at)) = super::page_phase() {
+                        if phase == want && at >= t {
+                            drawn = Some(at.duration_since(t).as_millis());
+                        }
+                    }
+                }
+            }
+            say(format!("    page drew {want} after {drawn:?} ms, height now {:?}", super::page_height()));
             let visible = super::bubble::is_visible(&app);
             let last = LAST.lock().ok().and_then(|l| l.clone());
             let good = last == Some((state.to_string(), keys)) && visible == Ok(state != "Closed");
             ok &= good;
             say(format!("{} {key}: {last:?} visible={visible:?} page={:?}", if good { "ok " } else { "BAD" }, super::page_height()));
         }
+        // A finished terminal: shown, holding no keys, gone after 4 s.
+        super::assistant::send(&app, super::assistant::Msg::Event(super::conversation::Event::Finished { name: "panel 3".into(), number: Some(3) }));
+        std::thread::sleep(Duration::from_millis(1000));
+        let last = LAST.lock().ok().and_then(|l| l.clone());
+        let notice = last == Some(("Notice".to_string(), 0)) && super::bubble::is_visible(&app) == Ok(true);
+        std::thread::sleep(Duration::from_millis(4500));
+        let last = LAST.lock().ok().and_then(|l| l.clone());
+        let gone = last == Some(("Closed".to_string(), 0)) && super::bubble::is_visible(&app) == Ok(false);
+        ok &= notice && gone;
+        say(format!("{} notice shown without keys, then gone: {last:?}", if notice && gone { "ok " } else { "BAD" }));
+
+        // Every clip Dora can say is inside the app.
+        use super::conversation::{Clip, SPOKEN_NUMBERS};
+        let clips: Vec<Clip> = [Clip::Here, Clip::Sent, Clip::Cancelled, Clip::Unheard, Clip::Finished(None)].into_iter().chain((1..=SPOKEN_NUMBERS).map(|n| Clip::Finished(Some(n)))).collect();
+        let missing: Vec<String> = clips.iter().filter(|c| super::speaker::file(&app, **c).is_none()).map(|c| c.name()).collect();
+        ok &= missing.is_empty();
+        say(format!("{} {} clips bundled, missing {missing:?}", if missing.is_empty() { "ok " } else { "BAD" }, clips.len() - missing.len()));
+
         // Left open: it has to close by itself.
         let _ = app.run_on_main_thread(|| press(OPEN));
         std::thread::sleep(Duration::from_millis(super::conversation::LIST_MS + 1500));
