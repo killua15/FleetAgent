@@ -14,7 +14,19 @@ import { collectForgeHosts, matchesForgeHost, resolveForgeHost } from '../lib/fo
 import type { ProjectGitOverview, WorktreeGitStatus, WorktreePruneResult } from '../types/gitPanel';
 import type { Session } from '../types/session';
 import { FORGE_CHANGE_SHORT, FORGE_LABEL, FORGE_SIGIL, type PrComment, type ProjectPrInbox } from '../types/pullRequest';
+import {
+  deletionRisks,
+  formatBytes,
+  isDeletable,
+  isSafeToDelete,
+  totalBytes,
+  visibleWorktrees,
+  worktreeKey,
+} from '../lib/worktreeCleanup';
 import styles from './GitPanel.module.css';
+
+/** Where the "Hangar's only / All" choice is remembered between visits. */
+const HANGAR_ONLY_KEY = 'gitPanel.hangarWorktreesOnly';
 
 /** One in-flight git action, keyed by path+verb — lets each worktree's own
  * buttons show a spinner independently instead of freezing the whole panel
@@ -98,17 +110,64 @@ export function GitPanel() {
     }
   };
 
-  // Throws rather than toasting: `ConfirmDeleteDialog` shows the error in the
-  // dialog the user is still looking at.
-  const deleteWorktree = async (projectId: string, wt: WorktreeGitStatus, deleteBranch: boolean) => {
+  // A session's worktree goes with its session (folder, branch, DB row); an
+  // orphan has only the folder and, if asked, its branch.
+  const removeOne = async (projectId: string, wt: WorktreeGitStatus, deleteBranch: boolean) => {
     if (wt.sessionId) {
       await invoke('delete_session', { sessionId: wt.sessionId });
     } else {
       await invoke('remove_worktree', { projectId, path: wt.path, deleteBranch });
     }
+  };
+
+  // Throws rather than toasting: `ConfirmDeleteDialog` shows the error in the
+  // dialog the user is still looking at.
+  const deleteWorktree = async (projectId: string, wt: WorktreeGitStatus, deleteBranch: boolean) => {
+    await removeOne(projectId, wt, deleteBranch);
     await load();
     toastSuccess(`Deleted ${wt.sessionName}`);
   };
+
+  // One after another, not in parallel: they share the repo's git lock and
+  // the database. A failure doesn't stop the rest — it's reported at the end,
+  // in the dialog, once everything that could go has gone.
+  const deleteSelected = async (projectId: string, worktrees: WorktreeGitStatus[]) => {
+    const failures: string[] = [];
+    for (const wt of worktrees) {
+      try {
+        await removeOne(projectId, wt, true);
+      } catch (e) {
+        failures.push(`${wt.sessionName}: ${String(e)}`);
+      }
+    }
+    setSelection(new Set());
+    await load();
+    const deleted = worktrees.length - failures.length;
+    if (failures.length > 0) {
+      throw new Error(`Deleted ${deleted}, ${failures.length} failed — ${failures.join('; ')}`);
+    }
+    toastSuccess(`Deleted ${deleted} worktree${deleted === 1 ? '' : 's'}`);
+  };
+
+  const [hangarOnly, setHangarOnlyState] = useState(() => localStorage.getItem(HANGAR_ONLY_KEY) !== '0');
+  const setHangarOnly = (value: boolean) => {
+    localStorage.setItem(HANGAR_ONLY_KEY, value ? '1' : '0');
+    setHangarOnlyState(value);
+    setSelection(new Set());
+  };
+  const [selection, setSelection] = useState<Set<string>>(new Set());
+  const toggleSelected = (key: string) =>
+    setSelection((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+
+  // Sizes by path, measured after the list paints — walking a node_modules
+  // can take seconds, and the rest of the panel shouldn't wait for it.
+  const [sizes, setSizes] = useState<Record<string, number>>({});
+  const [measuring, setMeasuring] = useState(false);
 
   const [pruning, setPruning] = useState(false);
   const pruneWorktrees = async (projectId: string) => {
@@ -139,6 +198,41 @@ export function GitPanel() {
   }, [activeHost, overview]);
 
   const selected = visibleProjects.find((p) => p.projectId === selectedProjectId);
+  const shownWorktrees = selected ? visibleWorktrees(selected.worktrees, hangarOnly) : [];
+  const hiddenCount = selected ? selected.worktrees.length - shownWorktrees.length : 0;
+  const selectedWorktrees = shownWorktrees.filter((wt) => selection.has(worktreeKey(wt)));
+  const safeWorktrees = shownWorktrees.filter(isSafeToDelete);
+
+  // Another project, another set of cards: a selection never carries over.
+  useEffect(() => {
+    setSelection(new Set());
+  }, [selectedProjectId]);
+
+  useEffect(() => {
+    const paths = (selected?.worktrees ?? []).filter((wt) => !wt.missing).map((wt) => wt.path);
+    if (paths.length === 0) {
+      setMeasuring(false);
+      return;
+    }
+    let cancelled = false;
+    setMeasuring(true);
+    invoke<{ path: string; bytes: number }[]>('worktree_disk_usage', { paths })
+      .then((result) => {
+        if (cancelled) return;
+        setSizes((prev) => {
+          const next = { ...prev };
+          for (const { path, bytes } of result) next[path] = bytes;
+          return next;
+        });
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setMeasuring(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selected]);
 
   return (
     <div className={styles.screen}>
@@ -209,8 +303,42 @@ export function GitPanel() {
               <GitIdentityForm projectId={selected.projectId} projectName={selected.projectName} />
 
               <div className={styles.sectionHeader}>
-                <span className={styles.sectionLabel}>WORKTREES · {selected.worktrees.length}</span>
+                <span className={styles.sectionLabel}>
+                  WORKTREES · {shownWorktrees.length}
+                  {shownWorktrees.length > 0 && (measuring ? ' · measuring…' : ` · ${formatBytes(totalBytes(shownWorktrees, sizes))}`)}
+                </span>
                 <span className={styles.spacer} />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  aria-pressed={hangarOnly}
+                  onClick={() => setHangarOnly(true)}
+                  title="Only worktrees Hangar created, under .hangar/worktrees"
+                >
+                  Hangar's
+                </Button>
+                <Button size="sm" variant="outline" aria-pressed={!hangarOnly} onClick={() => setHangarOnly(false)} title="Every worktree git knows about">
+                  All{hiddenCount > 0 && hangarOnly ? ` (+${hiddenCount})` : ''}
+                </Button>
+                {safeWorktrees.length > 0 && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setSelection(new Set(safeWorktrees.map(worktreeKey)))}
+                    title="Select every worktree with no uncommitted changes and no commits missing from origin"
+                  >
+                    ☑ Select safe ({safeWorktrees.length})
+                  </Button>
+                )}
+                {selectedWorktrees.length > 0 && (
+                  <BulkDeleteButton
+                    worktrees={selectedWorktrees}
+                    defaultBranch={selected.defaultBranch}
+                    bytes={totalBytes(selectedWorktrees, sizes)}
+                    onClear={() => setSelection(new Set())}
+                    onDelete={() => deleteSelected(selected.projectId, selectedWorktrees)}
+                  />
+                )}
                 {selected.worktrees.some((wt) => wt.missing) && (
                   <Button
                     size="sm"
@@ -223,11 +351,18 @@ export function GitPanel() {
                   </Button>
                 )}
               </div>
-              {selected.worktrees.length === 0 && <span className={styles.dimText}>No worktrees for this project.</span>}
-              {selected.worktrees.map((wt) => (
+              {shownWorktrees.length === 0 && (
+                <span className={styles.dimText}>
+                  {hiddenCount > 0 ? `No worktrees made by Hangar — ${hiddenCount} other${hiddenCount === 1 ? '' : 's'} under All.` : 'No worktrees for this project.'}
+                </span>
+              )}
+              {shownWorktrees.map((wt) => (
                 <WorktreeCard
-                  key={wt.sessionId ?? wt.path}
+                  key={worktreeKey(wt)}
                   worktree={wt}
+                  size={sizes[wt.path]}
+                  selected={selection.has(worktreeKey(wt))}
+                  onToggleSelected={isDeletable(wt) ? () => toggleSelected(worktreeKey(wt)) : undefined}
                   defaultBranch={selected.defaultBranch}
                   busy={busyKey}
                   pendingComments={wt.linkedPr ? commentsForPr(wt.linkedPr.id) : []}
@@ -375,6 +510,9 @@ function RepoCard({
 
 function WorktreeCard({
   worktree,
+  size,
+  selected,
+  onToggleSelected,
   defaultBranch,
   busy,
   pendingComments,
@@ -390,6 +528,11 @@ function WorktreeCard({
   onOpenComments,
 }: {
   worktree: WorktreeGitStatus;
+  /** Bytes on disk; undefined until measured (and for a missing folder). */
+  size: number | undefined;
+  selected: boolean;
+  /** Absent when there's nothing the panel could delete. */
+  onToggleSelected?: () => void;
   defaultBranch: string | null;
   busy: BusyKey | null;
   pendingComments: PrComment[];
@@ -412,6 +555,15 @@ function WorktreeCard({
   return (
     <div className={worktree.missing ? styles.repoCardMissing : styles.repoCard}>
       <div className={styles.repoCardHeader}>
+        {onToggleSelected && (
+          <input
+            type="checkbox"
+            className={styles.selectBox}
+            checked={selected}
+            onChange={onToggleSelected}
+            aria-label={`Select ${worktree.sessionName} for deletion`}
+          />
+        )}
         {onOpenSession ? (
           <button className={styles.sessionLink} onClick={onOpenSession} title="Open this session in Hangar">
             {worktree.sessionName}
@@ -455,6 +607,11 @@ function WorktreeCard({
           </button>
         )}
         <span className={styles.spacer} />
+        {size !== undefined && !worktree.missing && (
+          <span className={styles.sizeBadge} title="Space this worktree takes on disk">
+            {formatBytes(size)}
+          </span>
+        )}
         {worktree.branch && <span className={styles.branchBadge}>⑃ {worktree.branch}</span>}
         {!worktree.missing && <AheadBehind ahead={worktree.ahead} behind={worktree.behind} />}
         {worktree.dirty && <span className={styles.dirtyDot} title="Uncommitted changes" />}
@@ -509,10 +666,7 @@ function WorktreeDeleteButton({
   onDelete: (deleteBranch: boolean) => Promise<void>;
 }) {
   const [deleteBranch, setDeleteBranch] = useState(false);
-  const risks = [
-    worktree.dirty && 'it has uncommitted changes',
-    worktree.ahead > 0 && `${worktree.ahead} commit${worktree.ahead === 1 ? ' is' : 's are'} not on ${defaultBranch ? `origin/${defaultBranch}` : 'the upstream'}`,
-  ].filter(Boolean);
+  const risks = deletionRisks(worktree, defaultBranch);
   const what = isOrphan
     ? `Removes the folder ${worktree.path}.`
     : worktree.missing
@@ -537,6 +691,63 @@ function WorktreeDeleteButton({
         </label>
       )}
     </ConfirmDeleteDialog>
+  );
+}
+
+/** Deletes every selected worktree with one confirmation — folders, branches
+ * and sessions — naming the ones that would lose work, so a "select all" never
+ * takes uncommitted changes or unpushed commits without saying so. */
+function BulkDeleteButton({
+  worktrees,
+  defaultBranch,
+  bytes,
+  onClear,
+  onDelete,
+}: {
+  worktrees: WorktreeGitStatus[];
+  defaultBranch: string | null;
+  bytes: number;
+  onClear: () => void;
+  onDelete: () => Promise<void>;
+}) {
+  const atRisk = worktrees
+    .map((wt) => ({ wt, risks: deletionRisks(wt, defaultBranch) }))
+    .filter(({ risks }) => risks.length > 0);
+  const n = worktrees.length;
+  const size = bytes > 0 ? ` · ${formatBytes(bytes)}` : '';
+  return (
+    <>
+      <Button size="sm" variant="ghost" onClick={onClear}>
+        Clear
+      </Button>
+      <ConfirmDeleteDialog
+        trigger={
+          <Button size="sm" variant="destructive">
+            ✕ Delete {n}
+            {size}
+          </Button>
+        }
+        title={`Delete ${n} worktree${n === 1 ? '' : 's'}?`}
+        description={`Removes each folder, its branch and its Hangar session${bytes > 0 ? `, freeing about ${formatBytes(bytes)}` : ''}. This can't be undone.`}
+        confirmLabel={`Delete ${n}`}
+        onConfirm={onDelete}
+      >
+        <ul className={styles.bulkList}>
+          {worktrees.map((wt) => (
+            <li key={worktreeKey(wt)}>
+              <code>{wt.sessionName}</code>
+              {wt.branch && <span className={styles.dimText}> ⑃ {wt.branch}</span>}
+            </li>
+          ))}
+        </ul>
+        {atRisk.length > 0 && (
+          <p className={styles.bulkWarning}>
+            Careful:{' '}
+            {atRisk.map(({ wt, risks }) => `${wt.sessionName} — ${risks.join(', and ')}`).join('; ')}.
+          </p>
+        )}
+      </ConfirmDeleteDialog>
+    </>
   );
 }
 
