@@ -840,11 +840,96 @@ pub async fn get_worktree_file_diff<R: Runtime>(app: AppHandle<R>, path: String,
     .await
 }
 
+/// Bytes a folder takes on disk, walked without following symlinks — a link
+/// into a shared cache isn't space this folder would give back. On unix it
+/// counts allocated blocks (what `du` reports, so sparse files don't inflate
+/// it) and a hard-linked file once, since pnpm-style stores link the same
+/// inode into every `node_modules`. Unreadable entries are skipped: a size
+/// that is slightly low beats no size at all.
+pub(crate) fn dir_size(root: &Path) -> u64 {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    #[cfg(unix)]
+    let mut seen_inodes = std::collections::HashSet::<(u64, u64)>::new();
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.path().symlink_metadata() else { continue };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(entry.path());
+            }
+            #[cfg(unix)]
+            {
+                if meta.nlink() > 1 && !meta.is_dir() && !seen_inodes.insert((meta.dev(), meta.ino())) {
+                    continue;
+                }
+                total += meta.blocks() * 512;
+            }
+            #[cfg(not(unix))]
+            {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
+/// One worktree's size, as `worktree_disk_usage` returns it.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeSize {
+    pub path: String,
+    pub bytes: u64,
+}
+
+/// How much each worktree weighs on disk — what tells you which ones to
+/// delete first. Separate from `get_git_overview` on purpose: walking a
+/// `node_modules` can take seconds, and the panel shouldn't wait for it to
+/// paint. One thread per folder, since they're independent trees.
+#[tauri::command]
+pub async fn worktree_disk_usage(paths: Vec<String>) -> Result<Vec<WorktreeSize>, String> {
+    crate::blocking::run_blocking(move || {
+        let walks: Vec<_> = paths
+            .into_iter()
+            .map(|path| std::thread::spawn(move || WorktreeSize { bytes: dir_size(Path::new(&path)), path }))
+            .collect();
+        walks.into_iter().filter_map(|walk| walk.join().ok()).collect()
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
     use uuid::Uuid;
+
+    /// A link to a big file outside the tree isn't counted, a nested folder is,
+    /// and a missing folder is just zero.
+    #[test]
+    fn dir_size_counts_nested_files_and_skips_symlinks() {
+        let root = make_temp_dir("size");
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/data.bin"), vec![1u8; 64 * 1024]).unwrap();
+        let outside = make_temp_dir("size-outside");
+        std::fs::write(outside.join("big.bin"), vec![1u8; 1024 * 1024]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("big.bin"), root.join("link.bin")).unwrap();
+
+        let size = dir_size(&root);
+        assert!(size >= 64 * 1024, "the nested file counts: {size}");
+        assert!(size < 1024 * 1024, "the symlinked megabyte doesn't: {size}");
+        assert_eq!(dir_size(&root.join("nope")), 0);
+
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&outside).ok();
+    }
 
     fn make_temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("hangar-test-gitpanel-{label}-{}", Uuid::new_v4()));
