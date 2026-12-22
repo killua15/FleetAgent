@@ -1,0 +1,29 @@
+/** One block of Hangar's features an agent's profile can turn on (spec 13). */
+export interface ToolBlock {
+  id: string;
+  label: string;
+  about: string;
+  /** What «leer y proponer» adds; `null` when the block only reads. */
+  proposes: string | null;
+  read: string[];
+  propose: string[];
+}
+
+export type ToolLevel = 'read' | 'propose';
+
+/** Something an agent proposed and the user decides. */
+export interface AgentAction {
+  id: string;
+  agentId: string;
+  agentName: string;
+  block: string;
+  tool: string;
+  projectName: string | null;
+  target: string;
+  summary: string;
+  /** The text the user may edit before approving. */
+  text: string | null;
+  state: 'proposed' | 'rejected' | 'done' | 'failed';
+  note: string | null;
+  createdAt: string;
+}
