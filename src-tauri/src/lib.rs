@@ -1,4 +1,5 @@
 mod agent_mcp;
+mod agents;
 mod ai_oneshot;
 mod app_data;
 mod auto_continue;
@@ -106,6 +107,12 @@ pub fn chat_mcp_main(argv: &[String]) -> bool {
 }
 
 pub fn run() {
+    // `hangar agent …` / `hangar agents` answer on the console and exit before
+    // any window exists.
+    #[cfg(unix)]
+    if let Some(code) = agents::cli::run_from_args() {
+        std::process::exit(code);
+    }
     let builder = tauri::Builder::default();
     // First, as the plugin asks: a second launch hands over to this one and
     // exits before anything else starts. See Cargo.toml for why not on macOS.
@@ -169,6 +176,14 @@ pub fn run() {
             app.manage(UsageCache::new());
             app.manage(PendingApprovals::new());
             app.manage(TerminalRegistry::new());
+            // The console's way in (`hangar agent …`), once the registry exists.
+            agents::ipc::serve(app.handle().clone());
+            // The agents' own tools (push, merge request), before any terminal
+            // is restored.
+            agents::mcp::start(app.handle());
+            // Reads the trackers' statuses for the cards' dependencies (spec 6).
+            agents::deps::watch(app.handle().clone());
+            agents::heartbeat::watch(app.handle().clone());
             app.manage(RestoreGuard::new());
             app.manage(task_sources::cache::TaskCache::new());
             // The PID file sits with the database, so a dev instance
@@ -518,6 +533,57 @@ pub fn run() {
             commands::git_panel::checkout_branch,
             commands::git_panel::get_worktree_changes,
             commands::git_panel::get_worktree_file_diff,
+            agents::commands::list_agents,
+            agents::commands::save_agent,
+            agents::commands::delete_agent,
+            agents::commands::describe_agent_place,
+            agents::commands::open_agent_terminal,
+            agents::commands::console_command_status,
+            agents::activity::agents_activity,
+            agents::check::check_agent,
+            agents::memory::list_agent_notes,
+            agents::memory::delete_agent_note,
+            agents::memory::resolve_proposed_decision,
+            agents::memory::get_memory_settings,
+            agents::memory::save_memory_roles,
+            agents::memory::propose_memory_roles,
+            agents::memory::preview_memory,
+            agents::board::list_agent_cards,
+            agents::board::start_agent_cards,
+            agents::board::open_agent_card,
+            agents::board::remove_agent_card,
+            agents::board::pause_agent_card,
+            agents::board::resume_agent_card,
+            agents::board::agent_board_remote,
+            agents::remote::remote_agent_call,
+            agents::remote::remote_agent_start,
+            agents::remote::remote_agent_stop,
+            agents::remote::agent_machines,
+            agents::remote::save_agent_machines,
+            agents::remote::set_agent_card_machine,
+            agents::chief::open_chief,
+            agents::chief::chief_proposals,
+            agents::chief::decide_chief_proposals,
+            agents::board::set_card_feature,
+            agents::board::get_task_roles,
+            agents::board::save_task_roles,
+            agents::board::card_feature_options,
+            agents::desk::open_agent_desk,
+            agents::deps::dependency_graph,
+            agents::deps::decide_dependencies,
+            agents::deps::get_dep_rules,
+            agents::deps::save_dep_rules,
+            agents::deps::refresh_dependencies,
+            agents::policy::get_integration_policy,
+            agents::policy::save_integration_policy,
+            agents::policy::compare_integration_policy,
+            agents::policy::merge_verdict,
+            agents::heartbeat::card_threads,
+            agents::heartbeat::check_card_now,
+            agents::questions::list_agent_questions,
+            agents::questions::get_agent_question,
+            agents::questions::answer_agent_question,
+            agents::commands::install_console_command,
             commands::agent_nodes::list_agent_nodes,
             commands::agent_nodes::create_agent_node,
             commands::agent_nodes::update_agent_node,
@@ -692,6 +758,7 @@ pub fn run() {
             bridge::peers::set_remote_access,
             bridge::peers::remote_seal,
             bridge::peers::remote_open,
+            bridge::outbound::bridge_peer_call_done,
             terminals::remote_attach_terminal,
             terminals::remote_detach_terminal,
             terminals::list_remote_viewers,

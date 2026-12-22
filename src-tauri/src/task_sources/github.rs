@@ -109,6 +109,9 @@ pub(crate) fn parse_issues(raw: &str, source_id: &str, repo: &str) -> Result<Vec
                     .map(str::to_string)
                     .or_else(|| Some(repo.to_string()).filter(|r| !r.is_empty())),
                 suggested_branch: String::new(),
+                parent: None,
+                depends_on: Vec::new(),
+                order: None,
             })
         })
         .collect())

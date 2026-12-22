@@ -365,7 +365,9 @@ CREATE TABLE IF NOT EXISTS turn_usage (
 -- (and account, and transcript) and drops dead rows instead.
 CREATE TABLE IF NOT EXISTS open_terminals (
   id           TEXT PRIMARY KEY,
-  target_kind  TEXT NOT NULL CHECK (target_kind IN ('project','session')),
+  -- 'directory': an agent opened on a folder that isn't a project or a
+  -- session; `source_id` is then the absolute path.
+  target_kind  TEXT NOT NULL CHECK (target_kind IN ('project','session','directory')),
   source_id    TEXT NOT NULL,
   account_id   TEXT,
   session_uuid TEXT,
@@ -380,6 +382,13 @@ CREATE TABLE IF NOT EXISTS open_terminals (
   -- Continues on its own when its usage limit resets (see `auto_continue.rs`).
   -- Decides the `--settings` the CLI starts with, so a restore needs it.
   auto_continue INTEGER NOT NULL DEFAULT 0,
+  -- The agent this terminal runs (`crate::agents`), and whether in plan mode.
+  agent_id     TEXT,
+  read_only    INTEGER NOT NULL DEFAULT 0,
+  -- The board card it works (`crate::agents::cards`), so a restore keeps it.
+  card_id      TEXT,
+  -- The project whose desk it is (`crate::agents::desk`), so a restore keeps it.
+  desk_project_id TEXT,
   created_at   TEXT NOT NULL
 );
 

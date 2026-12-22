@@ -42,6 +42,13 @@ const FORWARDED_EVENTS = [
   'permission-request',
   'pr-comments-found',
   'queue-updated',
+  // Agents (spec 10). The three `*-changed` carry nothing: the phone asks for
+  // `agent_board_remote` again. `agent-question` carries the question the
+  // moment it is asked, so it can be answered without the 30-minute wait.
+  'agent-cards-changed',
+  'agent-questions-changed',
+  'agent-deps-changed',
+  'agent-question',
   // Raw PTY bytes. Rust addresses each one to the machine that attached that
   // terminal and never to the phone (`bridge_event`), so listing it here does
   // not widen what the phone gets.

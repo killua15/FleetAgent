@@ -43,3 +43,4 @@ contract/.bridge-session.json
 # Lo que el CLI de Supabase deja al enlazar el proyecto: refs, versiones y la
 # cadena de conexión de la base remota. Estado de esta máquina, no del repo.
 supabase/.temp/
+docs/agentes/legado-cadenas/

@@ -31,6 +31,11 @@ fn glab_output(host: &str, args: &[&str]) -> Result<std::process::Output, String
 }
 
 /// A `GET` against the instance's REST API, parsed.
+/// `glab` with this host, for `super::merge`.
+pub(crate) fn glab_output_for(host: &str, args: &[&str]) -> Result<std::process::Output, String> {
+    glab_output(host, args)
+}
+
 fn glab_api_json(host: &str, endpoint: &str) -> Result<Value, String> {
     let output = glab_output(host, &["api", endpoint])?;
     if !output.status.success() {
@@ -402,6 +407,13 @@ pub fn default_branch(repo: &RepoRef) -> Option<String> {
 /// codebase to prevent, and the REST endpoint answers with `{iid, web_url}`
 /// deterministically. The trade-off, stated plainly: this bypasses GitLab's
 /// merge-request description templates, since the body is sent verbatim.
+/// Names (or wildcard patterns such as `release/*`) of the project's
+/// protected branches. `None` when they can't be read.
+pub fn protected_branches(repo: &RepoRef) -> Option<Vec<String>> {
+    let json = glab_api_json(&repo.host, &format!("projects/{}/protected_branches?per_page=100", encoded_path(repo))).ok()?;
+    Some(json.as_array()?.iter().filter_map(|b| b.get("name").and_then(Value::as_str).map(str::to_string)).collect())
+}
+
 pub fn create_change_request(repo: &RepoRef, req: &NewChangeRequest) -> Result<CreatedChangeRequest, String> {
     let endpoint = format!("projects/{}/merge_requests", encoded_path(repo));
     let output = glab_output(

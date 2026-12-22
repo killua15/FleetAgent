@@ -514,6 +514,56 @@ entero sería un agujero. Si hace falta algún ajuste concreto, se saca uno a un
 
 ---
 
+## 18 · Agentes residentes: el tablero y sus preguntas
+
+Spec 10 de los agentes (`docs/agentes/spec-10-movil.md`). Del lado de Hangar ya
+está todo: comandos, eventos y sus campos. Las pantallas faltan en la app móvil.
+**Sin poderes nuevos:** lo que el escritorio no deja hacer, el móvil tampoco.
+Ni fusionar, ni aprobar, ni mover tareas, ni decidir dependencias, ni crear o
+quitar tarjetas.
+
+### Flujo: contestar una pregunta sin esperar
+
+1. Una tarjeta pregunta (`AskUserQuestion`). El hook de Hangar la retiene hasta
+   30 minutos.
+2. Llega `agent-question` con la pregunta entera: `id`, `agentName`, `cardKey`
+   y `questions`. `questions` va tal como lo manda `AskUserQuestion`: `question`,
+   `header`, `options[{label, description}]` y `multiSelect`.
+3. El móvil contesta con `answer_agent_question { id, answers }`, donde
+   `answers` es un mapa de `question` a texto: la etiqueta elegida (varias,
+   separadas por comas) o una respuesta escrita, de hasta 4000 caracteres. Es el mismo camino que el aviso del
+   escritorio, y gana la primera respuesta. Si ya no espera, la respuesta es un
+   error que lo dice.
+4. Pasados los 30 minutos, la pregunta pasa al diálogo de la terminal (y a la
+   app de Claude, si el agente tiene Remote Control).
+
+### Flujo: el tablero
+
+1. `agent_board_remote { projectId? }` devuelve en una llamada:
+   - `agents`: `id`, `name` y `color`;
+   - `cards`: estado, `queuePosition`, `open`, `asking`, `waiting`,
+     `depPaused`, `stackedOnKey`, `mrNumber`, `pendingThreads`, `fixing`,
+     `syncState` y `syncNote`, más `lastMessage` y `notes` redactados y
+     cortados a 1500 caracteres;
+   - `questions`: las pendientes.
+
+   No incluye el cuerpo de la tarea, rutas ni ids de terminal.
+2. `agent-cards-changed`, `agent-questions-changed` y `agent-deps-changed` llegan
+   sin datos: basta con volver a pedir el tablero.
+
+| Funcionalidad | Comando / evento | Nivel |
+|---|---|---|
+| Tablero de agentes | `agent_board_remote` | watch |
+| Preguntas | `list_agent_questions`, `get_agent_question` | watch |
+| Dependencias | `dependency_graph { projectId }` | watch |
+| «¿Se podría fusionar?» | `merge_verdict { cardId }` (incluye `hangar` y `mergedByHangar`, spec 9) | watch |
+| Contestar una pregunta | `answer_agent_question { id, answers }` | steer |
+| Pausar / reanudar una tarjeta | `pause_agent_card` / `resume_agent_card { cardId }` | steer |
+| «Revisar ahora» su MR | `check_card_now { cardId }` | steer |
+| Avisos | `agent-question`, `agent-cards-changed`, `agent-questions-changed`, `agent-deps-changed` | — |
+
+---
+
 ## Resumen: qué hay que exponer para que «manejar Hangar» sea cierto
 
 En orden de cuánto duele no tenerlo:

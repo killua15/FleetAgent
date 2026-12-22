@@ -19,6 +19,8 @@ import type { AppNotification, NotificationKind } from '../types/notification';
 import { AccountPickerButton } from './AccountPickerButton';
 import { toastError } from './ErrorOverlay';
 import { Button } from './ui/button';
+import { QuestionNotice } from './QuestionNotice';
+import { DependenciesDialog } from './DependenciesDialog';
 import styles from './NotificationsPanel.module.css';
 
 /** The providers whose accounts run Claude Code, which is what classifying
@@ -55,6 +57,7 @@ function store(key: string, value: string) {
  */
 export function NotificationsPanel() {
   const open = useNotificationsOpen();
+  const [depsProject, setDepsProject] = useState<string | null>(null);
   const { navigate } = useNavigation();
   const [list, setList] = useState<AppNotification[]>([]);
   const [kind, setKind] = useState<NotificationKind | 'all'>('all');
@@ -112,11 +115,28 @@ export function NotificationsPanel() {
 
   const go = (n: AppNotification) => {
     if (!n.readAt) markRead([n.id]);
+    // Dependencies to approve (spec 6): the graph opens right here.
+    if (n.target?.kind === 'deps' && n.target.id) {
+      setDepsProject(n.target.id);
+      return;
+    }
     const route = targetRoute(n);
     if (route) {
       navigate(route.screen, route.params);
       setNotificationsOpen(false);
     }
+  };
+
+  /** A proposed decision: copy its text (what goes before "→ where") to paste
+   * it into the docs yourself, or discard it. Hangar never writes it there. */
+  const decide = (e: React.SyntheticEvent, n: AppNotification, state: 'copied' | 'discarded') => {
+    e.stopPropagation();
+    const text = n.body.split('\n\n→ ')[0];
+    const copy = state === 'copied' ? navigator.clipboard.writeText(text) : Promise.resolve();
+    copy
+      .then(() => invoke('resolve_proposed_decision', { id: n.target?.id, state }))
+      .then(() => markRead([n.id]))
+      .catch((err) => toastError(String(err)));
   };
 
   const pickView = (next: View) => {
@@ -161,7 +181,19 @@ export function NotificationsPanel() {
     }
   };
 
-  const row = (n: AppNotification) => (
+  const row = (n: AppNotification) =>
+    n.kind === 'question' && n.target?.id ? (
+      <QuestionNotice
+        key={n.id}
+        n={n}
+        ago={ago(n.createdAt)}
+        onRead={() => !n.readAt && markRead([n.id])}
+        onOpenTerminal={(terminalId) => {
+          navigate('terminals', { focusTerminalId: terminalId });
+          setNotificationsOpen(false);
+        }}
+      />
+    ) : (
     <button key={n.id} className={n.readAt ? styles.item : styles.itemUnread} onClick={() => go(n)} title={targetRoute(n) ? 'Go there' : undefined}>
       <span className={styles.itemIcon}>{KIND_META[n.kind]?.icon ?? '•'}</span>
       <span className={styles.itemText}>
@@ -169,12 +201,22 @@ export function NotificationsPanel() {
           {view === 'ai' && n.aiPriority === 1 && <span className={styles.urgent}>!</span>}
           {n.title}
         </span>
-        <span className={styles.itemBody}>{n.body}</span>
+        <span className={n.kind === 'decision' ? styles.itemBodyPre : styles.itemBody}>{n.body}</span>
+        {n.kind === 'decision' && n.target?.id && (
+          <span className={styles.itemActions}>
+            <span role="button" tabIndex={0} className={styles.itemAction} onClick={(e) => decide(e, n, 'copied')} onKeyDown={(e) => e.key === 'Enter' && decide(e, n, 'copied')}>
+              Copy text
+            </span>
+            <span role="button" tabIndex={0} className={styles.itemAction} onClick={(e) => decide(e, n, 'discarded')} onKeyDown={(e) => e.key === 'Enter' && decide(e, n, 'discarded')}>
+              Discard
+            </span>
+          </span>
+        )}
         {view === 'ai' && n.aiReason && <span className={styles.itemReason}>✨ {n.aiReason}</span>}
       </span>
       <span className={styles.itemAgo}>{ago(n.createdAt)}</span>
     </button>
-  );
+    );
 
   const clear = (readOnly: boolean) =>
     invoke('clear_notifications', { kind: kind === 'all' ? null : kind, readOnly })
@@ -183,6 +225,7 @@ export function NotificationsPanel() {
 
   return (
     <>
+      {depsProject && <DependenciesDialog open projectId={depsProject} onDone={() => undefined} onOpenChange={(o) => !o && setDepsProject(null)} />}
       <div className={styles.scrim} onClick={() => setNotificationsOpen(false)} />
       <aside className={styles.panel} aria-label="Notifications">
         <div className={styles.head}>

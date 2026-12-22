@@ -75,6 +75,9 @@ const SHELL_SETTLE: Duration = Duration::from_millis(120);
 pub enum TargetKind {
     Project,
     Session,
+    /// Any folder, by absolute path — what an agent opens on when the place
+    /// is neither a project's checkout nor a session's worktree.
+    Directory,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -143,6 +146,9 @@ pub struct TerminalInfo {
     /// choice (`auto_continue.rs`). Decides the `--settings` its CLI started
     /// with, so changing it relaunches the CLI.
     pub auto_continue: bool,
+    /// The user's agent running here (`crate::agents`), for the chip on the
+    /// panel. `None` for an account terminal or a plain shell.
+    pub agent: Option<crate::agents::AgentBadge>,
 }
 
 /// What a terminal's agent is doing, as far as Hangar can tell from the
@@ -571,7 +577,7 @@ const IDENTITY_ENV_VARS: &[&str] = &["CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "
 /// launched from Finder has a minimal PATH (the same problem
 /// `providers::resolve_binary` exists to work around), and a login shell is
 /// what reloads the user's real profile.
-fn terminal_env(account_vars: &[(String, String)], scoped_to_account: bool) -> Vec<(String, String)> {
+pub(crate) fn terminal_env(account_vars: &[(String, String)], scoped_to_account: bool) -> Vec<(String, String)> {
     merge_env(std::env::vars().collect(), account_vars, scoped_to_account)
 }
 
@@ -810,6 +816,9 @@ pub(crate) struct TerminalContext {
     /// (`providers::permission_env`): opencode's plan agent, picked through a
     /// config file. Rendered like `skill_env`, and skipped for a login.
     pub mode_env: Vec<(String, String)>,
+    /// Flags an agent adds (`--model`, `--effort`, `--name`), before the
+    /// session id and any prompt. Empty for an account terminal.
+    pub extra_args: Vec<String>,
 }
 
 /// Igual, más el fichero de preferencias del usuario (idioma de la conversación
@@ -819,6 +828,7 @@ pub(crate) struct TerminalContext {
 /// prompt**: la persona teclea contra el PTY, así que no hay primer mensaje que
 /// Hangar pueda decorar. La bandera al arrancar es el único canal que existe
 /// para el caso que motivó todo esto.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn account_command_line_full(
     account: &AccountForTerminal,
     init: InitCommand,
@@ -832,6 +842,25 @@ pub(crate) fn account_command_line_full(
     skill_env: &[(String, String)],
     settings_file: Option<&std::path::Path>,
 ) -> Result<String, String> {
+    account_command_line_ext(account, init, session_uuid, prompt, mode, instructions, skills_dir, agent_mcp, sibling_dirs, skill_env, settings_file, &[])
+}
+
+/// `account_command_line_full` plus an agent's own flags.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn account_command_line_ext(
+    account: &AccountForTerminal,
+    init: InitCommand,
+    session_uuid: Option<&str>,
+    prompt: Option<&str>,
+    mode: Option<crate::providers::Mode>,
+    instructions: Option<&crate::commands::preferences::ResolvedInstructions>,
+    skills_dir: Option<&std::path::Path>,
+    agent_mcp: Option<&crate::agent_mcp::AgentMcp>,
+    sibling_dirs: &[std::path::PathBuf],
+    skill_env: &[(String, String)],
+    settings_file: Option<&std::path::Path>,
+    extra_args: &[String],
+) -> Result<String, String> {
     let spec = crate::providers::spec(&account.provider).ok_or_else(|| format!("unknown provider '{}'", account.provider))?;
     let binary = spec.binary;
     if !crate::providers::is_provider_available(&account.provider) {
@@ -843,7 +872,7 @@ pub(crate) fn account_command_line_full(
     // command line so what the picker previews is literally what runs.
     // A custom account's endpoint goes the same way and for the same reason:
     // the address is where the project's code is about to be sent.
-    let extra: String = spec
+    let env: String = spec
         .extra_env
         .iter()
         .copied()
@@ -933,6 +962,12 @@ pub(crate) fn account_command_line_full(
         _ => String::new(),
     };
 
+    // An agent's flags: nothing for a login, which runs no session.
+    let extra: String = match init {
+        InitCommand::Login => String::new(),
+        _ => extra_args.iter().map(|arg| format!(" {}", shell_quote(arg))).collect(),
+    };
+
     let args = match init {
         InitCommand::Start => match (spec.session, session_uuid) {
             // Hangar owns the id so it can locate this exact transcript later.
@@ -968,7 +1003,7 @@ pub(crate) fn account_command_line_full(
         },
     };
     Ok(format!(
-        "{}={config} {extra}{silenced}{binary}{permissions}{instructions}{skills}{siblings}{graph}{settings}{args}",
+        "{}={config} {env}{silenced}{binary}{permissions}{instructions}{skills}{siblings}{graph}{settings}{extra}{args}",
         spec.config_dir_env
     ))
 }
@@ -1010,7 +1045,7 @@ pub(crate) fn terminal_script_full(
     Ok(format!(
         "cd {}\n{}",
         shell_path(cwd),
-        account_command_line_full(
+        account_command_line_ext(
             account,
             init,
             session_uuid,
@@ -1022,6 +1057,7 @@ pub(crate) fn terminal_script_full(
             &context.sibling_dirs,
             &[context.skill_env.as_slice(), context.mode_env.as_slice()].concat(),
             context.settings_file.as_deref(),
+            &context.extra_args,
         )?
     ))
 }
@@ -1046,15 +1082,26 @@ fn resolve_target(conn: &rusqlite::Connection, target: &TerminalTarget) -> Resul
 ///
 /// It costs nothing: the session branch already had to read `project_id` to
 /// find a fallback directory, and used to throw it away.
-fn resolve_target_with_project(conn: &rusqlite::Connection, target: &TerminalTarget) -> Result<(String, String, String), String> {
+fn resolve_target_with_project(conn: &rusqlite::Connection, target: &TerminalTarget) -> Result<(String, String, Option<String>), String> {
     match target.kind {
         TargetKind::Project => conn
             .query_row(
                 "SELECT path, name FROM projects WHERE id = ?1",
                 rusqlite::params![target.id],
-                |row| Ok((row.get(0)?, row.get(1)?, target.id.clone())),
+                |row| Ok((row.get(0)?, row.get(1)?, Some(target.id.clone()))),
             )
             .map_err(|e| format!("project lookup failed: {e}")),
+        // The folder itself; it inherits a project's instructions and skills
+        // when it sits inside one of its checkouts.
+        TargetKind::Directory => {
+            let path = std::path::Path::new(&target.id);
+            if !path.is_absolute() {
+                return Err(format!("{} is not an absolute path", target.id));
+            }
+            let title = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| target.id.clone());
+            let project = crate::agents::workplace::describe(conn, &target.id).ok().and_then(|place| place.project_id);
+            Ok((target.id.clone(), title, project))
+        }
         TargetKind::Session => {
             let (name, worktree_path, project_id): (String, Option<String>, String) = conn
                 .query_row(
@@ -1069,7 +1116,7 @@ fn resolve_target_with_project(conn: &rusqlite::Connection, target: &TerminalTar
                     .query_row("SELECT path FROM projects WHERE id = ?1", rusqlite::params![project_id], |row| row.get(0))
                     .map_err(|e| format!("project lookup failed: {e}"))?,
             };
-            Ok((cwd, name, project_id))
+            Ok((cwd, name, Some(project_id)))
         }
     }
 }
@@ -1141,28 +1188,76 @@ pub(crate) fn open_terminal_blocking<R: Runtime>(
     cols: u16,
     rows: u16,
 ) -> Result<TerminalInfo, String> {
-    open_terminal_with(app, target, account_id, init, session_uuid, init_prompt, cols, rows, false)
+    open_terminal_with(app, target, account_id, init, session_uuid, init_prompt, cols, rows, false, None)
+}
+
+/// `open_terminal_blocking` for an agent: its account, its flags, its chip.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_agent_terminal_with<R: Runtime>(
+    app: AppHandle<R>,
+    target: TerminalTarget,
+    launch: crate::agents::AgentLaunch,
+    init: InitCommand,
+    session_uuid: Option<String>,
+    prompt: Option<String>,
+    cols: u16,
+    rows: u16,
+) -> Result<TerminalInfo, String> {
+    let account_id = launch.account_id()?;
+    open_terminal_with(app, target, Some(account_id), Some(init), session_uuid, prompt, cols, rows, false, Some(launch))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_agent_terminal_blocking<R: Runtime>(
+    app: AppHandle<R>,
+    target: TerminalTarget,
+    launch: crate::agents::AgentLaunch,
+    cols: u16,
+    rows: u16,
+) -> Result<TerminalInfo, String> {
+    let account_id = launch.account_id()?;
+    open_terminal_with(app, target, Some(account_id), Some(InitCommand::Start), None, None, cols, rows, false, Some(launch))
 }
 
 /// `open_terminal_blocking` plus the per-terminal auto-continue choice, which
 /// only a restore and a relaunch have to carry: a new terminal starts with it
 /// off.
+/// Everything a terminal needs before it spawns: where, as whom, the line to
+/// type and its environment. Split from the spawn so `hangar agent --here` can
+/// run the very same command in the user's own terminal.
+pub(crate) struct PreparedLaunch {
+    pub cwd: String,
+    pub title: String,
+    pub account: Option<AccountForTerminal>,
+    pub account_id: Option<String>,
+    pub session_uuid: Option<String>,
+    pub id: String,
+    pub status_root: Option<std::path::PathBuf>,
+    /// The command line, ending in a newline, or `None` for a plain shell.
+    pub init_line: Option<String>,
+    pub account_vars: Vec<(String, String)>,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn open_terminal_with<R: Runtime>(
-    app: AppHandle<R>,
-    target: TerminalTarget,
+pub(crate) fn prepare_launch<R: Runtime>(
+    app: &AppHandle<R>,
+    target: &TerminalTarget,
     account_id: Option<String>,
     init: Option<InitCommand>,
     session_uuid: Option<String>,
     init_prompt: Option<String>,
-    cols: u16,
-    rows: u16,
     auto_continue: bool,
-) -> Result<TerminalInfo, String> {
-    let (cwd, title, account, mut context) = {
+    agent: Option<&crate::agents::AgentLaunch>,
+) -> Result<PreparedLaunch, String> {
+    if let (Some(launch), Some(id)) = (agent, account_id.as_ref()) {
+        if launch.agent.account_id.as_ref() != Some(id) {
+            return Err(format!("'{}' runs on its own account only", launch.agent.name));
+        }
+    }
+    let (cwd, title, account, project_id, mut context) = {
         let db = app.state::<DbConnection>();
         let conn = db.0.lock().map_err(|e| e.to_string())?;
-        let (cwd, title, project_id) = resolve_target_with_project(&conn, &target)?;
+        let (cwd, title, project_id) = resolve_target_with_project(&conn, target)?;
         let account = match &account_id {
             Some(id) => Some(load_account(&conn, id)?),
             None => None,
@@ -1171,11 +1266,11 @@ fn open_terminal_with<R: Runtime>(
         // language preference or without its skills is a worse terminal, but
         // one that refuses to open because a file couldn't be written is a
         // broken app.
-        let root = crate::app_data::root(&app);
+        let root = crate::app_data::root(app);
         let instructions = root
             .as_ref()
             .map_err(|e| e.clone())
-            .and_then(|root| crate::commands::preferences::instruction_file(root, &conn, Some(&project_id)))
+            .and_then(|root| crate::commands::preferences::instruction_file(root, &conn, project_id.as_deref()))
             .unwrap_or_else(|e| {
                 log::warn!("open_terminal: could not prepare the agent preferences — {e}");
                 None
@@ -1183,7 +1278,25 @@ fn open_terminal_with<R: Runtime>(
         let skills_dir = root
             .as_ref()
             .map_err(|e| e.clone())
-            .and_then(|root| crate::commands::skills::skills_dir(root, &conn, &project_id))
+            .and_then(|root| match agent {
+                // The agent's own skills join the project's, in a directory of
+                // its own so two agents on one project don't share one.
+                Some(launch) if !launch.agent.skills.is_empty() => {
+                    let mut names = match project_id.as_deref() {
+                        Some(id) => crate::commands::skills::selected_for_project(&conn, id)?,
+                        None => Vec::new(),
+                    };
+                    names.extend(launch.agent.skills.iter().cloned());
+                    names.sort();
+                    names.dedup();
+                    let key = format!("{}-{}", launch.agent.id, project_id.as_deref().unwrap_or("global"));
+                    crate::commands::skills::skills_dir_for(root, &root.join("agent-skills").join(key), &names)
+                }
+                _ => match project_id.as_deref() {
+                    Some(id) => crate::commands::skills::skills_dir(root, &conn, id),
+                    None => Ok(None),
+                },
+            })
             .unwrap_or_else(|e| {
                 log::warn!("open_terminal: could not prepare this project's skills — {e}");
                 None
@@ -1201,8 +1314,23 @@ fn open_terminal_with<R: Runtime>(
         // y la terminal abre exactamente como hoy. Y tiene que ser `None` en
         // ese caso — registrar un MCP que apunta a un grafo inexistente le da
         // al agente una herramienta que falla al usarla (§5.5).
-        let agent_mcp = crate::agent_mcp::for_project(&app, &conn, &project_id);
-        let sibling_dirs = crate::commands::graph::sibling_dirs(&conn, &project_id);
+        let agent_mcp = project_id.as_deref().map(|id| crate::agent_mcp::for_project(app, &conn, id)).unwrap_or_default();
+        let sibling_dirs = project_id.as_deref().map(|id| crate::commands::graph::sibling_dirs(&conn, id)).unwrap_or_default();
+        // An agent's role goes after the user's preferences, in a file of its
+        // own: the project's file is shared by every terminal on it.
+        let instructions = match (agent.and_then(|launch| launch.role_section()), root.as_ref()) {
+            (Some(role), Ok(root)) => {
+                let launch = agent.expect("role came from an agent");
+                match crate::agents::commands::write_instructions(root, &launch.agent.id, project_id.as_deref(), instructions.as_ref(), &role) {
+                    Ok(resolved) => Some(resolved),
+                    Err(e) => {
+                        log::warn!("open_terminal: could not write the agent's role — {e}");
+                        instructions
+                    }
+                }
+            }
+            _ => instructions,
+        };
         // Lo que piden las skills que de verdad quedaron enlazadas. Se decide
         // aquí, que es donde se conocen el id del proyecto y el directorio de
         // datos, y no dentro del constructor de la línea de comandos — que solo
@@ -1212,12 +1340,15 @@ fn open_terminal_with<R: Runtime>(
             (Ok(root), Some(dir)) => {
                 let linked = crate::commands::skills::linked_skills(dir);
                 let mut env = crate::commands::skills::silencing_env(&linked);
-                env.extend(crate::commands::skills::diagrams_env(&linked, root, &project_id));
+                if let Some(id) = project_id.as_deref() {
+                    env.extend(crate::commands::skills::diagrams_env(&linked, root, id));
+                }
                 env
             }
             _ => Vec::new(),
         };
-        (cwd, title, account, TerminalContext { instructions, skills_dir, agent_mcp, sibling_dirs, skill_env, settings_file: None, mode_env: Vec::new() })
+        let extra_args = agent.map(|launch| launch.cli_args(&title)).unwrap_or_default();
+        (cwd, title, account, project_id, TerminalContext { instructions, skills_dir, agent_mcp, sibling_dirs, skill_env, settings_file: None, mode_env: Vec::new(), extra_args })
     };
     if !std::path::Path::new(&cwd).is_dir() {
         return Err(format!("{cwd} no longer exists on disk — the worktree may have been removed"));
@@ -1243,16 +1374,126 @@ fn open_terminal_with<R: Runtime>(
     // Minted before the command line, because the command names this
     // terminal's own `--settings` file.
     let id = Uuid::new_v4().to_string();
-    let status_root = crate::app_data::root(&app).ok();
+    let status_root = crate::app_data::root(app).ok();
+    // An agent's walls: Claude Code's sandbox, through the same settings file.
+    let sandbox = agent.map(|launch| {
+        let (git_common_dir, remote_hosts) = crate::agents::sandbox::repo_facts(std::path::Path::new(&cwd));
+        let mut extra_denied_env: Vec<String> = context.agent_mcp.env.iter().map(|(name, _)| name.clone()).collect();
+        if let Some(spec) = account.as_ref().and_then(|a| crate::providers::spec(&a.provider)) {
+            extra_denied_env.push(spec.key_env.to_string());
+        }
+        crate::agents::sandbox::settings(&crate::agents::sandbox::SandboxInput {
+            git_common_dir,
+            extra_domains: launch.agent.domains.clone(),
+            remote_hosts,
+            extra_denied_env,
+        })
+    });
     if let (Some(account), Some(InitCommand::Start | InitCommand::Resume)) = (&account, init) {
         let is_claude = crate::providers::spec(&account.provider).is_some_and(|s| s.binary == "claude");
         if let (true, Some(root)) = (is_claude, status_root.as_ref()) {
-            match crate::auto_continue::write_terminal_settings(root, &id, auto_continue, std::path::Path::new(&account.config_dir_path)) {
+            // With the sandbox, the hooks that talk to Hangar
+            // (`crate::agents::mcp::hooks`). A desk also edits nothing: no
+            // editing tools, and its sandbox can't write in the project.
+            // The chief (spec 12) edits nothing either.
+            let desk = agent.is_some_and(|l| l.desk.is_some() || l.agent.is_chief());
+            let agent_settings = sandbox.clone().map(|mut sandbox| {
+                if desk {
+                    // Nothing inside the project stays writable, its .git included.
+                    if let Some(list) = sandbox["filesystem"]["allowWrite"].as_array_mut() {
+                        list.retain(|p| !p.as_str().is_some_and(|p| std::path::Path::new(p).starts_with(&cwd)));
+                    }
+                    sandbox["filesystem"]["denyWrite"] = serde_json::json!([cwd.clone()]);
+                }
+                let mut s = serde_json::json!({ "sandbox": sandbox });
+                if let Some(port) = crate::agents::mcp::port(app) {
+                    s["hooks"] = crate::agents::mcp::hooks(port);
+                }
+                if desk {
+                    s["permissions"] = crate::agents::desk::permissions();
+                }
+                s
+            });
+            match crate::auto_continue::write_terminal_settings(root, &id, auto_continue, std::path::Path::new(&account.config_dir_path), agent_settings) {
                 Ok(path) => context.settings_file = Some(path),
                 // Without it Claude Code falls back to its own default (wait
                 // on) — worth a log line, not a terminal that won't open.
                 Err(e) => log::warn!("open_terminal: could not write the terminal's settings — {e}"),
             }
+        }
+    }
+
+    // An agent never starts without its walls: a settings file that couldn't
+    // be written is a terminal that doesn't open, not one that opens open.
+    if sandbox.is_some() && context.settings_file.is_none() {
+        return Err("could not prepare the agent's sandbox, so it was not opened".to_string());
+    }
+    // Hangar's own tools for it (`crate::agents::mcp`), added to whatever the
+    // project serves, in a config file of this terminal's own.
+    let mut mcp_token = None;
+    if let (Some(launch), Some(root)) = (agent, status_root.as_ref()) {
+        let grant = crate::agents::mcp::Grant {
+            agent_id: launch.agent.id.clone(),
+            agent_name: launch.agent.name.clone(),
+            terminal_id: id.clone(),
+            cwd: std::path::PathBuf::from(&cwd),
+            project_id: project_id.clone(),
+            card_id: launch.card.as_ref().map(|c| c.id.clone()),
+            desk: launch.desk.clone(),
+            chief: launch.agent.is_chief(),
+            main: launch.remote.as_ref().map(|r| r.link.clone()),
+            ..Default::default()
+        };
+        if let Some((token, port)) = crate::agents::mcp::grant(app, grant) {
+            let base = context.agent_mcp.config.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
+            let file = crate::auto_continue::terminals_dir(root).join(format!("{id}.mcp.json"));
+            let docs: Vec<String> = context.agent_mcp.remote.iter().map(|r| r.name.clone()).collect();
+            match std::fs::write(&file, crate::agents::mcp::merged_config(base.as_deref(), port, &docs)) {
+                Ok(()) => {
+                    context.agent_mcp.config = Some(file);
+                    mcp_token = Some(token);
+                }
+                Err(e) => log::warn!("open_terminal: could not write the agent's MCP config — {e}"),
+            }
+        }
+    }
+    // Its memory (`crate::agents::recall`, spec 3): the documentation roles of
+    // the project and its own notes, after its role, in a file of this
+    // terminal's own (the revisions it loaded are this terminal's). Read
+    // without holding the database: a wiki can be slow.
+    if let (Some(launch), Some(root), Some(base)) = (agent, status_root.as_ref(), context.instructions.clone()) {
+        let repo = crate::commands::pull_requests::git_capture(std::path::Path::new(&cwd), &["rev-parse", "--show-toplevel"]).ok().map(std::path::PathBuf::from);
+        let db = app.state::<DbConnection>();
+        // A card from another machine (spec 11): its main machine composed
+        // the memory; this machine's database knows nothing of the agent.
+        let recall = match &launch.remote {
+            Some(remote) => crate::agents::recall::Recall { text: remote.memory.clone(), loads: Vec::new(), ..Default::default() },
+            None => {
+                let inputs = {
+                    let conn = db.0.lock().map_err(|e| e.to_string())?;
+                    let mut inputs = crate::agents::recall::inputs(&conn, &launch.agent.id, project_id.as_deref(), repo);
+                    inputs.card = launch.card.as_ref().and_then(|tag| crate::agents::cards::get(&conn, &tag.id).ok()).map(|card| crate::agents::recall::CardMemory {
+                        key: card.key,
+                        title: card.title,
+                        url: card.url,
+                        feature: card.feature,
+                    });
+                    inputs
+                };
+                let recall = crate::agents::recall::compose(&inputs, &crate::agents::recall::OutlineReader, Some(&*db as &dyn crate::agents::recall::Store));
+                if let Ok(conn) = db.0.lock() {
+                    crate::agents::recall::record_loads(&conn, &id, &recall.loads);
+                }
+                recall
+            }
+        };
+        let mut text = std::fs::read_to_string(&base.file).unwrap_or_default();
+        text.push_str("\n\n---\n\n");
+        text.push_str(&recall.text);
+        let file = root.join("agent-instructions").join(format!("terminal-{id}.md"));
+        match std::fs::write(&file, text) {
+            Ok(()) => context.instructions = Some(crate::commands::preferences::ResolvedInstructions { file, inline: base.inline }),
+            Err(e) => log::warn!("open_terminal: could not write the agent's memory — {e}"),
         }
     }
 
@@ -1265,6 +1506,17 @@ fn open_terminal_with<R: Runtime>(
             // puede cambiar después sin teclearle al CLI a ciegas, así que el
             // ajuste dice explícitamente que afecta a las que se abran.
             let mode = app.try_state::<DbConnection>().map(|db| crate::bridge::session::default_mode(&db));
+            // An agent's mode is its own: plan when read-only, and otherwise
+            // the machine's mode — unless that is plan, which would make
+            // "edit" mean nothing.
+            let mode = match agent {
+                Some(launch) if launch.read_only => Some(crate::providers::Mode::Plan),
+                Some(_) => Some(match mode {
+                    Some(crate::providers::Mode::Plan) | None => crate::providers::Mode::AskEdits,
+                    Some(other) => other,
+                }),
+                None => mode,
+            };
             // opencode 2.x has no flag for its plan agent; it's picked through
             // a config file Hangar keeps next to its other per-app files.
             if let (Some(crate::providers::Mode::Plan), "opencode", Some(root)) = (mode, account.provider.as_str(), status_root.as_ref()) {
@@ -1295,29 +1547,56 @@ fn open_terminal_with<R: Runtime>(
     // just into Hangar's own git calls: the process that runs `git push` most
     // often here is the agent, in a shell whose environment can't be changed
     // once it's live.
-    {
-        let db = app.state::<DbConnection>();
-        let project_id = {
-            let conn = db.0.lock().map_err(|e| e.to_string())?;
-            let kind = match target.kind {
-                TargetKind::Project => "project",
-                TargetKind::Session => "session",
-            };
-            crate::rotation::project_of_terminal(&conn, kind, &target.id).ok()
-        };
-        if let Some(project_id) = project_id {
-            account_vars.extend(crate::git_identity::git_env_for_project(&app, &project_id));
+    if let Some(project_id) = &project_id {
+        let mut git_env = crate::git_identity::git_env_for_project(app, project_id);
+        // An agent gets who it commits as, never the push credential: Hangar
+        // pushes for it (`crate::agents::mcp`).
+        if agent.is_some() {
+            git_env.retain(|(name, _)| name.starts_with("GIT_AUTHOR_") || name.starts_with("GIT_COMMITTER_"));
         }
+        account_vars.extend(git_env);
+    }
+    // The account's claude.ai connectors stay out too, with the configured
+    // servers (`--strict-mcp-config`).
+    if agent.is_some() {
+        account_vars.push(("ENABLE_CLAUDEAI_MCP_SERVERS".to_string(), "false".to_string()));
+    }
+    if let Some(token) = mcp_token {
+        account_vars.push((crate::agents::mcp::TOKEN_ENV.to_string(), token));
     }
     // The team wiki's tokens, named by the MCP config but never written into
     // it or onto the command line (`crate::agent_mcp`).
-    if account.is_some() {
+    // Not for an agent: its docs go through Hangar, which keeps the tokens.
+    if account.is_some() && agent.is_none() {
         account_vars.extend(context.agent_mcp.env.iter().cloned());
     }
     // Where the status line wrapper files this account's reset times.
     if let Some(id) = &account_id {
         account_vars.push((crate::auto_continue::STATUS_KEY_ENV.to_string(), id.clone()));
     }
+    if let (Some(_), Some(account)) = (agent, account.as_ref()) {
+        if crate::providers::spec(&account.provider).map(|s| s.binary) != Some("claude") {
+            return Err(format!("agents run on Claude Code accounts, and '{}' is not one", account.name));
+        }
+    }
+    Ok(PreparedLaunch { cwd, title, account, account_id, session_uuid, id, status_root, init_line, account_vars })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_terminal_with<R: Runtime>(
+    app: AppHandle<R>,
+    target: TerminalTarget,
+    account_id: Option<String>,
+    init: Option<InitCommand>,
+    session_uuid: Option<String>,
+    init_prompt: Option<String>,
+    cols: u16,
+    rows: u16,
+    auto_continue: bool,
+    agent: Option<crate::agents::AgentLaunch>,
+) -> Result<TerminalInfo, String> {
+    let PreparedLaunch { cwd, title, account, account_id, session_uuid, id, status_root, init_line, account_vars } =
+        prepare_launch(&app, &target, account_id, init, session_uuid, init_prompt, auto_continue, agent.as_ref())?;
     let account_name = account.as_ref().map(|a| a.name.clone());
 
     let pty = native_pty_system();
@@ -1382,6 +1661,7 @@ fn open_terminal_with<R: Runtime>(
         // the one the user typed before, via `rename_terminal`.
         display_name: None,
         auto_continue,
+        agent: agent.as_ref().map(crate::agents::AgentLaunch::badge),
     };
 
     let scrollback = Arc::new(Mutex::new(VecDeque::new()));
@@ -1549,6 +1829,16 @@ fn open_terminal_with<R: Runtime>(
     // Mirror the terminal to disk so it can be reopened next launch. Only a
     // registered terminal is persisted, so this can't outlive the shell.
     persist_terminal(&app, &info);
+    // A card's terminal: the card holds it (and its conversation) from now on.
+    // A card from another machine is held there (spec 11).
+    if let Some(card) = info.agent.as_ref().filter(|a| !a.remote).and_then(|a| a.card.as_ref()) {
+        if let Some(db) = app.try_state::<DbConnection>() {
+            if let Ok(conn) = db.0.lock() {
+                let session = (info.kind == TargetKind::Session).then_some(info.source_id.as_str());
+                let _ = crate::agents::cards::attach(&conn, &card.id, session, Some(&info.id), info.session_uuid.as_deref());
+            }
+        }
+    }
 
     log::info!("terminal {id} opened in {cwd}");
 
@@ -1562,20 +1852,56 @@ fn open_terminal_with<R: Runtime>(
     Ok(info)
 }
 
+/// The `target_kind` column's spelling of a target.
+fn kind_name(kind: TargetKind) -> &'static str {
+    match kind {
+        TargetKind::Project => "project",
+        TargetKind::Session => "session",
+        TargetKind::Directory => "directory",
+    }
+}
+
+fn kind_from_name(name: &str) -> Option<TargetKind> {
+    match name {
+        "project" => Some(TargetKind::Project),
+        "session" => Some(TargetKind::Session),
+        "directory" => Some(TargetKind::Directory),
+        _ => None,
+    }
+}
+
+/// The agent a persisted terminal ran, ready to launch again. `None` when it
+/// ran none — or when its profile was deleted since, in which case the panel
+/// comes back as a plain account terminal rather than not at all.
+fn persisted_agent<R: Runtime>(app: &AppHandle<R>, agent_id: Option<&str>, read_only: bool, card_id: Option<&str>, desk: Option<&str>) -> Option<crate::agents::AgentLaunch> {
+    let id = agent_id?;
+    let db = app.try_state::<DbConnection>()?;
+    let conn = db.0.lock().ok()?;
+    let card = card_id.and_then(|c| crate::agents::cards::get(&conn, c).ok()).map(|c| crate::agents::CardTag { id: c.id, key: c.key });
+    crate::agents::get(&conn, id).ok().map(|agent| crate::agents::AgentLaunch { agent, read_only, card, desk: desk.map(str::to_string), remote: None })
+}
+
 /// Records an open terminal in `open_terminals` so a restart can reopen it.
 /// Best-effort: a persistence miss costs a terminal that won't come back next
 /// launch, never a broken open.
 fn persist_terminal<R: Runtime>(app: &AppHandle<R>, info: &TerminalInfo) {
+    // Another machine's card (spec 11) is never reopened from here: its agent
+    // isn't in this database, so it would come back without its walls.
+    if info.agent.as_ref().is_some_and(|a| a.remote || a.chief) {
+        return;
+    }
     let Some(db) = app.try_state::<DbConnection>() else { return };
     let Ok(conn) = db.0.lock() else { return };
-    let kind = match info.kind {
-        TargetKind::Project => "project",
-        TargetKind::Session => "session",
-    };
+    let kind = kind_name(info.kind);
+    let agent_id = info.agent.as_ref().map(|a| a.id.clone());
+    let read_only = info.agent.as_ref().is_some_and(|a| a.read_only);
+    let card_id = info.agent.as_ref().and_then(|a| a.card.as_ref()).map(|c| c.id.clone());
+    // A desk opens on its project: the target is the project.
+    let desk_project_id = info.agent.as_ref().filter(|a| a.desk).map(|_| info.source_id.clone());
     if let Err(e) = conn.execute(
-        "INSERT OR REPLACE INTO open_terminals (id, target_kind, source_id, account_id, session_uuid, display_name, minimized, auto_continue, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        rusqlite::params![info.id, kind, info.source_id, info.account_id, info.session_uuid, info.display_name, info.minimized, info.auto_continue, chrono::Utc::now().to_rfc3339()],
+        "INSERT OR REPLACE INTO open_terminals (id, target_kind, source_id, account_id, session_uuid, display_name, minimized, auto_continue, agent_id, read_only, card_id, desk_project_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        rusqlite::params![info.id, kind, info.source_id, info.account_id, info.session_uuid, info.display_name, info.minimized, info.auto_continue, agent_id, read_only, card_id, desk_project_id, chrono::Utc::now().to_rfc3339()],
     ) {
         log::warn!("persist_terminal: {e}");
     }
@@ -1806,9 +2132,18 @@ pub fn close_terminal<R: Runtime>(app: AppHandle<R>, id: String) -> Result<(), S
     // NOT come back next launch. (`kill_all` on app exit deliberately skips
     // this, which is exactly what distinguishes "forget" from "remember".)
     forget_terminal(&app, &id);
+    // A card lets go of its terminal and its slot: the next queued one starts.
+    crate::agents::board::terminal_closed(&app, &id);
+    crate::agents::questions::terminal_closed(&app, &id);
+    crate::agents::remote::terminal_closed(&app, &id);
+    crate::agents::desk::terminal_closed(&app, &id);
+    crate::agents::chief::terminal_closed(&app, &id);
     if let Ok(root) = crate::app_data::root(&app) {
         crate::auto_continue::forget_terminal(&root, &id);
+        let _ = std::fs::remove_file(crate::auto_continue::terminals_dir(&root).join(format!("{id}.mcp.json")));
+        let _ = std::fs::remove_file(root.join("agent-instructions").join(format!("terminal-{id}.md")));
     }
+    crate::agents::mcp::revoke_terminal(&app, &id);
     #[cfg(target_os = "macos")]
     crate::voice::assistant::note(&app, crate::voice::assistant::Msg::Forget(id.clone()));
     Ok(())
@@ -1855,6 +2190,10 @@ struct PersistedTerminal {
     display_name: Option<String>,
     minimized: bool,
     auto_continue: bool,
+    agent_id: Option<String>,
+    read_only: bool,
+    card_id: Option<String>,
+    desk_project_id: Option<String>,
 }
 
 /// Reopens the terminals that were open when Hangar last closed — the first
@@ -1889,7 +2228,7 @@ fn restore_terminals_blocking<R: Runtime>(app: AppHandle<R>, cols: u16, rows: u1
         let db = app.state::<DbConnection>();
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
-            .prepare("SELECT target_kind, source_id, account_id, session_uuid, display_name, minimized, auto_continue FROM open_terminals ORDER BY created_at ASC")
+            .prepare("SELECT target_kind, source_id, account_id, session_uuid, display_name, minimized, auto_continue, agent_id, read_only, card_id, desk_project_id FROM open_terminals ORDER BY created_at ASC")
             .map_err(|e| e.to_string())?;
         let collected: Vec<PersistedTerminal> = stmt
             .query_map([], |r| {
@@ -1901,6 +2240,10 @@ fn restore_terminals_blocking<R: Runtime>(app: AppHandle<R>, cols: u16, rows: u1
                     display_name: r.get(4)?,
                     minimized: r.get::<_, i64>(5)? != 0,
                     auto_continue: r.get::<_, i64>(6)? != 0,
+                    agent_id: r.get(7)?,
+                    read_only: r.get::<_, i64>(8)? != 0,
+                    card_id: r.get(9)?,
+                    desk_project_id: r.get(10)?,
                 })
             })
             .map_err(|e| e.to_string())?
@@ -1912,16 +2255,16 @@ fn restore_terminals_blocking<R: Runtime>(app: AppHandle<R>, cols: u16, rows: u1
 
     let mut restored = Vec::new();
     for row in persisted {
-        let kind = match row.target_kind.as_str() {
-            "project" => TargetKind::Project,
-            "session" => TargetKind::Session,
-            _ => continue,
-        };
+        let Some(kind) = kind_from_name(&row.target_kind) else { continue };
         let (init, session_uuid) = decide_restore_init(&app, &row);
         let target = TerminalTarget { kind, id: row.source_id.clone() };
+        // An agent comes back as itself, on the account it ran on: if the
+        // profile now names another account, it reopens as a plain account
+        // terminal so the conversation isn't lost.
+        let agent = persisted_agent(&app, row.agent_id.as_deref(), row.read_only, row.card_id.as_deref(), row.desk_project_id.as_deref()).filter(|launch| launch.agent.account_id == row.account_id);
         // The choice comes back with the panel: a restart is exactly when Claude
         // Code's own wait is lost, so this is when it matters most.
-        match open_terminal_with(app.clone(), target, row.account_id.clone(), init, session_uuid, None, cols, rows, row.auto_continue) {
+        match open_terminal_with(app.clone(), target, row.account_id.clone(), init, session_uuid, None, cols, rows, row.auto_continue, agent) {
             Ok(mut info) => {
                 // The name the user gave this panel is part of what "restore"
                 // means — without it, three panels on one project come back
@@ -1973,7 +2316,7 @@ fn decide_restore_init<R: Runtime>(app: &AppHandle<R>, row: &PersistedTerminal) 
 /// `sessions/`. Checking Claude's layout for a Codex id — which is what this
 /// used to do — always answers no, so a Codex terminal always came back as a
 /// fresh session even once its id was known.
-fn session_is_resumable<R: Runtime>(app: &AppHandle<R>, account_id: &str, config_dir: &str, session_uuid: &str) -> bool {
+pub(crate) fn session_is_resumable<R: Runtime>(app: &AppHandle<R>, account_id: &str, config_dir: &str, session_uuid: &str) -> bool {
     let provider = app
         .try_state::<DbConnection>()
         .and_then(|db| {
@@ -1998,11 +2341,7 @@ fn account_terminals<R: Runtime>(app: &AppHandle<R>) -> Vec<(&'static str, Strin
     map.values()
         .filter_map(|h| {
             let account_id = h.info.account_id.clone()?;
-            let kind = match h.info.kind {
-                TargetKind::Project => "project",
-                TargetKind::Session => "session",
-            };
-            Some((kind, h.info.source_id.clone(), account_id))
+            Some((kind_name(h.info.kind), h.info.source_id.clone(), account_id))
         })
         .collect()
 }
@@ -2098,10 +2437,7 @@ fn reopen_with_account_inner<R: Runtime>(app: AppHandle<R>, id: String, account_
         let handle = map.get(&id).ok_or_else(|| format!("no terminal with id {id}"))?;
         (TerminalTarget { kind: handle.info.kind, id: handle.info.source_id.clone() }, handle.info.account_id.clone())
     };
-    let kind = match target.kind {
-        TargetKind::Project => "project",
-        TargetKind::Session => "session",
-    };
+    let kind = kind_name(target.kind);
     let source_id = target.id.clone();
 
     // Open before closing: if the new shell can't start, the user keeps the one
@@ -2256,6 +2592,13 @@ pub fn rename_terminal<R: Runtime>(app: AppHandle<R>, id: String, name: String) 
 /// Two agents in one worktree edit the same files with no idea the other
 /// exists, so anything that "sends work to a terminal" should find the one
 /// that's already there before opening a second.
+/// An open terminal's info, by its id.
+pub(crate) fn terminal_by_id<R: Runtime>(app: &AppHandle<R>, id: &str) -> Option<TerminalInfo> {
+    let registry = app.try_state::<TerminalRegistry>()?;
+    let map = registry.0.lock().ok()?;
+    map.get(id).map(|handle| handle.info.clone())
+}
+
 pub(crate) fn terminal_for_session<R: Runtime>(app: &AppHandle<R>, session_id: &str) -> Option<TerminalInfo> {
     let registry = app.try_state::<TerminalRegistry>()?;
     let map = registry.0.lock().ok()?;
@@ -2315,6 +2658,20 @@ pub fn get_terminal_tail<R: Runtime>(app: AppHandle<R>, id: String) -> Result<St
 
 /// Every open terminal's state, for the first render. After that the UI follows
 /// `terminal-state` events rather than polling.
+/// Every open terminal an agent runs in, with its live state and title —
+/// what the agents panel is built from.
+pub(crate) fn agent_terminal_snapshots<R: Runtime>(app: &AppHandle<R>) -> Vec<(TerminalInfo, TerminalState, Option<String>)> {
+    let Some(registry) = app.try_state::<TerminalRegistry>() else { return Vec::new() };
+    let Ok(map) = registry.0.lock() else { return Vec::new() };
+    map.values()
+        .filter(|handle| handle.info.agent.is_some())
+        .map(|handle| {
+            let (state, title) = handle.activity.lock().map(|a| (a.state, a.title.clone())).unwrap_or((TerminalState::Idle, None));
+            (handle.info.clone(), state, title)
+        })
+        .collect()
+}
+
 #[tauri::command]
 pub fn list_terminal_states<R: Runtime>(app: AppHandle<R>) -> Result<Vec<TerminalActivity>, String> {
     let registry = app.state::<TerminalRegistry>();
@@ -2565,22 +2922,24 @@ fn relaunch_terminal<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<Termina
         map.get(id).ok_or_else(|| format!("no terminal with id {id}"))?.info.clone()
     };
     let row = PersistedTerminal {
-        target_kind: match old.kind {
-            TargetKind::Project => "project".to_string(),
-            TargetKind::Session => "session".to_string(),
-        },
+        target_kind: kind_name(old.kind).to_string(),
         source_id: old.source_id.clone(),
         account_id: old.account_id.clone(),
         session_uuid: old.session_uuid.clone(),
         display_name: old.display_name.clone(),
         minimized: old.minimized,
         auto_continue: old.auto_continue,
+        agent_id: old.agent.as_ref().map(|a| a.id.clone()),
+        read_only: old.agent.as_ref().is_some_and(|a| a.read_only),
+        card_id: old.agent.as_ref().and_then(|a| a.card.as_ref()).map(|c| c.id.clone()),
+        desk_project_id: old.agent.as_ref().filter(|a| a.desk).map(|_| old.source_id.clone()),
     };
     let (init, session_uuid) = decide_restore_init(app, &row);
+    let agent = persisted_agent(app, row.agent_id.as_deref(), row.read_only, row.card_id.as_deref(), row.desk_project_id.as_deref()).filter(|launch| launch.agent.account_id == row.account_id);
     let target = TerminalTarget { kind: old.kind, id: old.source_id.clone() };
     // Open before closing, like an account switch: if the new one can't start,
     // the user keeps the one they had.
-    let mut info = open_terminal_with(app.clone(), target, old.account_id.clone(), init, session_uuid, None, 80, 24, old.auto_continue)?;
+    let mut info = open_terminal_with(app.clone(), target, old.account_id.clone(), init, session_uuid, None, 80, 24, old.auto_continue, agent)?;
     close_terminal(app.clone(), id.to_string())?;
     if let Some(name) = old.display_name {
         let _ = rename_terminal(app.clone(), info.id.clone(), name.clone());
@@ -2816,6 +3175,11 @@ fn record_terminal_usage<R: Runtime>(app: &AppHandle<R>, info: &TerminalInfo) {
                 .ok()
                 .and_then(|conn| conn.query_row("SELECT project_id FROM sessions WHERE id = ?1", rusqlite::params![info.source_id], |row| row.get(0)).ok());
             (project, Some(info.source_id.clone()))
+        }
+        // A folder has no session row; its project, when it sits in one.
+        TargetKind::Directory => {
+            let project = db.0.lock().ok().and_then(|conn| crate::agents::workplace::describe(&conn, &info.source_id).ok()).and_then(|place| place.project_id);
+            (project, None)
         }
     };
 
@@ -3599,6 +3963,18 @@ mod tests {
             return;
         };
         assert!(!command.contains("ignored"), "got: {command}");
+    }
+
+    /// An agent's flags go after everything else and before the session id,
+    /// and a login — which starts no session — carries none of them.
+    #[test]
+    fn agent_flags_sit_before_the_session_and_skip_a_login() {
+        let claude = account("sub", "/Users/me/.claude-David");
+        let flags = vec!["--model".to_string(), "opus".to_string(), "--name".to_string(), "Dev TMS · tms".to_string()];
+        let Ok(start) = account_command_line_ext(&claude, InitCommand::Start, Some("u1"), None, None, None, None, None, &[], &[], None, &flags) else { return };
+        assert!(start.ends_with(" --model opus --name 'Dev TMS · tms' --session-id u1"), "got: {start}");
+        let login = account_command_line_ext(&claude, InitCommand::Login, None, None, None, None, None, None, &[], &[], None, &flags).unwrap();
+        assert!(!login.contains("--model"), "got: {login}");
     }
 
     /// The API key must never appear in the command: the shell writes every
@@ -4795,6 +5171,7 @@ mod tests {
             session_uuid: session_uuid.map(str::to_string),
             display_name: None,
             auto_continue: false,
+            agent: None,
         }
     }
 
@@ -5025,7 +5402,7 @@ mod tests {
     fn restore_starts_a_plain_shell_when_there_was_no_account() {
         let app = tauri::test::mock_app();
         app.manage(crate::db::DbConnection(Mutex::new(seed())));
-        let row = PersistedTerminal { target_kind: "project".into(), source_id: "proj1".into(), account_id: None, session_uuid: None, display_name: None, minimized: false, auto_continue: false };
+        let row = PersistedTerminal { target_kind: "project".into(), source_id: "proj1".into(), account_id: None, session_uuid: None, display_name: None, minimized: false, auto_continue: false, agent_id: None, read_only: false, card_id: None, desk_project_id: None };
         assert_eq!(decide_restore_init(app.handle(), &row), (None, None));
     }
 
@@ -5049,11 +5426,11 @@ mod tests {
         let handle = app.handle();
 
         // Transcript present → resume that exact session.
-        let with = PersistedTerminal { target_kind: "project".into(), source_id: "proj1".into(), account_id: Some("accR".into()), session_uuid: Some(uuid.into()), display_name: None , minimized: false, auto_continue: false };
+        let with = PersistedTerminal { target_kind: "project".into(), source_id: "proj1".into(), account_id: Some("accR".into()), session_uuid: Some(uuid.into()), display_name: None , minimized: false, auto_continue: false, agent_id: None, read_only: false, card_id: None, desk_project_id: None };
         assert_eq!(decide_restore_init(handle, &with), (Some(InitCommand::Resume), Some(uuid.to_string())));
 
         // Same account, a session id with no transcript on disk → fresh start.
-        let without = PersistedTerminal { target_kind: "project".into(), source_id: "proj1".into(), account_id: Some("accR".into()), session_uuid: Some("no-such-uuid".into()), display_name: None , minimized: false, auto_continue: false };
+        let without = PersistedTerminal { target_kind: "project".into(), source_id: "proj1".into(), account_id: Some("accR".into()), session_uuid: Some("no-such-uuid".into()), display_name: None , minimized: false, auto_continue: false, agent_id: None, read_only: false, card_id: None, desk_project_id: None };
         assert_eq!(decide_restore_init(handle, &without), (Some(InitCommand::Start), None));
 
         let _ = std::fs::remove_dir_all(&cfg);

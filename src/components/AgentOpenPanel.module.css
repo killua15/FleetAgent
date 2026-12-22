@@ -1,0 +1,47 @@
+.panel { display: flex; flex-direction: column; gap: 8px; }
+.label { font: 600 9.5px var(--font-mono); letter-spacing: 0.16em; color: var(--dim); margin-top: 4px; }
+.dim { font: 500 12px var(--font-ui); color: var(--mut); }
+.empty { display: flex; align-items: center; gap: 12px; font: 500 12.5px var(--font-ui); color: var(--mut); }
+.error { font: 500 12px var(--font-ui); color: var(--red); }
+
+.agentRow, .placeList { display: flex; flex-wrap: wrap; gap: 6px; }
+.agent, .agentOn {
+  display: flex; align-items: center; gap: 7px; padding: 5px 10px 5px 6px;
+  border-radius: var(--r-xs); border: 1px solid var(--line); background: var(--panel2);
+  color: var(--txt); font: 600 12.5px var(--font-ui); cursor: pointer;
+}
+.agentOn { border-color: var(--acc); background: var(--accD); }
+.avatar { width: 20px; height: 20px; border-radius: 6px; display: grid; place-items: center; font: 700 11px var(--font-ui); color: #0d0f17; }
+.agentName { white-space: nowrap; }
+.account { font: 500 12px var(--font-ui); color: var(--mut); }
+.account b { color: var(--txt); font-weight: 600; }
+.link { margin-left: 8px; background: none; border: 0; padding: 0; color: var(--acc); font: inherit; cursor: pointer; text-decoration: underline; }
+
+.place, .placeOn {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 1px; padding: 6px 10px; min-width: 120px;
+  border-radius: var(--r-xs); border: 1px solid var(--line); background: var(--panel2); color: var(--txt); cursor: pointer; text-align: left;
+}
+.placeOn { border-color: var(--acc); background: var(--accD); }
+.placeName { font: 600 12.5px var(--font-ui); }
+.placeHint { font: 500 10.5px var(--font-mono); color: var(--dim); }
+.where { font: 500 12px var(--font-ui); color: var(--mut); }
+.where code { font: 500 11.5px var(--font-mono); color: var(--txt); }
+
+.modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.mode, .modeOn {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 8px 10px;
+  border-radius: var(--r-xs); border: 1px solid var(--line); background: var(--panel2); color: var(--txt); cursor: pointer; text-align: left;
+}
+.modeOn { border-color: var(--acc); background: var(--accD); }
+.mode:disabled { opacity: 0.45; cursor: not-allowed; }
+.modeName { font: 600 12.5px var(--font-ui); }
+.modeHint { font: 500 11px var(--font-ui); color: var(--mut); line-height: 1.35; }
+
+.input {
+  padding: 6px 9px; border-radius: var(--r-xs); border: 1px solid var(--line);
+  background: var(--panel2); color: var(--txt); font: 500 12.5px var(--font-ui);
+}
+.input:focus { outline: none; border-color: var(--acc); }
+.confirm { display: flex; align-items: flex-start; gap: 8px; font: 500 12px var(--font-ui); color: var(--amber); }
+.actions { display: flex; align-items: center; gap: 10px; margin-top: 2px; }
+.console { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 500 11px var(--font-mono); color: var(--dim); }

@@ -57,6 +57,17 @@ pub struct Task {
     /// prefills the row with it and the user can still edit it.
     #[serde(default)]
     pub suggested_branch: String,
+    /// The parent task, for a subtask (ClickUp's `parent`). Spec 6 proposes
+    /// a parent's subtasks as a chain, in `order`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// The tasks this one waits on, by external id, as the tracker says
+    /// (ClickUp's "waiting on").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    /// Its place among its siblings (ClickUp's `orderindex`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<f64>,
 }
 
 /// A configured source. Note what's absent: the token, which lives in the
@@ -138,7 +149,7 @@ fn slug(title: &str) -> String {
 /// and a trailing slash. A task title contains at least one of those often
 /// enough that leaving it to git means a failure at worktree-creation time,
 /// several steps after the mistake was made and with a cryptic message.
-fn sanitize_ref(raw: &str) -> String {
+pub(crate) fn sanitize_ref(raw: &str) -> String {
     let mut out = String::new();
     for ch in raw.chars() {
         match ch {
@@ -558,14 +569,24 @@ pub async fn list_project_tasks<R: tauri::Runtime>(app: tauri::AppHandle<R>, pro
     crate::blocking::run_blocking(move || {
         use tauri::Manager;
         let db = app.state::<DbConnection>();
+        fetch_project(&db, &project_id)
+    })
+    .await?
+}
+
+/// Every source a project is linked to (all of them when it has no link),
+/// with each link's scope and branch template. Also what an agent's desk
+/// reads (`crate::agents::desk`).
+pub(crate) fn fetch_project(db: &DbConnection, project_id: &str) -> Result<TaskFetch, String> {
+    {
         // A link is how a project *narrows* a source — to one list, or to a
         // different branch shape. Not having one shouldn't mean seeing nothing:
         // adding ClickUp in Settings and getting an empty board until you also
         // tick a checkbox is a ritual, not a feature. So an unlinked project
         // reads every configured source at its default scope.
-        let mut links = links_for_project(&db, &project_id)?;
+        let mut links = links_for_project(db, project_id)?;
         if links.is_empty() {
-            links = all_sources(&db)?
+            links = all_sources(db)?
                 .into_iter()
                 .map(|source| TaskSourceLink { source_id: source.id, kind: source.kind, label: source.label, scope_id: None, branch_template: None })
                 .collect();
@@ -586,8 +607,8 @@ pub async fn list_project_tasks<R: tauri::Runtime>(app: tauri::AppHandle<R>, pro
             let fetched = match link.kind.as_str() {
                 "github" => github::fetch(&link, Path::new(&project_path)),
                 "clickup" => {
-                    let token = credential_for(&db, &link.source_id)?;
-                    let config = config_for(&db, &link.source_id)?;
+                    let token = credential_for(db, &link.source_id)?;
+                    let config = config_for(db, &link.source_id)?;
                     clickup::fetch(&link, &token, &config)
                 }
                 other => Err(format!("unknown task source: {other}")),
@@ -601,9 +622,16 @@ pub async fn list_project_tasks<R: tauri::Runtime>(app: tauri::AppHandle<R>, pro
         if tasks.is_empty() && !errors.is_empty() {
             return Err(errors.join("; "));
         }
+        // Every read of a project's board also tells the agents' dependency
+        // graph the statuses and "waiting on" arrows it saw (spec 6). Reading
+        // only: nothing goes back to the tracker.
+        if let Ok(conn) = db.0.lock() {
+            if let Err(e) = crate::agents::deps::observe(&conn, project_id, &tasks) {
+                log::info!("deps: could not record what the board showed: {e}");
+            }
+        }
         Ok(TaskFetch { tasks, errors })
-    })
-    .await?
+    }
 }
 
 /// The open tasks of one source, narrowed to one scope (a ClickUp list, a
@@ -637,7 +665,7 @@ pub(crate) fn create_in_scope(db: &DbConnection, source_id: &str, scope_id: &str
     }
 }
 
-fn credential_for(db: &DbConnection, source_id: &str) -> Result<String, String> {
+pub(crate) fn credential_for(db: &DbConnection, source_id: &str) -> Result<String, String> {
     let reference: Option<String> = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         conn.query_row("SELECT credential_ref FROM task_sources WHERE id = ?1", params![source_id], |row| row.get(0))
@@ -679,6 +707,9 @@ mod tests {
             container: None,
             status_kind: None,
             suggested_branch: String::new(),
+            parent: None,
+            depends_on: Vec::new(),
+            order: None,
         }
     }
 

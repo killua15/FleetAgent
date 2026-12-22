@@ -370,6 +370,90 @@ const MIGRATIONS: &[Migration] = &[
         run: account_config_dir_owned_column,
         transactional: true,
     },
+    Migration {
+        version: 48,
+        name: "agents",
+        run: agents_table,
+        transactional: true,
+    },
+    Migration {
+        version: 49,
+        name: "open_terminals_agents",
+        run: open_terminals_agents,
+        transactional: true,
+    },
+    Migration {
+        version: 50,
+        name: "agents_domains",
+        run: agents_domains,
+        transactional: true,
+    },
+    Migration {
+        version: 51,
+        name: "agent_branches",
+        run: agent_branches_table,
+        transactional: true,
+    },
+    Migration {
+        version: 52,
+        name: "agent_memory",
+        run: agent_memory_tables,
+        transactional: true,
+    },
+    Migration {
+        version: 53,
+        name: "agent_cards",
+        run: agent_cards_tables,
+        transactional: true,
+    },
+    Migration {
+        version: 54,
+        name: "agent_desk",
+        run: agent_desk_tables,
+        transactional: true,
+    },
+    Migration {
+        version: 55,
+        name: "agent_deps",
+        run: agent_deps_tables,
+        transactional: true,
+    },
+    Migration {
+        version: 56,
+        name: "integration_policies",
+        run: integration_policy_table,
+        transactional: true,
+    },
+    Migration {
+        version: 57,
+        name: "agent_heartbeat",
+        run: heartbeat_tables,
+        transactional: true,
+    },
+    Migration {
+        version: 58,
+        name: "card_stack_sync",
+        run: stack_sync_columns,
+        transactional: true,
+    },
+    Migration {
+        version: 59,
+        name: "card_merges",
+        run: card_merges_table,
+        transactional: true,
+    },
+    Migration {
+        version: 60,
+        name: "agents_on_other_machines",
+        run: remote_agents_columns,
+        transactional: true,
+    },
+    Migration {
+        version: 61,
+        name: "chief_agent",
+        run: chief_agent_tables,
+        transactional: true,
+    },
 ];
 
 /// Whether `table` already has a column named `column`.
@@ -1224,6 +1308,477 @@ fn factory_projects_table(conn: &Connection) -> Result<(), String> {
 /// Whether Hangar created an account's config dir (1) or adopted one the user
 /// already had (0). NULL for accounts older than this column: unknown, so
 /// deleting such an account leaves its directory alone unless asked.
+fn agents_table(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(AGENTS_DDL).map_err(|e| format!("could not create the agents table: {e}"))
+}
+
+/// The user's own agents (`crate::agents`): global profiles, not tied to a
+/// project — which is why `agent_nodes`, with its `project_id NOT NULL`, isn't
+/// reused. Losing the account keeps the profile and only stops it opening.
+pub(crate) const AGENTS_DDL: &str = "CREATE TABLE IF NOT EXISTS agents (
+  id           TEXT PRIMARY KEY,
+  slug         TEXT NOT NULL UNIQUE,
+  name         TEXT NOT NULL,
+  color        TEXT NOT NULL,
+  account_id   TEXT REFERENCES accounts(id) ON DELETE SET NULL,
+  model        TEXT,
+  effort       TEXT,
+  role_prompt  TEXT NOT NULL DEFAULT '',
+  skills_json  TEXT NOT NULL DEFAULT '[]',
+  dirs_json    TEXT NOT NULL DEFAULT '[]',
+  max_parallel INTEGER NOT NULL DEFAULT 3,
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL,
+  domains_json TEXT NOT NULL DEFAULT '[]',
+  remote_control INTEGER NOT NULL DEFAULT 0,
+  heartbeat_minutes INTEGER NOT NULL DEFAULT 10,
+  default_machine_id TEXT,
+  kind         TEXT NOT NULL DEFAULT 'worker',
+  sees_json    TEXT
+);";
+
+/// Branches an agent of Hangar pushed, so it may push them again — and only
+/// them (`crate::agents::git_tools`). Keyed by the remote repository, not the
+/// clone: a worktree and the main checkout are the same repo.
+pub(crate) const AGENT_BRANCHES_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_branches (
+  repo_key        TEXT NOT NULL,
+  branch          TEXT NOT NULL,
+  agent_id        TEXT NOT NULL,
+  first_pushed_at TEXT NOT NULL,
+  last_pushed_at  TEXT NOT NULL,
+  PRIMARY KEY (repo_key, branch)
+);";
+
+/// An agent's memory (`crate::agents::memory`, spec 3): its notes, the
+/// decisions it proposes, what each project's documentation roles point at,
+/// the documents read for it, and which revision each session loaded.
+pub(crate) const AGENT_MEMORY_DDL: &str = "
+CREATE TABLE IF NOT EXISTS agent_notes (
+  id         TEXT PRIMARY KEY,
+  agent_id   TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+  text       TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_notes ON agent_notes(agent_id, project_id);
+CREATE TABLE IF NOT EXISTS proposed_decisions (
+  id         TEXT PRIMARY KEY,
+  agent_id   TEXT REFERENCES agents(id) ON DELETE SET NULL,
+  agent_name TEXT NOT NULL,
+  project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+  text       TEXT NOT NULL,
+  location   TEXT NOT NULL DEFAULT '',
+  state      TEXT NOT NULL DEFAULT 'new' CHECK (state IN ('new', 'copied', 'discarded')),
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memory_roles (
+  id         TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  role       TEXT NOT NULL CHECK (role IN ('team_rules', 'vocabulary', 'feature_context', 'tasks', 'open_decisions')),
+  source_id  TEXT,
+  kind       TEXT NOT NULL CHECK (kind IN ('doc', 'collection', 'pattern', 'path', 'ref')),
+  value      TEXT NOT NULL,
+  label      TEXT NOT NULL DEFAULT '',
+  confirmed  INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_roles ON memory_roles(project_id, role);
+CREATE TABLE IF NOT EXISTS memory_docs (
+  reference  TEXT PRIMARY KEY,
+  title      TEXT NOT NULL,
+  body       TEXT NOT NULL,
+  revision   TEXT,
+  fetched_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memory_loads (
+  terminal_id TEXT NOT NULL,
+  reference   TEXT NOT NULL,
+  title       TEXT NOT NULL,
+  revision    TEXT,
+  loaded_at   TEXT NOT NULL,
+  told_at     TEXT,
+  PRIMARY KEY (terminal_id, reference)
+);";
+
+/// Board cards an agent works (`crate::agents::cards`, spec 4), what moved
+/// their task, and which real status plays each of the four roles.
+pub(crate) const AGENT_CARDS_DDL: &str = "
+CREATE TABLE IF NOT EXISTS agent_cards (
+  id              TEXT PRIMARY KEY,
+  agent_id        TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  project_id      TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  source_id       TEXT NOT NULL,
+  source_kind     TEXT NOT NULL,
+  external_id     TEXT NOT NULL,
+  key             TEXT NOT NULL,
+  title           TEXT NOT NULL,
+  url             TEXT NOT NULL DEFAULT '',
+  task_json       TEXT NOT NULL,
+  notes           TEXT,
+  branch          TEXT NOT NULL,
+  create_branch   INTEGER NOT NULL DEFAULT 1,
+  base_branch     TEXT,
+  feature_json    TEXT,
+  session_id      TEXT,
+  terminal_id     TEXT,
+  conversation_id TEXT,
+  state           TEXT NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'planning', 'working', 'paused', 'review', 'done')),
+  last_status     TEXT,
+  last_message    TEXT,
+  last_message_at TEXT,
+  stacked_on      TEXT,
+  waiting         TEXT,
+  dep_paused      INTEGER NOT NULL DEFAULT 0,
+  stack_base_sha  TEXT,
+  sync_state      TEXT,
+  sync_note       TEXT,
+  machine_id      TEXT,
+  remote_seen_at  TEXT,
+  remote_paused   INTEGER NOT NULL DEFAULT 0,
+  queued_at       TEXT NOT NULL,
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL,
+  UNIQUE (agent_id, source_id, external_id)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_cards_agent ON agent_cards(agent_id, state);
+CREATE TABLE IF NOT EXISTS card_events (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  card_id    TEXT NOT NULL REFERENCES agent_cards(id) ON DELETE CASCADE,
+  by_whom    TEXT NOT NULL CHECK (by_whom IN ('agent', 'hangar', 'outside', 'user')),
+  from_state TEXT,
+  to_state   TEXT,
+  status     TEXT,
+  note       TEXT NOT NULL DEFAULT '',
+  at         TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task_roles (
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  source_id  TEXT NOT NULL,
+  role       TEXT NOT NULL CHECK (role IN ('todo', 'in_progress', 'paused', 'in_review')),
+  status     TEXT NOT NULL,
+  PRIMARY KEY (project_id, source_id, role)
+);";
+
+/// Questions agents ask and their desks (`crate::agents::questions`,
+/// `crate::agents::desk`, spec 5).
+pub(crate) const AGENT_DESK_DDL: &str = "
+CREATE TABLE IF NOT EXISTS agent_questions (
+  id             TEXT PRIMARY KEY,
+  terminal_id    TEXT NOT NULL,
+  card_id        TEXT,
+  agent_id       TEXT NOT NULL,
+  questions_json TEXT NOT NULL,
+  answers_json   TEXT,
+  state          TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'answered', 'expired', 'cancelled')),
+  answered_by    TEXT,
+  moved_task     INTEGER NOT NULL DEFAULT 0,
+  remote         INTEGER NOT NULL DEFAULT 0,
+  asked_at       TEXT NOT NULL,
+  answered_at    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_agent_questions_terminal ON agent_questions(terminal_id, state);
+CREATE TABLE IF NOT EXISTS agent_desks (
+  agent_id         TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  project_id       TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  conversation_id  TEXT,
+  terminal_id      TEXT,
+  seen_event       INTEGER NOT NULL DEFAULT 0,
+  seen_question_at TEXT NOT NULL DEFAULT '',
+  created_at       TEXT NOT NULL,
+  PRIMARY KEY (agent_id, project_id)
+);";
+
+/// Spec 5: questions, desks, a card's last message, Remote Control per agent,
+/// and which desk a restored terminal was.
+fn agent_desk_tables(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(AGENT_DESK_DDL).map_err(|e| format!("could not create the agent desk tables: {e}"))?;
+    for (table, column, ddl) in [
+        ("agent_cards", "last_message", "ALTER TABLE agent_cards ADD COLUMN last_message TEXT;"),
+        ("agent_cards", "last_message_at", "ALTER TABLE agent_cards ADD COLUMN last_message_at TEXT;"),
+        ("agents", "remote_control", "ALTER TABLE agents ADD COLUMN remote_control INTEGER NOT NULL DEFAULT 0;"),
+        ("open_terminals", "desk_project_id", "ALTER TABLE open_terminals ADD COLUMN desk_project_id TEXT;"),
+    ] {
+        if !has_column(conn, table, column)? {
+            conn.execute_batch(ddl).map_err(|e| format!("could not add {table}.{column}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Spec 6: dependencies between tasks, the rules per status, and the last
+/// status read of every task the graph touches.
+pub(crate) const AGENT_DEPS_DDL: &str = "
+CREATE TABLE IF NOT EXISTS task_deps (
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  source_id  TEXT NOT NULL,
+  task_id    TEXT NOT NULL,
+  depends_on TEXT NOT NULL,
+  origin     TEXT NOT NULL CHECK (origin IN ('tracker', 'subtasks', 'agent', 'user')),
+  state      TEXT NOT NULL DEFAULT 'proposed' CHECK (state IN ('proposed', 'approved', 'rejected')),
+  mode       TEXT NOT NULL DEFAULT 'auto' CHECK (mode IN ('auto', 'merge')),
+  reason     TEXT,
+  notified   INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  decided_at TEXT,
+  PRIMARY KEY (project_id, source_id, task_id, depends_on)
+);
+CREATE TABLE IF NOT EXISTS dep_rules (
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  source_id  TEXT NOT NULL,
+  status     TEXT NOT NULL,
+  action     TEXT NOT NULL CHECK (action IN ('wait', 'stack', 'base', 'stop', 'ask')),
+  PRIMARY KEY (project_id, source_id, status)
+);
+CREATE TABLE IF NOT EXISTS task_status_seen (
+  project_id  TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  source_id   TEXT NOT NULL,
+  external_id TEXT NOT NULL,
+  key         TEXT NOT NULL,
+  title       TEXT NOT NULL DEFAULT '',
+  status      TEXT,
+  status_kind TEXT,
+  read_at     TEXT NOT NULL,
+  PRIMARY KEY (project_id, source_id, external_id)
+);
+";
+
+/// A project's integration policy (spec 2), as versioned JSON. No row: the
+/// default, which merges nothing.
+pub(crate) const INTEGRATION_POLICY_DDL: &str = "
+CREATE TABLE IF NOT EXISTS integration_policies (
+  project_id TEXT PRIMARY KEY,
+  policy     TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+";
+
+/// The heartbeat (spec 7): each card's merge request, its threads and the
+/// notes Hangar posted for the agent — which is how its replies are told
+/// apart from the user's, though both go out with the same forge account.
+pub(crate) const HEARTBEAT_DDL: &str = "
+CREATE TABLE IF NOT EXISTS card_mrs (
+  card_id         TEXT PRIMARY KEY REFERENCES agent_cards(id) ON DELETE CASCADE,
+  number          INTEGER NOT NULL,
+  url             TEXT NOT NULL DEFAULT '',
+  target          TEXT,
+  state           TEXT NOT NULL DEFAULT 'opened',
+  fixing          INTEGER NOT NULL DEFAULT 0,
+  ready_notified  INTEGER NOT NULL DEFAULT 0,
+  closed_notified INTEGER NOT NULL DEFAULT 0,
+  checked_at      TEXT
+);
+CREATE TABLE IF NOT EXISTS mr_threads (
+  card_id           TEXT NOT NULL REFERENCES agent_cards(id) ON DELETE CASCADE,
+  thread_id         TEXT NOT NULL,
+  kind              TEXT NOT NULL CHECK (kind IN ('diff', 'general', 'review')),
+  path              TEXT,
+  line              INTEGER,
+  resolvable        INTEGER NOT NULL DEFAULT 0,
+  resolved          INTEGER NOT NULL DEFAULT 0,
+  last_other_id     TEXT,
+  last_other_at     TEXT,
+  last_other_author TEXT,
+  last_other_body   TEXT,
+  state             TEXT NOT NULL CHECK (state IN ('pending', 'answered', 'resolved')),
+  notified_note     TEXT,
+  seen_at           TEXT NOT NULL,
+  PRIMARY KEY (card_id, thread_id)
+);
+CREATE TABLE IF NOT EXISTS mr_posted_notes (
+  card_id      TEXT NOT NULL REFERENCES agent_cards(id) ON DELETE CASCADE,
+  thread_id    TEXT NOT NULL,
+  note_id      TEXT NOT NULL,
+  answers_note TEXT,
+  posted_at    TEXT NOT NULL,
+  PRIMARY KEY (card_id, note_id)
+);
+";
+
+fn heartbeat_tables(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(HEARTBEAT_DDL).map_err(|e| format!("could not create the heartbeat tables: {e}"))?;
+    if !has_column(conn, "agents", "heartbeat_minutes")? {
+        conn.execute_batch("ALTER TABLE agents ADD COLUMN heartbeat_minutes INTEGER NOT NULL DEFAULT 10;").map_err(|e| format!("could not add agents.heartbeat_minutes: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Spec 8: the tip of the part below a stacked card's branch sits on, and how
+/// its last update over the base went.
+/// Merges Hangar made (spec 9): which merge request, at which commit, by which
+/// rule and at whose request.
+pub(crate) const CARD_MERGES_DDL: &str = "
+CREATE TABLE IF NOT EXISTS card_merges (
+  card_id    TEXT NOT NULL REFERENCES agent_cards(id) ON DELETE CASCADE,
+  number     INTEGER NOT NULL,
+  sha        TEXT NOT NULL,
+  method     TEXT NOT NULL,
+  target     TEXT NOT NULL,
+  rule       TEXT NOT NULL,
+  agent_name TEXT NOT NULL,
+  merged_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS card_merges_card ON card_merges(card_id);
+";
+
+/// Agents on another machine of the account (spec 11): where a card runs
+/// (NULL: here), when that machine last said it's alive, whether Hangar
+/// paused it because the machine went quiet; each agent's default machine and
+/// the account it uses on each machine; questions asked from another machine.
+pub(crate) const REMOTE_AGENTS_DDL: &str = "
+CREATE TABLE IF NOT EXISTS agent_machine_accounts (
+  agent_id   TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  machine_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  PRIMARY KEY (agent_id, machine_id)
+);
+";
+
+/// The chief agent (spec 12): its session, and the split it proposes — each
+/// task to an agent, or a card not yet started to another — until the user
+/// approves or rejects it in Hangar.
+pub(crate) const CHIEF_DDL: &str = "
+CREATE TABLE IF NOT EXISTS chief_sessions (
+  agent_id        TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+  conversation_id TEXT,
+  terminal_id     TEXT,
+  seen_at         TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS chief_proposals (
+  id          TEXT PRIMARY KEY,
+  chief_id    TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  kind        TEXT NOT NULL CHECK (kind IN ('assign', 'reassign')),
+  project_id  TEXT NOT NULL,
+  source_id   TEXT,
+  external_id TEXT,
+  task_key    TEXT NOT NULL,
+  task_title  TEXT NOT NULL DEFAULT '',
+  task_json   TEXT,
+  card_id     TEXT,
+  agent_id    TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  reason      TEXT NOT NULL DEFAULT '',
+  state       TEXT NOT NULL DEFAULT 'proposed' CHECK (state IN ('proposed', 'approved', 'rejected', 'stale')),
+  note        TEXT,
+  created_at  TEXT NOT NULL,
+  decided_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS chief_proposals_state ON chief_proposals(chief_id, state);
+";
+
+fn chief_agent_tables(conn: &Connection) -> Result<(), String> {
+    for (column, ddl) in [("kind", "ALTER TABLE agents ADD COLUMN kind TEXT NOT NULL DEFAULT 'worker';"), ("sees_json", "ALTER TABLE agents ADD COLUMN sees_json TEXT;")] {
+        if !has_column(conn, "agents", column)? {
+            conn.execute_batch(ddl).map_err(|e| format!("could not add agents.{column}: {e}"))?;
+        }
+    }
+    conn.execute_batch(CHIEF_DDL).map_err(|e| format!("could not create the chief's tables: {e}"))
+}
+
+fn remote_agents_columns(conn: &Connection) -> Result<(), String> {
+    for (table, column, ddl) in [
+        ("agent_cards", "machine_id", "ALTER TABLE agent_cards ADD COLUMN machine_id TEXT;"),
+        ("agent_cards", "remote_seen_at", "ALTER TABLE agent_cards ADD COLUMN remote_seen_at TEXT;"),
+        ("agent_cards", "remote_paused", "ALTER TABLE agent_cards ADD COLUMN remote_paused INTEGER NOT NULL DEFAULT 0;"),
+        ("agents", "default_machine_id", "ALTER TABLE agents ADD COLUMN default_machine_id TEXT;"),
+        ("agent_questions", "remote", "ALTER TABLE agent_questions ADD COLUMN remote INTEGER NOT NULL DEFAULT 0;"),
+    ] {
+        if !has_column(conn, table, column)? {
+            conn.execute_batch(ddl).map_err(|e| format!("could not add {table}.{column}: {e}"))?;
+        }
+    }
+    conn.execute_batch(REMOTE_AGENTS_DDL).map_err(|e| format!("could not create agent_machine_accounts: {e}"))
+}
+
+fn card_merges_table(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(CARD_MERGES_DDL).map_err(|e| format!("could not create card_merges: {e}"))
+}
+
+fn stack_sync_columns(conn: &Connection) -> Result<(), String> {
+    for (column, ddl) in [
+        ("stack_base_sha", "ALTER TABLE agent_cards ADD COLUMN stack_base_sha TEXT;"),
+        ("sync_state", "ALTER TABLE agent_cards ADD COLUMN sync_state TEXT;"),
+        ("sync_note", "ALTER TABLE agent_cards ADD COLUMN sync_note TEXT;"),
+    ] {
+        if !has_column(conn, "agent_cards", column)? {
+            conn.execute_batch(ddl).map_err(|e| format!("could not add agent_cards.{column}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn integration_policy_table(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(INTEGRATION_POLICY_DDL).map_err(|e| format!("could not create the integration policy table: {e}"))
+}
+
+fn agent_deps_tables(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(AGENT_DEPS_DDL).map_err(|e| format!("could not create the dependency tables: {e}"))?;
+    for (column, ddl) in [
+        ("stacked_on", "ALTER TABLE agent_cards ADD COLUMN stacked_on TEXT;"),
+        ("waiting", "ALTER TABLE agent_cards ADD COLUMN waiting TEXT;"),
+        ("dep_paused", "ALTER TABLE agent_cards ADD COLUMN dep_paused INTEGER NOT NULL DEFAULT 0;"),
+    ] {
+        if !has_column(conn, "agent_cards", column)? {
+            conn.execute_batch(ddl).map_err(|e| format!("could not add agent_cards.{column}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn agent_cards_tables(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(AGENT_CARDS_DDL).map_err(|e| format!("could not create the agent card tables: {e}"))?;
+    if !has_column(conn, "open_terminals", "card_id")? {
+        conn.execute_batch("ALTER TABLE open_terminals ADD COLUMN card_id TEXT;").map_err(|e| format!("could not add open_terminals.card_id: {e}"))?;
+    }
+    Ok(())
+}
+
+fn agent_memory_tables(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(AGENT_MEMORY_DDL).map_err(|e| format!("could not create the agent memory tables: {e}"))
+}
+
+fn agent_branches_table(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(AGENT_BRANCHES_DDL).map_err(|e| format!("could not create agent_branches: {e}"))
+}
+
+/// The hosts an agent's sandbox lets it reach (`crate::agents::sandbox`).
+fn agents_domains(conn: &Connection) -> Result<(), String> {
+    if has_column(conn, "agents", "domains_json")? {
+        return Ok(());
+    }
+    conn.execute_batch("ALTER TABLE agents ADD COLUMN domains_json TEXT NOT NULL DEFAULT '[]';")
+        .map_err(|e| format!("could not add agents.domains_json: {e}"))
+}
+
+/// Lets a restored terminal be an agent's, opened on any directory.
+///
+/// SQLite can't loosen a `CHECK`, so the table is rebuilt: create the new
+/// shape, copy, swap. It runs the same on a fresh database (whose
+/// `schema.sql` already has the new shape) and on an old one.
+fn open_terminals_agents(conn: &Connection) -> Result<(), String> {
+    let has_agent = has_column(conn, "open_terminals", "agent_id")?;
+    let copy_agent = if has_agent { "agent_id, read_only" } else { "NULL, 0" };
+    conn.execute_batch(&format!(
+        "CREATE TABLE open_terminals_new (
+           id            TEXT PRIMARY KEY,
+           target_kind   TEXT NOT NULL CHECK (target_kind IN ('project','session','directory')),
+           source_id     TEXT NOT NULL,
+           account_id    TEXT,
+           session_uuid  TEXT,
+           display_name  TEXT,
+           minimized     INTEGER NOT NULL DEFAULT 0,
+           auto_continue INTEGER NOT NULL DEFAULT 0,
+           agent_id      TEXT,
+           read_only     INTEGER NOT NULL DEFAULT 0,
+           created_at    TEXT NOT NULL
+         );
+         INSERT INTO open_terminals_new (id, target_kind, source_id, account_id, session_uuid, display_name, minimized, auto_continue, agent_id, read_only, created_at)
+           SELECT id, target_kind, source_id, account_id, session_uuid, display_name, minimized, auto_continue, {copy_agent}, created_at FROM open_terminals;
+         DROP TABLE open_terminals;
+         ALTER TABLE open_terminals_new RENAME TO open_terminals;"
+    ))
+    .map_err(|e| format!("could not rebuild open_terminals: {e}"))
+}
+
 fn account_config_dir_owned_column(conn: &Connection) -> Result<(), String> {
     if has_column(conn, "accounts", "config_dir_owned")? {
         return Ok(());
@@ -2378,6 +2933,28 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_turn_usage_message'", [], |row| row.get(0))
             .unwrap();
         assert_eq!(indexed, 1, "the dedupe index must exist after migrating an old database");
+    }
+
+    /// An old database keeps its terminals through the rebuild, and the new
+    /// table accepts an agent's folder terminal.
+    #[test]
+    fn open_terminals_rebuild_keeps_rows_and_takes_directories() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE open_terminals (id TEXT PRIMARY KEY, target_kind TEXT NOT NULL CHECK (target_kind IN ('project','session')),
+               source_id TEXT NOT NULL, account_id TEXT, session_uuid TEXT, display_name TEXT, minimized INTEGER NOT NULL DEFAULT 0,
+               auto_continue INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+             INSERT INTO open_terminals (id, target_kind, source_id, display_name, minimized, created_at) VALUES ('t1', 'project', 'p1', 'mine', 1, 'now');",
+        )
+        .unwrap();
+        open_terminals_agents(&conn).unwrap();
+        let kept: (String, i64, i64) = conn.query_row("SELECT display_name, minimized, read_only FROM open_terminals WHERE id = 't1'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(kept, ("mine".to_string(), 1, 0));
+        conn.execute("INSERT INTO open_terminals (id, target_kind, source_id, agent_id, read_only, created_at) VALUES ('t2', 'directory', '/x', 'a1', 1, 'now')", []).unwrap();
+        // Running it again (a fresh database already has the new shape) changes nothing.
+        open_terminals_agents(&conn).unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM open_terminals WHERE agent_id = 'a1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]

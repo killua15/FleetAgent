@@ -4,6 +4,7 @@ import { invoke } from '../lib/invoke';
 import { supabase } from '../lib/supabase';
 import { Bridge } from './pump';
 import { registerThisMachine, syncMachines } from './machines';
+import { remoteMachine } from './remote';
 
 /** How often a host re-reads the account's machines, so a machine added later
  * (or a key that changed) is known without restarting. */
@@ -41,8 +42,38 @@ interface BridgeStatus {
  * Se apaga cuando falta cualquiera de las tres: abrir un canal para nadie es
  * gastar una conexión y anunciarse como presente donde no hace falta estar.
  */
+/** A call Rust wants made on another machine (`bridge/outbound.rs`). */
+interface PeerCall {
+  id: string;
+  peer: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+/** Runs one of Rust's calls on another machine and hands the answer back.
+ * The connection is the one the Machines screen shares. */
+async function runPeerCall(call: PeerCall): Promise<void> {
+  try {
+    const machine = remoteMachine(call.peer);
+    if (!machine.hello) await machine.connect();
+    const data = await machine.call<unknown>(call.name, call.args ?? {});
+    await invoke('bridge_peer_call_done', { id: call.id, ok: true, data: data ?? null, error: null });
+  } catch (e) {
+    const error = e instanceof Error ? e.message : String(e);
+    await invoke('bridge_peer_call_done', { id: call.id, ok: false, data: null, error }).catch(() => {});
+  }
+}
+
 export function useBridge(): void {
   const bridge = useRef<Bridge | null>(null);
+
+  // Rust's calls to other machines (agents on another machine, spec 11).
+  useEffect(() => {
+    const off = listen<PeerCall>('bridge-peer-call', (event) => void runPeerCall(event.payload));
+    return () => {
+      void off.then((f) => f());
+    };
+  }, []);
   const reasons = useRef({ pairing: false, device: false, remoteAccess: false, session: false });
 
   useEffect(() => {

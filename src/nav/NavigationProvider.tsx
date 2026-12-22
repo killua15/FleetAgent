@@ -36,6 +36,7 @@ export type ScreenName =
   | 'tree-columns'
   | 'tree-outline'
   | 'terminals'
+  | 'agents'
   | 'machines'
   | 'factory'
   | 'command-palette';

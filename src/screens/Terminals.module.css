@@ -978,3 +978,36 @@
   content: '▣';
   font-size: 9px;
 }
+
+/* The chip of a terminal one of your agents runs in. */
+.agentChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel2);
+  color: var(--txt);
+  font: 600 11px var(--font-ui);
+  white-space: nowrap;
+}
+.agentChipDot { width: 7px; height: 7px; border-radius: 50%; }
+.agentChipAccount { color: var(--dim); font-weight: 500; }
+.agentChipMode { font: 600 9.5px var(--font-mono); letter-spacing: 0.08em; color: var(--acc); text-transform: uppercase; }
+
+/* An agent waiting for your answer (spec 5): loud on purpose. */
+.askingChip {
+  padding: 1px 8px;
+  border: 1px solid var(--amber);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--amber);
+  font: 700 10.5px var(--font-ui);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.askingChip:hover {
+  background: var(--panel2);
+}

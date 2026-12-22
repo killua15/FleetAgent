@@ -8,7 +8,7 @@ import { IconTooltip } from './ui/tooltip';
 import { Spinner } from './Spinner';
 import { useSlidingIndicator } from '../lib/motion';
 import { fitCount } from '../lib/navOverflow';
-import { AccountsIcon, BellIcon, BranchIcon, CompassIcon, FactoryIcon, FilesIcon, HomeIcon, MachinesIcon, MenuIcon, PullRequestIcon, QueueIcon, SettingsIcon, TasksIcon, TerminalIcon, UsageIcon } from './NavIcons';
+import { AccountsIcon, AgentsIcon, BellIcon, BranchIcon, CompassIcon, FactoryIcon, FilesIcon, HomeIcon, MachinesIcon, MenuIcon, PullRequestIcon, QueueIcon, SettingsIcon, TasksIcon, TerminalIcon, UsageIcon } from './NavIcons';
 import { UsageModal } from './UsageModal';
 import { NotificationBell, useUnreadNotifications } from './NotificationBell';
 import { registerTopBar, toggleNotifications } from '../lib/notifications';
@@ -294,6 +294,8 @@ export function AppTopBar({ leading, primaryAction }: { leading?: ReactNode; pri
         entries={[
           { kind: 'item', screen: 'start-here', label: 'Empieza aquí', icon: <CompassIcon />, badge: stepsLeft },
           { kind: 'item', screen: 'terminals', label: 'Terminals', icon: <TerminalIcon /> },
+          // Your agents: a profile that opens as a terminal in any directory.
+          { kind: 'item', screen: 'agents', label: 'Agentes', icon: <AgentsIcon /> },
           // The terminals of your other machines, next to this one's.
           { kind: 'item', screen: 'machines', label: 'Machines', icon: <MachinesIcon /> },
           { kind: 'item', screen: 'task-board', label: 'Tasks', icon: <TasksIcon /> },
@@ -392,6 +394,9 @@ export function AppTopBar({ leading, primaryAction }: { leading?: ReactNode; pri
           </DropdownMenuItem>
           <DropdownMenuItem onClick={() => navigate('terminals')}>
             <TerminalIcon /> Terminals
+          </DropdownMenuItem>
+          <DropdownMenuItem onClick={() => navigate('agents')}>
+            <AgentsIcon /> Agentes
           </DropdownMenuItem>
           <DropdownMenuItem onClick={() => navigate('machines')}>
             <MachinesIcon /> Machines

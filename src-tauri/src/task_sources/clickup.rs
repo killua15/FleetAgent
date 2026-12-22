@@ -54,6 +54,67 @@ fn get(url: &str, token: &str) -> Result<serde_json::Value, String> {
     serde_json::from_str(&body).map_err(|e| format!("could not read ClickUp's answer: {e}"))
 }
 
+/// ClickUp's API root, for the calls an agent card makes (`agents::cards`),
+/// which take it as a parameter so their tests run against a stand-in.
+pub const API_ROOT: &str = API;
+
+/// The statuses of one list, in board order.
+pub fn list_statuses(api: &str, token: &str, list_id: &str) -> Result<Vec<String>, String> {
+    let body = get(&format!("{api}/list/{list_id}"), token)?;
+    Ok(body
+        .get("statuses")
+        .and_then(|s| s.as_array())
+        .map(|list| list.iter().filter_map(|s| s.get("status").and_then(|v| v.as_str()).map(str::to_string)).collect())
+        .unwrap_or_default())
+}
+
+/// What an agent card needs to know about its task before moving it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskState {
+    pub status: String,
+    pub subtasks: usize,
+    pub parent: Option<String>,
+    /// ClickUp's kind of that status (`open`, `custom`, `done`, `closed`).
+    pub kind: Option<String>,
+}
+
+pub fn parse_task_state(body: &serde_json::Value) -> Result<TaskState, String> {
+    let status = body.pointer("/status/status").and_then(|v| v.as_str()).ok_or("ClickUp answered without the task's status")?.to_string();
+    let subtasks = body.get("subtasks").and_then(|s| s.as_array()).map(|a| a.len()).unwrap_or(0);
+    let parent = body.get("parent").and_then(value_as_id).filter(|p| !p.is_empty());
+    let kind = body.pointer("/status/type").and_then(|v| v.as_str()).map(str::to_string);
+    Ok(TaskState { status, subtasks, parent, kind })
+}
+
+/// One task as the board shows it (key, title, status and its kind), read
+/// fresh: a dependency that isn't on the board (spec 6).
+pub fn task_summary(api: &str, token: &str, task_id: &str, source_id: &str) -> Result<Task, String> {
+    let body = get(&format!("{api}/task/{task_id}"), token)?;
+    parse_tasks(&serde_json::json!({ "tasks": [body] }), source_id).into_iter().next().ok_or_else(|| format!("ClickUp sent no task {task_id}"))
+}
+
+/// A task's status, subtasks and parent, read fresh.
+pub fn task_state(api: &str, token: &str, task_id: &str) -> Result<TaskState, String> {
+    parse_task_state(&get(&format!("{api}/task/{task_id}?include_subtasks=true"), token)?)
+}
+
+/// Sets a task's status: the only thing an agent card ever writes to ClickUp,
+/// and only through `task_status`'s checks.
+pub fn set_status(api: &str, token: &str, task_id: &str, status: &str) -> Result<(), String> {
+    let client = reqwest::blocking::Client::builder().timeout(TIMEOUT).build().map_err(|e| format!("could not start an HTTP client: {e}"))?;
+    let response = client
+        .put(format!("{api}/task/{task_id}"))
+        .header("Authorization", token)
+        .json(&serde_json::json!({ "status": status }))
+        .send()
+        .map_err(|e| format!("request to ClickUp failed: {e}"))?;
+    let code = response.status();
+    if !code.is_success() {
+        return Err(format!("ClickUp answered {} when moving the task: {}", code.as_u16(), response.text().unwrap_or_default().trim()));
+    }
+    Ok(())
+}
+
 /// Creates a task in one list, assigned to whoever owns the token, and
 /// returns its id and url. The description is markdown.
 pub fn create_task(list_id: &str, token: &str, user_id: Option<i64>, name: &str, description: &str) -> Result<(String, String), String> {
@@ -276,6 +337,43 @@ pub(crate) fn key_from_title(name: &str) -> Option<(String, String)> {
     Some((key.to_string(), inner.1.trim().to_string()))
 }
 
+/// The tasks `task` waits on. ClickUp lists every dependency a task takes
+/// part in, both ways, as `{task_id, depends_on}`: `task_id` waits on
+/// `depends_on`. Only the entries where this task is the one waiting count;
+/// the others show up on the task that waits.
+fn waits_on(task: &serde_json::Value) -> Vec<String> {
+    let Some(id) = task.get("id").and_then(value_as_id) else { return Vec::new() };
+    let mut out: Vec<String> = task
+        .get("dependencies")
+        .and_then(|d| d.as_array())
+        .map(|list| {
+            list.iter()
+                .filter(|d| d.get("task_id").and_then(value_as_id).as_deref() == Some(id.as_str()))
+                .filter_map(|d| d.get("depends_on").and_then(value_as_id))
+                .filter(|other| other != &id)
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// A list's statuses with ClickUp's kind for each (`open`, `custom`, `done`,
+/// `closed`), for the dependency rules' defaults (spec 6).
+pub fn list_statuses_with_kind(api: &str, token: &str, list_id: &str) -> Result<Vec<(String, Option<String>)>, String> {
+    let body = get(&format!("{api}/list/{list_id}"), token)?;
+    Ok(body
+        .get("statuses")
+        .and_then(|s| s.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|s| Some((s.get("status")?.as_str()?.to_string(), s.get("type").and_then(|t| t.as_str()).map(str::to_string))))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 /// Split from `fetch` so the shape ClickUp returns is testable without a token
 /// or a network.
 pub(crate) fn parse_tasks(body: &serde_json::Value, source_id: &str) -> Vec<Task> {
@@ -324,6 +422,9 @@ pub(crate) fn parse_tasks_with_assignees(body: &serde_json::Value, source_id: &s
                 source_kind: "clickup".to_string(),
                 container: task.get("list").and_then(|l| l.get("name")).and_then(|n| n.as_str()).map(str::to_string),
                 suggested_branch: String::new(),
+                parent: task.get("parent").and_then(value_as_id).filter(|p| !p.is_empty()),
+                depends_on: waits_on(task),
+                order: task.get("orderindex").and_then(|o| o.as_f64().or_else(|| o.as_str().and_then(|s| s.trim().parse().ok()))),
             }, assignees))
         })
         .collect()
@@ -420,5 +521,28 @@ mod tests {
     fn ids_are_read_in_either_shape() {
         assert_eq!(value_as_id(&serde_json::json!("123")), Some("123".to_string()));
         assert_eq!(value_as_id(&serde_json::json!(123)), Some("123".to_string()));
+    }
+
+    #[test]
+    fn dependencies_parent_and_order_are_read() {
+        let parsed = parse_tasks(
+            &body(
+                r#"{"tasks": [{
+                  "id": "b2", "name": "Service", "status": {"status": "backlog", "type": "open"},
+                  "parent": "p0", "orderindex": "2.00000",
+                  "dependencies": [
+                    {"task_id": "b2", "depends_on": "a1", "type": 1},
+                    {"task_id": "c3", "depends_on": "b2", "type": 0},
+                    {"task_id": "b2", "depends_on": "a1", "type": 1}
+                  ]
+                }, {"id": "x", "name": "Loose", "dependencies": ["weird"]}]}"#,
+            ),
+            "src",
+        );
+        assert_eq!(parsed[0].depends_on, vec!["a1".to_string()], "only what b2 waits on, once; c3 waiting on b2 shows up on c3");
+        assert_eq!(parsed[0].parent.as_deref(), Some("p0"));
+        assert_eq!(parsed[0].order, Some(2.0));
+        assert_eq!(parsed[0].status_kind.as_deref(), Some("open"));
+        assert!(parsed[1].depends_on.is_empty() && parsed[1].parent.is_none());
     }
 }

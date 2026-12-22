@@ -9,6 +9,7 @@ pub mod allowlist;
 pub mod crypto;
 pub mod dev_pairing_key;
 pub mod dispatch;
+pub mod outbound;
 pub mod pairing;
 pub mod peers;
 pub mod protocol;

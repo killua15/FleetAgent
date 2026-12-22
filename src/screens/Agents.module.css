@@ -1,0 +1,62 @@
+.screen { display: flex; flex-direction: column; height: 100vh; min-height: 0; background: var(--bg); }
+.body { flex: 1; min-height: 0; overflow: auto; padding: 18px 24px 28px; display: flex; flex-direction: column; gap: 22px; }
+.head { display: flex; align-items: flex-start; gap: 16px; }
+.headText { flex: 1; display: flex; flex-direction: column; gap: 4px; }
+.title { margin: 0; font: 700 20px var(--font-ui); color: var(--txt); }
+.hint { font: 500 12.5px var(--font-ui); color: var(--mut); line-height: 1.5; }
+.hint code, .facts code, .cardName code { font: 500 11.5px var(--font-mono); color: var(--txt); }
+.label { font: 600 9.5px var(--font-mono); letter-spacing: 0.16em; color: var(--dim); }
+.warn { color: var(--amber); }
+
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.card { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border-radius: var(--r-sm); border: 1px solid var(--line); background: var(--panel); box-shadow: var(--shadow); }
+.cardTop { display: flex; align-items: center; gap: 10px; }
+.avatar { width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; font: 700 14px var(--font-ui); color: #0d0f17; flex: none; }
+.cardName { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.cardName b { font: 700 14px var(--font-ui); color: var(--txt); }
+.cardName code { color: var(--dim); }
+.facts { display: flex; flex-direction: column; gap: 3px; font: 500 12.5px var(--font-ui); color: var(--mut); }
+.role { color: var(--txt); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-wrap; }
+.cardActions { display: flex; gap: 6px; flex-wrap: wrap; }
+
+.consoleBox { display: flex; flex-direction: column; gap: 8px; padding: 14px 16px; border-radius: var(--r-sm); border: 1px solid var(--line); background: var(--panel); }
+.consoleRow { display: flex; align-items: center; gap: 12px; }
+.consoleRow .hint { flex: 1; }
+
+.form { display: flex; flex-direction: column; gap: 12px; max-height: 70vh; overflow: auto; padding-right: 4px; }
+.field { display: flex; flex-direction: column; gap: 5px; }
+.row2 { display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 10px; }
+.input, .textarea {
+  padding: 6px 9px; border-radius: var(--r-xs); border: 1px solid var(--line);
+  background: var(--panel2); color: var(--txt); font: 500 12.5px var(--font-ui);
+}
+.textarea { resize: vertical; line-height: 1.5; }
+.input:focus, .textarea:focus { outline: none; border-color: var(--acc); }
+.colors { display: flex; gap: 6px; }
+.color, .colorOn { width: 22px; height: 22px; border-radius: 6px; border: 2px solid transparent; cursor: pointer; }
+.colorOn { border-color: var(--txt); }
+.skills { display: flex; flex-wrap: wrap; gap: 6px; }
+.skill, .skillOn { padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel2); color: var(--mut); font: 600 11.5px var(--font-mono); cursor: pointer; }
+.skillOn { border-color: var(--acc); background: var(--accD); color: var(--txt); }
+.formActions { display: flex; justify-content: flex-end; gap: 8px; }
+.section { display: flex; flex-direction: column; gap: 8px; }
+.check { display: flex; flex-direction: column; gap: 4px; border-top: 1px dashed var(--line); padding-top: 8px; font: 500 12px var(--font-ui); }
+.check ul { margin: 2px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; }
+.check code { font: 500 11px var(--font-mono); color: var(--mut); }
+.checkOk { color: var(--grn, #34d399); }
+.checkNote { color: var(--dim); font-size: 11px; }
+
+/* Remote Control in the profile (spec 5). */
+.checkRow { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; color: var(--dim); line-height: 1.45; }
+.checkRow b { color: var(--txt); }
+
+/* «Mesa…»: the agent's desk, one per project. */
+.deskPicker {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--txt);
+  font: 500 12px var(--font-ui);
+}

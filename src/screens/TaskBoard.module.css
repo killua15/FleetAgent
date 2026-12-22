@@ -275,3 +275,39 @@
     padding: 16px 18px 12px;
   }
 }
+
+/* A task an agent already has as its card (spec 4): its chip, which opens it. */
+.card {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font: 500 11px var(--font-ui);
+  color: var(--txt);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.card:hover {
+  background: var(--panel2);
+}
+
+.cardDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.features {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.featureRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}

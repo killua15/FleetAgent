@@ -1954,6 +1954,25 @@ mod subsession_tests {
     /// `create_linked_worktree` produces a worktree that `git worktree list`
     /// in the project itself actually recognizes, and that
     /// `cleanup_worktree_rows` removes both the directory and the branch.
+    /// Spec 6: a stacked card's worktree is cut from the local branch of the
+    /// card below, which every worktree of the repo shares, unpushed commits
+    /// included.
+    #[test]
+    fn a_worktree_can_start_from_another_cards_local_branch() {
+        let project_dir = make_temp_dir("git-stack");
+        run_git(&project_dir, &["init", "-b", "main"]).unwrap();
+        run_git(&project_dir, &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-m", "init"]).unwrap();
+        let below = project_dir.join(WORKTREES_DIR).join("worktrees").join("cu-1");
+        create_linked_worktree(project_dir.to_str().unwrap(), &below, "feat/CU-1", None).unwrap();
+        std::fs::write(below.join("model.rs"), "struct Model;").unwrap();
+        run_git(&below, &["add", "-A"]).unwrap();
+        run_git(&below, &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "model"]).unwrap();
+        let above = project_dir.join(WORKTREES_DIR).join("worktrees").join("cu-2");
+        create_linked_worktree(project_dir.to_str().unwrap(), &above, "feat/CU-2", Some("feat/CU-1")).unwrap();
+        assert!(above.join("model.rs").is_file(), "the part above starts from the tip of the part below");
+        let _ = std::fs::remove_dir_all(&project_dir);
+    }
+
     #[test]
     fn create_linked_worktree_and_cleanup_round_trip() {
         let project_dir = make_temp_dir("git-project");

@@ -26,11 +26,14 @@ type Link =
  * Free on every plan: these are the user's own machines (TRD §12.14).
  */
 export function Machines() {
-  const { navigate } = useNavigation();
+  const { navigate, current } = useNavigation();
+  // From an agent's card that runs on another machine (spec 11).
+  const wantedPeer = current.params?.peerId as string | undefined;
+  const wantedTerminal = current.params?.terminalId as string | undefined;
   const [self, setSelf] = useState<MachineIdentity | null>(null);
   const [machines, setMachines] = useState<MachineRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string | null>(wantedPeer ?? null);
   const opened = useRef(new Set<string>());
 
   const load = async () => {
@@ -46,6 +49,7 @@ export function Machines() {
   };
 
   useEffect(() => {
+    if (wantedPeer) opened.current.add(wantedPeer);
     void load();
     const connections = opened.current;
     return () => {
@@ -107,19 +111,23 @@ export function Machines() {
         </aside>
 
         <main className={styles.detail}>
-          {machine ? <MachineDetail key={machine.id} machine={machine} /> : <span className={styles.hint}>Elige una máquina.</span>}
+          {machine ? (
+            <MachineDetail key={machine.id} machine={machine} initialTerminal={machine.id === wantedPeer ? wantedTerminal : undefined} />
+          ) : (
+            <span className={styles.hint}>Elige una máquina.</span>
+          )}
         </main>
       </div>
     </div>
   );
 }
 
-function MachineDetail({ machine }: { machine: MachineRow }) {
+function MachineDetail({ machine, initialTerminal }: { machine: MachineRow; initialTerminal?: string }) {
   const remote = useMemo(() => remoteMachine(machine.id), [machine.id]);
   const [link, setLink] = useState<Link>({ state: 'connecting' });
   const [terminals, setTerminals] = useState<TerminalInfo[]>([]);
   const [activity, setActivity] = useState<Record<string, TerminalActivity>>({});
-  const [open, setOpen] = useState<string | null>(null);
+  const [open, setOpen] = useState<string | null>(initialTerminal ?? null);
   /** Bumped by "retry" to run the connection again. */
   const [attempt, setAttempt] = useState(0);
 
@@ -221,6 +229,7 @@ function MachineDetail({ machine }: { machine: MachineRow }) {
                 <button key={t.id} className={t.id === open ? styles.terminalActive : styles.terminal} onClick={() => setOpen(t.id === open ? null : t.id)}>
                   {meta && <span className={styles.dot} style={{ background: meta.color }} title={meta.label} />}
                   <span className={styles.terminalTitle}>{state?.title || t.title}</span>
+                  {t.agent?.remote && <span className={styles.machineMeta}>agente de otra máquina{t.agent.card ? ` · ${t.agent.card.key}` : ''}</span>}
                   {t.accountName && <span className={styles.machineMeta}>{t.accountName}</span>}
                 </button>
               );

@@ -24,6 +24,8 @@
 
 pub mod github;
 pub mod gitlab;
+pub mod merge;
+pub mod threads;
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -530,6 +532,15 @@ pub fn create_change_request(repo: &RepoRef, cwd: &Path, req: &NewChangeRequest)
     match repo.forge {
         Forge::Github => github::create_change_request(repo, cwd, req),
         Forge::Gitlab => gitlab::create_change_request(repo, req),
+    }
+}
+
+/// The repo's protected branches according to the forge — names or `*`
+/// patterns. Read-only; `None` when the forge won't say.
+pub fn protected_branches(repo: &RepoRef) -> Option<Vec<String>> {
+    match repo.forge {
+        Forge::Github => github::protected_branches(repo),
+        Forge::Gitlab => gitlab::protected_branches(repo),
     }
 }
 

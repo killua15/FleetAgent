@@ -411,6 +411,9 @@ mod tests {
             source_kind: "github".into(),
             container: None,
             suggested_branch: String::new(),
+            parent: None,
+            depends_on: Vec::new(),
+            order: None,
         };
         assert_eq!(sync_provider(&c, "p1", &[task("12", "Login")]).unwrap(), 1);
         assert_eq!(sync_provider(&c, "p1", &[task("12", "Login con email"), task("13", "Logout")]).unwrap(), 1);

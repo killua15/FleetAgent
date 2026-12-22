@@ -1,10 +1,11 @@
 import type { BoardTask } from './task';
 import type { AccountStatus, Scope } from './account';
+import type { AgentBadge } from './agent';
 
 /** What a terminal was opened against. A session resolves to its worktree
  * when it has one — that's the case the feature exists for — and a project
  * resolves to its own path. See `src-tauri/src/terminals.rs`. */
-export type TerminalTargetKind = 'project' | 'session';
+export type TerminalTargetKind = 'project' | 'session' | 'directory';
 
 export interface TerminalTarget {
   kind: TerminalTargetKind;
@@ -41,6 +42,9 @@ export interface TerminalInfo {
   /** Continues on its own once its usage limit resets — the user's per-panel
    * choice. Changing it relaunches the CLI, so the panel gets a new terminal. */
   autoContinue: boolean;
+  /** The user's agent running here, for the chip on the panel. `null` for an
+   * account terminal or a plain shell. */
+  agent: AgentBadge | null;
 }
 
 /** A terminal's auto-continue state, from `list_auto_continue` and the
