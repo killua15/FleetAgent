@@ -1,0 +1,89 @@
+# Spec 12 · Agente jefe (opcional)
+
+Estado: **escrita 22-12-2026 · por aprobar** · depende de las specs 5 y 6 · plan completo en `agentes-plan.html` (fase 5)
+
+**Es opcional.** No existe hasta que lo creas, y sin él todo funciona igual que ahora: cada agente con su mesa por proyecto (spec 5). Vale para cualquier proyecto y gestor de tareas.
+
+## Problema
+
+1. **Con varios agentes, el que reparte eres tú.** Por ejemplo, «Dev TMS», «Revisor» y «Docs». Cada mesa ve solo su agente y su proyecto. Decidir qué tarea va a qué agente, ver quién está libre y mover trabajo de uno lleno a uno libre se hace a mano, mesa por mesa.
+2. **Ninguna vista cruza agentes.** No hay ningún sitio al que preguntar «¿qué tienes en marcha en total?» o «¿qué está parado y por qué?». Hay que abrir cada mesa.
+3. **El plan lo dejó para el final, como opcional:** «le hablas a uno y reparte entre los demás».
+
+## Objetivos
+
+1. **Un agente jefe,** creado como cualquier agente (spec 0), con un tipo «jefe»:
+   - su sesión es una mesa que cruza agentes: ve todos tus agentes, o los que elijas, en todos sus proyectos;
+   - no edita código, igual que la mesa, porque `Edit` y `Write` se deniegan;
+   - no tiene tarjetas propias.
+2. **Herramientas del jefe** (las de la mesa, cruzando agentes):
+   - `agents`: cada agente, con sus dominios (spec 0), sus huecos libres, sus tarjetas por estado y lo que espera;
+   - `backlog`: las tareas sin tarjeta de los proyectos que ve, con sus dependencias (spec 6);
+   - `assign(task, agent)`: pone la tarea en la cola de ese agente. Es lo mismo que hace su mesa al encolar, con las mismas dependencias y el mismo tope de paralelo;
+   - `reassign(card, agent)`: solo para una tarjeta que todavía no arrancó (en cola o en pausa sin rama), para que no se pierda trabajo;
+   - `status`: el resumen cruzado (en marcha, en revisión, preguntas, conflictos, MRs que cumplen la política).
+3. **Reparto por dominios y carga:**
+   - el jefe propone a quién va cada tarea, por los dominios del agente y su hueco libre;
+   - lo que hace sin preguntarte o con tu visto bueno lo decide la pregunta 1;
+   - lo que corrijas («las de BD siempre a Dev TMS») va a su memoria (spec 3).
+4. **Las preguntas de los agentes siguen siendo tuyas** (spec 5). El jefe no las contesta; solo te recuerda las que esperan.
+5. **Hablarle desde donde quieras:**
+   - en Hangar, con un panel como el de la mesa;
+   - por consola, con `hangar agent <slug>`;
+   - con Remote Control y móvil (spec 10) si lo enciendes.
+
+## No objetivos
+
+- **Tocar el gestor de tareas más allá de lo permitido.** El jefe no crea, edita ni cierra tareas, y no mueve ninguna. Las transiciones permitidas las hacen las tarjetas al arrancar, pausar o abrir su MR, igual que ahora.
+- **Escribir en la forja.** Nada de MRs, comentarios ni fusiones: eso es de las tarjetas (specs 7 y 9).
+- **Contestar las preguntas de los agentes en tu lugar.**
+- **Saltarse lo que ya limita a los agentes:** dependencias, tope de apilado, «en paralelo», agentes asignados a otra persona.
+- **Varios jefes que se pisen:** uno por usuario (ver pregunta 2).
+
+## Enfoque
+
+- **Ficha (spec 0):**
+  - `agents.kind`: `worker` o `chief` (migración 61);
+  - un jefe tiene la lista de agentes que ve (todos por defecto) y no tiene «en paralelo»;
+  - en la ficha cambian los campos según el tipo.
+- **Sesión:**
+  - se abre como la mesa (`desk`), con un `Grant` sin proyecto, de tipo jefe;
+  - sus reglas de arranque le explican qué puede hacer y qué no.
+- **Herramientas (`agents/chief.rs`):**
+  - reutilizan las funciones de la mesa (`desk`) y de las dependencias (`deps`), pasando el agente y el proyecto en cada llamada;
+  - `assign` llama a `cards::enqueue` en el tablero de ese agente y después a `board::kick`, así que el agente arranca la tarjeta cuando sus dependencias y huecos lo permiten.
+- **Lo que no puede:** `DENIED` del jefe incluye todas las herramientas de tarjeta y de forja (`git_*`, `mr_*`, `open_merge_request`, `merge_*`). Una prueba lo comprueba sobre la lista de herramientas.
+- **Pantallas:**
+  - «Agentes» tiene un panel «Jefe» con su conversación, como la mesa;
+  - un resumen arriba, con el trabajo por agente y por estado;
+  - un aviso cuando reparte, si lo hace sin preguntarte.
+- **Por comprobar al empezar:** con tres agentes de prueba y una lista simulada del gestor, que el reparto respeta dominios, huecos y dependencias, y que el jefe no puede llamar a ninguna herramienta de tarjeta.
+
+## Criterios de aceptación
+
+1. Sin jefe, no aparece nada nuevo.
+2. **Con un jefe y tres agentes:** «¿qué tenéis en marcha?» da el resumen cruzado correcto, con preguntas, conflictos y MRs listas.
+3. **«Reparte el backlog de TMS»:**
+   - cada tarea va al agente con su dominio y hueco libre;
+   - las que dependen de otras quedan en cola con su motivo;
+   - nada pasa del «en paralelo» de cada agente.
+4. **`reassign`:**
+   - con una tarjeta en cola, la mueve;
+   - con una tarjeta en marcha, la rechaza y dice por qué.
+5. **El jefe no puede** editar archivos, hacer push, abrir ni fusionar MRs, mover tareas ni contestar preguntas: lo comprueba una prueba sobre sus herramientas y permisos.
+6. Una corrección tuya al reparto queda en su memoria y se usa en el siguiente. `cargo test` y `npm test` en verde.
+
+## Preguntas abiertas
+
+1. **¿Reparte solo, o te propone primero?**
+   - Te propone el reparto y tú lo apruebas de una vez, como el grafo de dependencias de la spec 6 (lo que recomiendo para empezar).
+   - Reparte solo, como la mesa actúa sobre sus tarjetas sin confirmación, y te avisa de lo que hizo.
+2. **¿Cuántos jefes?**
+   - Uno por usuario, que ve los agentes que elijas (lo que recomiendo).
+   - Uno por proyecto.
+3. **¿Reparte las tareas nuevas que entran en el backlog,** sin que se lo pidas?
+   - No, solo cuando se lo pides (lo que recomiendo: no gasta cuota mientras no le hablas).
+   - Sí, en el latido: lee las tareas nuevas y reparte según la pregunta 1.
+4. **¿Con qué cuenta y modelo?**
+   - Los de su ficha, como cualquier agente (lo que recomiendo).
+   - Uno ligero por defecto, porque solo reparte y resume.
