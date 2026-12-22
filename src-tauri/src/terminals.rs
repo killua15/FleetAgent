@@ -1405,7 +1405,8 @@ pub(crate) fn prepare_launch<R: Runtime>(
         if let Some((token, port)) = crate::agents::mcp::grant(app, grant) {
             let base = context.agent_mcp.config.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
             let file = crate::auto_continue::terminals_dir(root).join(format!("{id}.mcp.json"));
-            match std::fs::write(&file, crate::agents::mcp::merged_config(base.as_deref(), port)) {
+            let docs: Vec<String> = context.agent_mcp.remote.iter().map(|r| r.name.clone()).collect();
+            match std::fs::write(&file, crate::agents::mcp::merged_config(base.as_deref(), port, &docs)) {
                 Ok(()) => {
                     context.agent_mcp.config = Some(file);
                     mcp_token = Some(token);
@@ -1484,7 +1485,8 @@ pub(crate) fn prepare_launch<R: Runtime>(
     }
     // The team wiki's tokens, named by the MCP config but never written into
     // it or onto the command line (`crate::agent_mcp`).
-    if account.is_some() {
+    // Not for an agent: its docs go through Hangar, which keeps the tokens.
+    if account.is_some() && agent.is_none() {
         account_vars.extend(context.agent_mcp.env.iter().cloned());
     }
     // Where the status line wrapper files this account's reset times.

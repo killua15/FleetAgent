@@ -15,6 +15,7 @@
 pub mod activity;
 pub mod cli;
 pub mod commands;
+pub mod docs;
 pub mod git_tools;
 pub mod ipc;
 pub mod mcp;

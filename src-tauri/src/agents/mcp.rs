@@ -6,6 +6,8 @@
 //!   one, never someone else's, never force.
 //! - `open_merge_request`: open a merge or pull request for a branch it
 //!   pushed. **There is no tool to merge or approve.**
+//! - `docs_<source>_<tool>`: the reading tools of the project's docs servers,
+//!   forwarded with a token that stays in Hangar (`super::docs`).
 //!
 //! It runs inside Hangar, over HTTP on `127.0.0.1` with a port picked at
 //! start. Every agent terminal gets a token of its own in `HANGAR_MCP_TOKEN`;
@@ -50,6 +52,8 @@ pub struct Grant {
 pub struct HangarMcp {
     pub port: u16,
     grants: Mutex<HashMap<String, Grant>>,
+    /// The docs tools last listed for each terminal, to forward its calls.
+    docs: Mutex<HashMap<String, Vec<super::docs::DocTool>>>,
 }
 
 impl HangarMcp {
@@ -69,7 +73,7 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) {
         }
     };
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
-    app.manage(HangarMcp { port, grants: Mutex::new(HashMap::new()) });
+    app.manage(HangarMcp { port, grants: Mutex::new(HashMap::new()), docs: Mutex::new(HashMap::new()) });
     log::info!("agents mcp: listening on 127.0.0.1:{port}");
     let app = app.clone();
     std::thread::spawn(move || {
@@ -98,6 +102,9 @@ pub fn revoke_terminal<R: Runtime>(app: &AppHandle<R>, terminal_id: &str) {
         if let Ok(mut grants) = server.grants.lock() {
             grants.retain(|_, g| g.terminal_id != terminal_id);
         }
+        if let Ok(mut docs) = server.docs.lock() {
+            docs.remove(terminal_id);
+        }
     }
 }
 
@@ -110,12 +117,18 @@ pub fn config_entry(port: u16) -> Value {
     })
 }
 
-/// `base` (another `--mcp-config` file's JSON, or nothing) with Hangar's
-/// server added.
-pub fn merged_config(base: Option<&str>, port: u16) -> String {
+/// `base` (another `--mcp-config` file's JSON, or nothing) without the
+/// servers named in `drop` and with Hangar's added. The docs servers are
+/// dropped: the agent reaches them through Hangar, read-only.
+pub fn merged_config(base: Option<&str>, port: u16, drop: &[String]) -> String {
     let mut doc: Value = base.and_then(|b| serde_json::from_str(b).ok()).unwrap_or_else(|| json!({ "mcpServers": {} }));
     if !doc.get("mcpServers").is_some_and(Value::is_object) {
         doc["mcpServers"] = json!({});
+    }
+    if let Some(servers) = doc["mcpServers"].as_object_mut() {
+        for name in drop {
+            servers.remove(name);
+        }
     }
     doc["mcpServers"][SERVER_NAME] = config_entry(port);
     serde_json::to_string_pretty(&doc).unwrap_or_default()
@@ -162,9 +175,11 @@ pub fn tools() -> Value {
     ])
 }
 
-/// One JSON-RPC message → its answer, or `None` for a notification. The tool
-/// work is `call`, so the protocol is tested without git or a database.
-pub fn handle_rpc(req: &Value, call: &mut dyn FnMut(&str, &Value) -> Result<String, String>) -> Option<Value> {
+/// One JSON-RPC message → its answer, or `None` for a notification. `tools`
+/// is what this caller may see; the work is `call`, which returns the tool's
+/// `result` or an error text — so the protocol is tested without git or a
+/// database.
+pub fn handle_rpc(req: &Value, tools: &Value, call: &mut dyn FnMut(&str, &Value) -> Result<Value, String>) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let id = id?; // notifications carry no id and get no answer
@@ -179,15 +194,15 @@ pub fn handle_rpc(req: &Value, call: &mut dyn FnMut(&str, &Value) -> Result<Stri
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tools() })),
+        "tools/list" => Ok(json!({ "tools": tools })),
         "tools/call" => {
             let name = req.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
             let args = req.pointer("/params/arguments").cloned().unwrap_or_else(|| json!({}));
-            if !tools().as_array().is_some_and(|t| t.iter().any(|tool| tool["name"] == name)) {
+            if !tools.as_array().is_some_and(|t| t.iter().any(|tool| tool["name"] == name)) {
                 Err((-32602, format!("unknown tool '{name}'")))
             } else {
                 Ok(match call(name, &args) {
-                    Ok(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
+                    Ok(result) => result,
                     Err(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": true }),
                 })
             }
@@ -269,18 +284,58 @@ fn serve_connection<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) -> Re
         Ok(v) => v,
         Err(e) => return respond(&mut stream, "400 Bad Request", Some(&json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": e.to_string() } }))),
     };
-    let mut call = |name: &str, args: &Value| call_tool(app, &grant, name, args);
+    // The docs tools are asked of their servers only when the tool list is
+    // wanted; a call reuses the last list.
+    let messages: Vec<&Value> = match &message {
+        Value::Array(batch) => batch.iter().collect(),
+        single => vec![single],
+    };
+    let wants_list = messages.iter().any(|m| m.get("method").and_then(Value::as_str) == Some("tools/list"));
+    let docs = docs_for(app, &server, &grant, wants_list);
+    let mut tools = tools();
+    if let Some(list) = tools.as_array_mut() {
+        list.extend(docs.iter().map(|d| d.def.clone()));
+    }
+    let mut call = |name: &str, args: &Value| match docs.iter().find(|d| d.exposed == name) {
+        Some(doc) => {
+            log::info!("agents mcp: {} reads {} through {name}", grant.agent_name, doc.url);
+            crate::knowledge_sources::mcp::call_tool(&doc.url, doc.token.as_deref(), &doc.tool, args)
+        }
+        None => call_tool(app, &grant, name, args).map(|text| json!({ "content": [{ "type": "text", "text": text }], "isError": false })),
+    };
     let answer = match &message {
         Value::Array(batch) => {
-            let answers: Vec<Value> = batch.iter().filter_map(|m| handle_rpc(m, &mut call)).collect();
+            let answers: Vec<Value> = batch.iter().filter_map(|m| handle_rpc(m, &tools, &mut call)).collect();
             (!answers.is_empty()).then_some(Value::Array(answers))
         }
-        single => handle_rpc(single, &mut call),
+        single => handle_rpc(single, &tools, &mut call),
     };
     match answer {
         Some(answer) => respond(&mut stream, "200 OK", Some(&answer)),
         None => respond(&mut stream, "202 Accepted", None),
     }
+}
+
+/// The reading tools of the project's docs servers, listed again when
+/// `refresh` (or never listed for this terminal).
+fn docs_for<R: Runtime>(app: &AppHandle<R>, server: &HangarMcp, grant: &Grant, refresh: bool) -> Vec<super::docs::DocTool> {
+    let cached = server.docs.lock().ok().and_then(|d| d.get(&grant.terminal_id).cloned());
+    if let (false, Some(cached)) = (refresh, cached) {
+        return cached;
+    }
+    let Some(project_id) = grant.project_id.as_deref() else { return Vec::new() };
+    let servers = match with_conn(app, |c| Ok(crate::knowledge_sources::servers_for_project(c, project_id))) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let (tools, notes) = super::docs::read_tools(&servers, crate::knowledge_sources::mcp::list_tools);
+    for note in notes {
+        log::warn!("agents mcp: docs source left out for {} — {note}", grant.agent_name);
+    }
+    if let Ok(mut docs) = server.docs.lock() {
+        docs.insert(grant.terminal_id.clone(), tools.clone());
+    }
+    tools
 }
 
 fn arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
@@ -400,25 +455,26 @@ mod tests {
     #[test]
     fn speaks_enough_mcp() {
         let mut calls = Vec::new();
+        let tools = tools();
         let mut call = |name: &str, args: &Value| {
             calls.push((name.to_string(), args.clone()));
-            if name == "git_push" { Err("'main' is protected".to_string()) } else { Ok("done".to_string()) }
+            if name == "git_push" { Err("'main' is protected".to_string()) } else { Ok(json!({ "content": [{ "type": "text", "text": "done" }], "isError": false })) }
         };
-        let init = handle_rpc(&rpc("initialize", json!({ "protocolVersion": "2025-03-26" })), &mut call).unwrap();
+        let init = handle_rpc(&rpc("initialize", json!({ "protocolVersion": "2025-03-26" })), &tools, &mut call).unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
-        assert!(handle_rpc(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), &mut call).is_none());
-        let list = handle_rpc(&rpc("tools/list", json!({})), &mut call).unwrap();
+        assert!(handle_rpc(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), &tools, &mut call).is_none());
+        let list = handle_rpc(&rpc("tools/list", json!({})), &tools, &mut call).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, vec!["git_fetch", "git_push", "open_merge_request"]);
         assert!(!names.iter().any(|n| n.contains("merge") && *n != "open_merge_request"), "nothing merges");
-        let ok = handle_rpc(&rpc("tools/call", json!({ "name": "git_fetch", "arguments": {} })), &mut call).unwrap();
+        let ok = handle_rpc(&rpc("tools/call", json!({ "name": "git_fetch", "arguments": {} })), &tools, &mut call).unwrap();
         assert_eq!(ok["result"]["isError"], false);
-        let refused = handle_rpc(&rpc("tools/call", json!({ "name": "git_push", "arguments": { "branch": "main" } })), &mut call).unwrap();
+        let refused = handle_rpc(&rpc("tools/call", json!({ "name": "git_push", "arguments": { "branch": "main" } })), &tools, &mut call).unwrap();
         assert_eq!(refused["result"]["isError"], true);
         assert_eq!(refused["result"]["content"][0]["text"], "'main' is protected");
-        let unknown = handle_rpc(&rpc("tools/call", json!({ "name": "merge", "arguments": {} })), &mut call).unwrap();
+        let unknown = handle_rpc(&rpc("tools/call", json!({ "name": "merge", "arguments": {} })), &tools, &mut call).unwrap();
         assert_eq!(unknown["error"]["code"], -32602);
-        assert_eq!(handle_rpc(&rpc("resources/list", json!({})), &mut call).unwrap()["error"]["code"], -32601);
+        assert_eq!(handle_rpc(&rpc("resources/list", json!({})), &tools, &mut call).unwrap()["error"]["code"], -32601);
         drop(call);
         assert_eq!(calls.len(), 2, "an unknown tool never reaches the executor");
     }
@@ -428,11 +484,12 @@ mod tests {
         let raw = b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer hmcp_x\r\nContent-Length: 2\r\n\r\n{}";
         let req = read_request(&mut &raw[..]).unwrap();
         assert_eq!((req.method.as_str(), req.path.as_str(), req.bearer.as_deref(), req.body.as_slice()), ("POST", "/mcp", Some("hmcp_x"), &b"{}"[..]));
-        let merged: Value = serde_json::from_str(&merged_config(Some(r#"{"mcpServers":{"graphify":{"command":"g"}}}"#), 4242)).unwrap();
+        let merged: Value = serde_json::from_str(&merged_config(Some(r#"{"mcpServers":{"graphify":{"command":"g"},"team-docs":{"type":"http"}}}"#), 4242, &["team-docs".to_string()])).unwrap();
         assert_eq!(merged["mcpServers"]["graphify"]["command"], "g");
+        assert!(merged["mcpServers"].get("team-docs").is_none(), "docs go through Hangar");
         assert_eq!(merged["mcpServers"]["hangar"]["url"], "http://127.0.0.1:4242/mcp");
         assert_eq!(merged["mcpServers"]["hangar"]["headers"]["Authorization"], "Bearer ${HANGAR_MCP_TOKEN}");
-        assert!(serde_json::from_str::<Value>(&merged_config(None, 1)).unwrap()["mcpServers"]["hangar"].is_object());
+        assert!(serde_json::from_str::<Value>(&merged_config(None, 1, &[])).unwrap()["mcpServers"]["hangar"].is_object());
     }
 
     #[test]

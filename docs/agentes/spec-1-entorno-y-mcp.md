@@ -1,6 +1,6 @@
 # Spec 1 · Entorno bloqueado y MCP de Hangar
 
-Estado: **aprobada 22-12-2026 · en curso en la rama `feat/agents`** (partes A y B hechas) · depende de la spec 0 · plan completo en `agentes-plan.html`
+Estado: **aprobada 22-12-2026 · en curso en la rama `feat/agents`** (partes A, B y C hechas) · depende de la spec 0 · plan completo en `agentes-plan.html`
 
 Todo es genérico: cualquier gestor de tareas (hoy ClickUp y GitHub Issues), cualquier forja (GitLab y GitHub) y cualquier fuente de documentación conectada a Hangar.
 
@@ -40,6 +40,15 @@ Cada terminal de agente arranca con un bloque `sandbox` en su archivo `--setting
 **Comprobado** de punta a punta con Hangar dev sobre datos de prueba: Hangar prepara el agente por el socket de la consola; ese comando, con el CLI real contra una API simulada, muestra `hangar: connected` con sus 3 herramientas. Un `git push` normal es rechazado por el sandbox; `git_push` sube la rama nueva y la apunta; `git_push` a `main` se rechaza; `open_merge_request` con un remoto que no es una forja da un error claro; `git_fetch` funciona. Tests con repos git reales: push propio, `main`, trucos de refspec (`+rama`, `rama:main`) y una rama tocada por un compañero, que nunca se sobrescribe.
 
 **Pendiente de probar con una forja real:** abrir de verdad una MR en un repo de prueba de GitLab y en uno de GitHub (no en uno de trabajo).
+
+## Parte C · La documentación, solo lectura (hecho)
+
+- El agente ya no recibe los servidores de documentación directamente, ni sus tokens. Hangar le pide a cada fuente del proyecto su lista de herramientas, se queda con las de lectura y las muestra dentro de `hangar` como `docs_<fuente>_<herramienta>` (`src-tauri/src/agents/docs.rs`). Una llamada se reenvía con el token, que se queda en Hangar.
+- Es una **lista de permitidas**: lee si la herramienta lo dice (`readOnlyHint`) o es una lectura conocida (las de Outline sin anotar); un primer verbo de escritura (`create`, `update`, `delete`, `move`…) la excluye diga lo que diga la anotación; una herramienta nueva o sin anotar queda fuera. Mejor que denegar por nombre, que solo frena las conocidas al abrir el terminal.
+- Una fuente que no responde queda fuera entera, con un aviso en el log.
+- El cliente MCP habla JSON y SSE, con sesión (`Mcp-Session-Id`).
+
+**Comprobado** con un servidor de documentación falso por HTTP real (lista en SSE, llamada en JSON): solo pasa la herramienta de lectura; `create_document` y una sin anotar quedan fuera; la llamada llega con su token. **Pendiente**: probarlo con la fuente de documentación real de un proyecto (solo lectura).
 
 ## Objetivos
 
