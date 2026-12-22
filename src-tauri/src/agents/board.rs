@@ -148,7 +148,10 @@ pub fn kick<R: Runtime>(app: &AppHandle<R>, agent_id: &str) {
                 Ok(Some(next.card_id))
             });
             let Ok(Some(card_id)) = next else { break };
-            if let Err(e) = start(app.clone(), card_id.clone(), COLS, ROWS).await {
+            // On another machine of the account (spec 11), or here.
+            let remote = with_conn(&app, |c| Ok(cards::get(c, &card_id)?.machine_id.is_some())).unwrap_or(false);
+            let started = if remote { super::remote::start_remote(app.clone(), card_id.clone()).await } else { start(app.clone(), card_id.clone(), COLS, ROWS).await.map(|_| ()) };
+            if let Err(e) = started {
                 log::warn!("cards: queued card {card_id} could not start — {e}");
                 // Out of the queue so it doesn't block the ones behind it.
                 let _ = with_conn(&app, |c| cards::set_state(c, &card_id, "paused", "hangar", None, &format!("could not start: {e}")));
@@ -179,7 +182,11 @@ pub fn pause_card<R: Runtime>(app: &AppHandle<R>, card: &Card, by: &str, note: &
         }
     }
     with_conn(app, |c| cards::set_state(c, &card.id, "paused", by, status.as_deref(), note))?;
-    if let Some(terminal) = card.terminal_id.as_deref() {
+    // On another machine (spec 11): that machine closes it, the slot frees here.
+    if card.machine_id.is_some() {
+        super::remote::stop(app, card);
+        with_conn(app, |c| c.execute("UPDATE agent_cards SET terminal_id = NULL WHERE id = ?1", rusqlite::params![card.id]).map(|_| ()).map_err(|e| e.to_string()))?;
+    } else if let Some(terminal) = card.terminal_id.as_deref() {
         if crate::terminals::terminal_by_id(app, terminal).is_some() {
             crate::terminals::close_terminal(app.clone(), terminal.to_string())?;
         }
@@ -345,6 +352,11 @@ pub async fn start_agent_cards<R: Runtime>(app: AppHandle<R>, agent_id: String, 
 /// Opens one card now (resuming it), whatever the queue says: you asked.
 #[tauri::command]
 pub async fn open_agent_card<R: Runtime>(app: AppHandle<R>, card_id: String, cols: u16, rows: u16) -> Result<TerminalInfo, String> {
+    let card = with_conn(&app, |c| cards::get(c, &card_id))?;
+    if let Some(machine) = &card.machine_id {
+        let name = crate::bridge::peers::name_of(machine).unwrap_or_else(|| "another machine".into());
+        return Err(format!("{} works on {name}: its terminal is in Machines", card.key));
+    }
     start(app, card_id, cols, rows).await
 }
 
@@ -482,7 +494,7 @@ pub fn pause_by_hand<R: Runtime>(app: &AppHandle<R>, card: &Card, by: &str, note
 /// conversation now if a slot is free, else when one frees up. `told` is
 /// added to the answer when a message waits for it.
 pub fn resume_by_hand<R: Runtime>(app: &AppHandle<R>, card: &Card, by: &str, told: &str) -> Result<String, String> {
-    if card.terminal_id.as_deref().and_then(|id| crate::terminals::terminal_by_id(app, id)).is_some() {
+    if super::remote::is_open(app, card) {
         return Ok(format!("{} is already open.", card.key));
     }
     let starts_now = with_conn(app, |c| {

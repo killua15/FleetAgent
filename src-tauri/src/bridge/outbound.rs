@@ -66,8 +66,10 @@ pub fn done(id: &str, result: Result<Value, String>) -> bool {
     }
 }
 
+/// Async on purpose: a sync command runs on the main thread, and a Rust
+/// thread waiting in `call` must never need that thread to get its answer.
 #[tauri::command]
-pub fn bridge_peer_call_done(id: String, ok: bool, data: Value, error: Option<String>) -> bool {
+pub async fn bridge_peer_call_done(id: String, ok: bool, data: Value, error: Option<String>) -> bool {
     done(&id, if ok { Ok(data) } else { Err(error.unwrap_or_else(|| "the call failed on the other machine".into())) })
 }
 

@@ -365,8 +365,9 @@ fn repo_of<R: Runtime>(app: &AppHandle<R>, project_id: &str) -> Result<crate::fo
 /// reopens in its own conversation with the message (taking a slot, or
 /// waiting in the queue for one).
 pub fn wake<R: Runtime>(app: &AppHandle<R>, card: &Card, message: &str) -> Result<(), String> {
-    if let Some(info) = card.terminal_id.as_deref().and_then(|id| crate::terminals::terminal_by_id(app, id)) {
-        return crate::terminals::send_line_to_terminal(app, &info.id, message);
+    // Open here or on another machine (spec 11): typed into its session.
+    if super::remote::is_open(app, card) {
+        return super::remote::tell(app, card, message);
     }
     super::desk::leave_message(&card.id, message);
     with_conn(app, |c| cards::queue_first(c, &card.id, "hangar"))?;
@@ -505,6 +506,8 @@ pub fn watch<R: Runtime>(app: AppHandle<R>) {
         let mut last: HashMap<String, Instant> = HashMap::new();
         loop {
             let _ = rx.recv_timeout(TICK);
+            // Cards on other machines that went quiet, or came back (spec 11).
+            super::remote::watch(&app);
             let agents = with_conn(&app, super::list).unwrap_or_default();
             for agent in agents.iter().filter(|a| a.heartbeat_minutes > 0) {
                 let due = last.get(&agent.id).is_none_or(|at| at.elapsed() >= Duration::from_secs(agent.heartbeat_minutes as u64 * 60));

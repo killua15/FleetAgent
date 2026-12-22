@@ -182,6 +182,209 @@ pub fn handle<R: Runtime>(app: &AppHandle<R>, peer: &str, card_id: &str, tool: &
     }
 }
 
+// ---------------------------------------------------------------- main: starting, stopping, watching
+
+/// How long a card on another machine can stay silent before its chip says
+/// so, and before it's paused.
+pub const QUIET_CHIP: Duration = Duration::from_secs(2 * 60);
+pub const QUIET_PAUSE: Duration = OFFLINE_LIMIT;
+
+/// The terminal id a card holds between asking the other machine to start it
+/// and hearing that it did: it takes its slot meanwhile.
+fn starting_marker(card_id: &str) -> String {
+    format!("starting:{card_id}")
+}
+
+/// Whether a card's session is open: here, its terminal; on another machine,
+/// the terminal that machine reported (or the start under way).
+pub fn is_open<R: Runtime>(app: &AppHandle<R>, card: &Card) -> bool {
+    match &card.machine_id {
+        Some(_) => card.terminal_id.is_some(),
+        None => card.terminal_id.as_deref().and_then(|id| crate::terminals::terminal_by_id(app, id)).is_some(),
+    }
+}
+
+/// Types a line into a card's open session, wherever it runs.
+pub fn tell<R: Runtime>(app: &AppHandle<R>, card: &Card, line: &str) -> Result<(), String> {
+    let Some(terminal) = card.terminal_id.as_deref() else { return Err(format!("{} has no open session", card.key)) };
+    match &card.machine_id {
+        Some(machine) => {
+            if terminal.starts_with("starting:") {
+                return Err(format!("{} is still starting on the other machine", card.key));
+            }
+            crate::bridge::outbound::call(app, machine, "write_terminal", json!({ "id": terminal, "data": format!("{line}\n") }), crate::bridge::outbound::DEFAULT_TIMEOUT).map(|_| ())
+        }
+        None => crate::terminals::send_line_to_terminal(app, terminal, line),
+    }
+}
+
+/// Asks the other machine to close a card's terminal (its conversation stays
+/// there). In the background: the caller may be on the main thread. A missed
+/// stop is caught by the card's next ping, which hears it must stop.
+pub fn stop<R: Runtime>(app: &AppHandle<R>, card: &Card) {
+    let Some(machine) = card.machine_id.clone() else { return };
+    let (app, card_id) = (app.clone(), card.id.clone());
+    std::thread::spawn(move || {
+        if let Err(e) = crate::bridge::outbound::call(&app, &machine, "remote_agent_stop", json!({ "cardId": card_id }), crate::bridge::outbound::DEFAULT_TIMEOUT) {
+            log::warn!("remote card {card_id}: couldn't ask the other machine to stop it — {e}");
+        }
+    });
+}
+
+/// The account `agent_id` uses on `machine`, chosen in its profile.
+pub fn machine_account(conn: &Connection, agent_id: &str, machine: &str) -> Option<String> {
+    conn.query_row("SELECT account_id FROM agent_machine_accounts WHERE agent_id = ?1 AND machine_id = ?2", params![agent_id, machine], |r| r.get(0)).ok()
+}
+
+/// What the other machine needs to start `card`. Its memory is composed here
+/// and recorded under the card's remote terminal key; no token of the
+/// tracker, the forge or the docs goes in it.
+pub fn payload<R: Runtime>(app: &AppHandle<R>, card: &Card, machine: &str) -> Result<StartPayload, String> {
+    let machine_name = crate::bridge::peers::name_of(machine).unwrap_or_else(|| "the other machine".into());
+    let (mut agent, path, below, inputs, owned_all) = with_conn(app, |c| {
+        let agent = super::get(c, &card.agent_id)?;
+        let path: String = c.query_row("SELECT path FROM projects WHERE id = ?1", params![card.project_id], |r| r.get(0)).map_err(|_| "the project has no folder".to_string())?;
+        let below = card.stacked_on.as_deref().and_then(|id| cards::get(c, id).ok());
+        let mut inputs = super::recall::inputs(c, &card.agent_id, Some(&card.project_id), Some(PathBuf::from(&path)));
+        inputs.card = Some(super::recall::CardMemory { key: card.key.clone(), title: card.title.clone(), url: card.url.clone(), feature: card.feature.clone() });
+        let owned: Vec<(String, String)> = {
+            let mut stmt = c.prepare("SELECT repo_key, branch FROM agent_branches").map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?;
+            rows.filter_map(Result::ok).collect()
+        };
+        Ok((agent, path, below, inputs, owned))
+    })?;
+    agent.account_id = Some(with_conn(app, |c| Ok(machine_account(c, &card.agent_id, machine)))?.ok_or_else(|| format!("choose the account '{}' uses on {machine_name} in its profile", agent.name))?);
+    let path = PathBuf::from(path);
+    let origin = super::git_tools::origin_url(&path)?;
+    let repo_key = super::git_tools::repo_key(&origin);
+    let repo = crate::forges::parse_repo_from_url(&origin);
+    let mut protected: Vec<String> = super::git_tools::ALWAYS_PROTECTED.iter().map(|s| s.to_string()).collect();
+    protected.extend(repo.as_ref().and_then(crate::forges::protected_branches).unwrap_or_default());
+    protected.extend(with_conn(app, |c| Ok(super::policy::extra_protected(c, &card.project_id)))?);
+    let default_branch = repo.as_ref().and_then(|r| crate::forges::default_branch(r, &path)).or_else(|| Some(crate::commands::pull_requests::detect_default_branch(&path)));
+    let db = app.try_state::<DbConnection>().ok_or("no database")?;
+    let recall = super::recall::compose(&inputs, &super::recall::OutlineReader, Some(&*db as &dyn super::recall::Store));
+    with_conn(app, |c| {
+        super::recall::record_loads(c, &terminal_key(&card.id), &recall.loads);
+        Ok(())
+    })?;
+    let docs = super::mcp::docs_defs(app, &grant_for(app, card, machine)?);
+    let stacked_note = below.as_ref().map(|b| {
+        format!("You are stacked on {} (branch {}, not merged yet): your branch starts from its tip. Open your merge request against {} — open_merge_request does that by default — so the reviewers see only your part.", b.key, b.branch, b.branch)
+    });
+    let message = match (super::desk::take_pending(&card.id), stacked_note.filter(|_| card.conversation_id.is_none())) {
+        (Some(m), Some(n)) => Some(format!("{m} — {n}")),
+        (m, n) => m.or(n),
+    };
+    Ok(StartPayload {
+        card_id: card.id.clone(),
+        card_key: card.key.clone(),
+        agent,
+        repo_key: repo_key.clone(),
+        branch: card.branch.clone(),
+        create_branch: card.create_branch,
+        base: below.as_ref().map(|b| b.branch.clone()).or_else(|| card.base_branch.clone()),
+        stacked: below.is_some(),
+        task: card.task(),
+        notes: card.notes.clone(),
+        memory: recall.text,
+        protected,
+        default_branch,
+        owned: owned_all.into_iter().filter(|(k, _)| k == &repo_key).map(|(_, b)| b).collect(),
+        docs,
+        resume: card.conversation_id.clone(),
+        message,
+    })
+}
+
+/// Starts a card on the machine it was given (spec 11). It holds its slot
+/// from now on; the other machine says `started` (or `failed`) when done.
+pub async fn start_remote<R: Runtime>(app: AppHandle<R>, card_id: String) -> Result<(), String> {
+    let card = with_conn(&app, |c| cards::get(c, &card_id))?;
+    let machine = card.machine_id.clone().ok_or("the card runs on this machine")?;
+    // The slot is taken before asking: `started` may come back before the
+    // call itself does, and must not be overwritten by the marker.
+    with_conn(&app, |c| {
+        c.execute("UPDATE agent_cards SET terminal_id = ?2, remote_seen_at = ?3, waiting = NULL WHERE id = ?1", params![card.id, starting_marker(&card.id), now()]).map(|_| ()).map_err(|e| e.to_string())
+    })?;
+    let _ = app.emit("agent-cards-changed", ());
+    let (app2, card2) = (app.clone(), card.clone());
+    let asked = tauri::async_runtime::spawn_blocking(move || {
+        let payload = payload(&app2, &card2, &machine)?;
+        crate::bridge::outbound::call(&app2, &machine, "remote_agent_start", json!({ "payload": payload }), crate::bridge::outbound::DEFAULT_TIMEOUT)
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
+    if let Err(e) = asked {
+        let marker = starting_marker(&card.id);
+        let _ = with_conn(&app, |c| c.execute("UPDATE agent_cards SET terminal_id = NULL WHERE id = ?1 AND terminal_id = ?2", params![card.id, marker]).map(|_| ()).map_err(|e| e.to_string()));
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// What the watcher decides for one card on another machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Quiet {
+    Fine,
+    /// Quiet past `QUIET_PAUSE`: paused, to resume when its machine is back.
+    Pause,
+    /// Paused for being quiet, and its machine is back: resume it.
+    Resume,
+}
+
+/// The watcher's rule, pure: `seen` is how long ago the machine last spoke
+/// for the card, `connected` whether it greets this machine now.
+pub fn quiet(card: &Card, seen: Option<Duration>, connected: bool) -> Quiet {
+    if card.machine_id.is_none() {
+        return Quiet::Fine;
+    }
+    if card.remote_paused && card.state == "paused" {
+        return if connected { Quiet::Resume } else { Quiet::Fine };
+    }
+    let running = card.terminal_id.is_some() && matches!(card.state.as_str(), "planning" | "working" | "review");
+    if running && seen.map_or(true, |s| s >= QUIET_PAUSE) {
+        return Quiet::Pause;
+    }
+    Quiet::Fine
+}
+
+/// One pass of the watcher over the cards on other machines (called with
+/// the heartbeat's tick).
+pub fn watch<R: Runtime>(app: &AppHandle<R>) {
+    let cards = with_conn(app, |c| {
+        let all = cards::list(c, None, None)?;
+        Ok(all.into_iter().filter(|card| card.machine_id.is_some()).collect::<Vec<_>>())
+    })
+    .unwrap_or_default();
+    for card in cards {
+        let seen = card.remote_seen_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| chrono::Utc::now().signed_duration_since(t.with_timezone(&chrono::Utc)).to_std().unwrap_or_default());
+        let machine = card.machine_id.clone().unwrap_or_default();
+        match quiet(&card, seen, crate::bridge::peers::is_connected(&machine)) {
+            Quiet::Fine => {}
+            Quiet::Pause => {
+                let name = crate::bridge::peers::name_of(&machine).unwrap_or_else(|| "its machine".into());
+                let note = format!("{name} went quiet for 10 minutes");
+                let _ = with_conn(app, |c| {
+                    cards::set_state(c, &card.id, "paused", "hangar", None, &note)?;
+                    c.execute("UPDATE agent_cards SET terminal_id = NULL, remote_paused = 1 WHERE id = ?1", params![card.id]).map(|_| ()).map_err(|e| e.to_string())
+                });
+                crate::notifications::record(app, crate::notifications::kind::TASK, |_| true, &format!("{} paused: {name} went quiet", card.key), "Its conversation is kept there. It resumes by itself when the machine is back.", crate::notifications::Target::new("agent", card.agent_id.clone()));
+                let _ = app.emit("agent-cards-changed", ());
+                super::board::kick(app, &card.agent_id);
+            }
+            Quiet::Resume => {
+                let _ = with_conn(app, |c| c.execute("UPDATE agent_cards SET remote_paused = 0 WHERE id = ?1", params![card.id]).map(|_| ()).map_err(|e| e.to_string()));
+                if let Err(e) = super::board::resume_by_hand(app, &card, "hangar", "") {
+                    log::warn!("remote card {}: couldn't resume — {e}", card.key);
+                }
+            }
+        }
+    }
+}
+
 /// The other machine asks the main machine (spec 11). `peer` is set by the
 /// bridge from the authenticated sender, never by the caller.
 #[tauri::command]
@@ -650,6 +853,110 @@ mod tests {
         assert!(project_for_repo(&conn, &super::super::git_tools::repo_key("git@gitlab.com:acme/other.git")).is_none(), "not cloned here");
         assert!(start_point(&work, "feat/CU-1", true).unwrap_err().contains("isn't on origin yet"));
         assert_eq!(start_point(&work, "dev", false).unwrap(), "dev", "a base not on origin: the local branch");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    // ------------------------------------------------------------ main: starting, watching
+
+    #[test]
+    fn quiet_for_ten_minutes_pauses_and_back_again_resumes() {
+        let conn = cards::tests::conn();
+        let mut card = card_on(&conn, Some("m2"));
+        card.state = "working".into();
+        card.terminal_id = Some("t-there".into());
+        let min = |m: u64| Some(Duration::from_secs(m * 60));
+        assert_eq!(quiet(&card, min(1), false), Quiet::Fine);
+        assert_eq!(quiet(&card, min(3), false), Quiet::Fine, "past 2 min only the chip says so");
+        assert_eq!(quiet(&card, min(10), false), Quiet::Pause);
+        assert_eq!(quiet(&card, None, false), Quiet::Pause, "never heard of");
+        card.state = "paused".into();
+        card.terminal_id = None;
+        card.remote_paused = true;
+        assert_eq!(quiet(&card, min(30), false), Quiet::Fine, "still away: it waits");
+        assert_eq!(quiet(&card, min(30), true), Quiet::Resume);
+        card.remote_paused = false;
+        assert_eq!(quiet(&card, min(30), true), Quiet::Fine, "paused by hand stays paused");
+        let mut local = card_on(&conn, None);
+        local.state = "working".into();
+        local.terminal_id = Some("t".into());
+        assert_eq!(quiet(&local, None, false), Quiet::Fine, "a card here is never quiet");
+    }
+
+    #[test]
+    fn a_session_there_is_told_through_its_machine_and_not_while_starting() {
+        let conn = cards::tests::conn();
+        let mut card = card_on(&conn, Some("main"));
+        let app = app_with(conn);
+        let h = app.handle().clone();
+        let got = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let sink = got.clone();
+        h.listen(crate::bridge::outbound::EVENT, move |e| {
+            let call: crate::bridge::outbound::PeerCall = serde_json::from_str(e.payload()).unwrap();
+            sink.lock().unwrap().push((call.name.clone(), call.args.clone()));
+            std::thread::spawn(move || {
+                crate::bridge::outbound::done(&call.id, Ok(Value::Null));
+            });
+        });
+        assert!(!is_open(&h, &card));
+        card.terminal_id = Some(starting_marker(&card.id));
+        assert!(is_open(&h, &card), "starting takes its slot");
+        assert!(tell(&h, &card, "hi").unwrap_err().contains("still starting"));
+        card.terminal_id = Some("t-there".into());
+        tell(&h, &card, "fetch and merge").unwrap();
+        let calls = got.lock().unwrap();
+        assert_eq!(calls[0].0, "write_terminal");
+        assert_eq!((calls[0].1["id"].as_str(), calls[0].1["data"].as_str()), (Some("t-there"), Some("fetch and merge\n")));
+    }
+
+    #[test]
+    fn a_card_starts_there_with_its_memory_and_no_token_and_a_refusal_frees_its_slot() {
+        let base = std::env::temp_dir().join(format!("hangar-remote-{}", uuid::Uuid::new_v4()));
+        let (origin, work) = (base.join("origin.git"), base.join("tms"));
+        std::fs::create_dir_all(&work).unwrap();
+        sh(&base, &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        sh(&work, &["init", "-q", "-b", "main"]);
+        sh(&work, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        let conn = cards::tests::conn();
+        conn.execute_batch(crate::db::REMOTE_AGENTS_DDL).ok();
+        conn.execute_batch(crate::db::AGENT_BRANCHES_DDL).unwrap();
+        conn.execute("UPDATE projects SET path = ?1 WHERE id = 'p1'", params![work.to_string_lossy()]).unwrap();
+        super::super::memory::remember(&conn, "a1", Some("p1"), "Route tests need the seed").unwrap();
+        let card = card_on(&conn, Some("m2"));
+        let app = app_with(conn);
+        let h = app.handle().clone();
+
+        // No account chosen for that machine: it says so, nothing is asked.
+        let err = payload(&h, &card, "m2").unwrap_err();
+        assert!(err.contains("choose the account"), "{err}");
+        with_conn(&h, |c| c.execute("INSERT INTO agent_machine_accounts VALUES ('a1', 'm2', 'acc-there')", []).map(|_| ()).map_err(|e| e.to_string())).unwrap();
+        let p = payload(&h, &card, "m2").unwrap();
+        assert_eq!(p.agent.account_id.as_deref(), Some("acc-there"));
+        assert!(p.memory.contains("Route tests need the seed"), "the memory is composed here");
+        assert!(p.protected.iter().any(|b| b == "main"));
+        assert_eq!((p.branch.as_str(), p.create_branch, p.stacked), ("feat/CU-7", true, false));
+        let sent = serde_json::to_string(&p).unwrap();
+        assert!(!sent.contains("pk_") && !sent.to_lowercase().contains("token"), "no tracker or forge token travels: {sent}");
+
+        // The other machine refuses: the slot is free again.
+        let refuse = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let r2 = refuse.clone();
+        let started = std::sync::Arc::new(Mutex::new(None));
+        let s2 = started.clone();
+        h.listen(crate::bridge::outbound::EVENT, move |e| {
+            let call: crate::bridge::outbound::PeerCall = serde_json::from_str(e.payload()).unwrap();
+            assert_eq!((call.peer.as_str(), call.name.as_str()), ("m2", "remote_agent_start"));
+            *s2.lock().unwrap() = Some(call.args.clone());
+            let answer = if r2.load(std::sync::atomic::Ordering::SeqCst) { Err("not allowed".to_string()) } else { Ok(json!({ "accepted": true })) };
+            std::thread::spawn(move || {
+                crate::bridge::outbound::done(&call.id, answer);
+            });
+        });
+        assert!(tauri::async_runtime::block_on(start_remote(h.clone(), card.id.clone())).is_err());
+        assert!(with_conn(&h, |c| cards::get(c, &card.id)).unwrap().terminal_id.is_none());
+        refuse.store(false, std::sync::atomic::Ordering::SeqCst);
+        tauri::async_runtime::block_on(start_remote(h.clone(), card.id.clone())).unwrap();
+        let now = with_conn(&h, |c| cards::get(c, &card.id)).unwrap();
+        assert_eq!(now.terminal_id, Some(starting_marker(&card.id)), "it holds its slot while starting");
+        assert_eq!(started.lock().unwrap().as_ref().unwrap()["payload"]["cardId"], card.id);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

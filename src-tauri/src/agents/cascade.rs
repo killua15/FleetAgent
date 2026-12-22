@@ -260,7 +260,9 @@ fn run<R: Runtime>(app: &AppHandle<R>, below_id: &str, event: Event, report: &mu
         log::info!("cascade: one already runs over {below_id}");
         return Ok(());
     };
-    let open = |card: &Card| card.terminal_id.as_deref().and_then(|id| crate::terminals::terminal_by_id(app, id)).is_some();
+    // Open here, or running on another machine (spec 11): Hangar has no
+    // worktree of a card there, so its session is told and integrates.
+    let open = |card: &Card| super::remote::is_open(app, card) || card.machine_id.is_some();
     let (below, plans, policy, project_path) = with_conn(app, |c| {
         let below = cards::get(c, below_id)?;
         let merged_into: Option<String> = match event {
@@ -329,8 +331,10 @@ fn one<R: Runtime>(app: &AppHandle<R>, below: &Card, p: &Plan, strategy: StackUp
             if p.unstack.is_some() { format!("was merged into {short}") } else { format!("has new commits on {short}") },
             onto.trim_start_matches("refs/remotes/").trim_start_matches("refs/heads/"),
         );
-        if let Some(id) = card.terminal_id.as_deref() {
-            crate::terminals::send_line_to_terminal(app, id, &message)?;
+        if card.terminal_id.is_some() {
+            if let Err(e) = super::remote::tell(app, &card, &message) {
+                log::warn!("cascade: couldn't tell {} — {e}", card.key);
+            }
         }
         with_conn(app, |c| cards::set_sync(c, &card.id, Some("behind"), Some(&format!("behind {short}: its session was told"))))?;
         return Ok(false);
