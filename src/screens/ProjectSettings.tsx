@@ -34,6 +34,11 @@ const INHERIT = '';
 
 export function ProjectSettings() {
   const [projects, setProjects] = useState<Project[]>([]);
+  // Projects whose folder isn't on this machine: moved, or left over.
+  const [missing, setMissing] = useState<string[]>([]);
+  useEffect(() => {
+    invoke<string[]>('missing_project_paths').then(setMissing).catch(() => setMissing([]));
+  }, [projects]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [global, setGlobal] = useState<AgentPreferences>({ conversationLanguage: null, commentLanguage: null });
   const [prefs, setPrefs] = useState<AgentPreferences>({ conversationLanguage: null, commentLanguage: null });
@@ -117,10 +122,19 @@ export function ProjectSettings() {
               onClick={() => setSelectedId(p.id)}
             >
               <span className={styles.projectIcon}>{p.name[0]?.toUpperCase()}</span>
-              <span className={styles.projectName}>{p.name}</span>
+              <span className={styles.projectName} title={p.path}>
+                {p.name}
+                {missing.includes(p.id) && <span style={{ color: 'var(--amber)' }}> · carpeta no encontrada</span>}
+              </span>
             </button>
           ))}
           {projects.length === 0 && <span className={styles.empty}>Ningún proyecto todavía.</span>}
+          {missing.length > 0 && (
+            <span className={styles.empty}>
+              Los marcados apuntan a una carpeta que no está en esta máquina. Cambia su carpeta desde la ficha de un agente (PROYECTOS Y REPOS) o bórralos en
+              rotation si sobran.
+            </span>
+          )}
           <div className={styles.spacer} />
           <p className={styles.footnote}>
             Se aplica a las terminales y turnos que empiecen a partir de ahora — las preferencias se le pasan al CLI al arrancarlo,

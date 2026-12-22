@@ -18,6 +18,7 @@ import { AGENT_COLORS, CHECK_LABEL, type Agent, type AgentInput, type CheckRepor
 import { slugify } from '../lib/agentFormat';
 import { AgentsActivityPanel } from '../components/AgentsActivityPanel';
 import { ChiefPanel } from '../components/ChiefPanel';
+import { AgentDocsField, AgentProjectsField } from '../components/AgentWorkFields';
 import styles from './Agents.module.css';
 
 interface ConsoleCommand {
@@ -48,6 +49,8 @@ function blank(accounts: Account[], used: number): AgentInput {
     heartbeatMinutes: 10,
     kind: 'worker',
     sees: null,
+    projects: null,
+    docs: null,
   };
 }
 
@@ -493,6 +496,14 @@ export function Agents() {
                   <span className={styles.warn}>Tu jefe decide a quién va cada tarea por el rol: descríbelo en una línea (p. ej. «Implementa tareas de TMS a partir del TDD»).</span>
                 )}
               </label>
+              <AgentProjectsField
+                value={editing.projects ?? null}
+                onChange={(next) => set('projects', next)}
+                projects={projects}
+                chief={editing.kind === 'chief'}
+                onProjectsChanged={() => invoke<Project[]>('list_projects').then(setProjects).catch(() => {})}
+              />
+              <AgentDocsField value={editing.docs ?? null} onChange={(next) => set('docs', next)} />
               <div className={styles.field}>
                 <span className={styles.label}>SKILLS (además de las del proyecto)</span>
                 <div className={styles.skills}>

@@ -29,6 +29,10 @@ export interface Agent {
   kind: 'worker' | 'chief';
   /** The agents a chief sees; `null` is all of them. */
   sees: string[] | null;
+  /** The Hangar projects (repos) it works on; `null` is not said. */
+  projects: string[] | null;
+  /** The docs sources it reads; `null` is each project's. */
+  docs: string[] | null;
   createdAt: string;
   updatedAt: string;
 }

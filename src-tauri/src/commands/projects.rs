@@ -122,6 +122,39 @@ pub fn ensure_project_for_path(db: State<DbConnection>, path: String) -> Result<
 /// pre-rename `.fleet/worktrees`) inside the old
 /// path would silently orphan themselves.
 #[tauri::command]
+pub fn set_project_path(db: State<DbConnection>, id: String, path: String) -> Result<Project, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    set_path(&conn, &id, &path)
+}
+
+/// Points a project at another folder: its repo moved, or was cloned again
+/// elsewhere. The folder must exist.
+pub(crate) fn set_path(conn: &rusqlite::Connection, id: &str, path: &str) -> Result<Project, String> {
+    let path = path.trim().trim_end_matches('/');
+    if path.is_empty() || !std::path::Path::new(path).is_dir() {
+        return Err(format!("{path} isn't a folder on this machine"));
+    }
+    if conn.execute("UPDATE projects SET path = ?2 WHERE id = ?1", params![id, path]).map_err(|e| e.to_string())? == 0 {
+        return Err(format!("no project with id {id}"));
+    }
+    conn.query_row("SELECT * FROM projects WHERE id = ?1", params![id], row_to_project).map_err(|e| e.to_string())
+}
+
+/// The projects whose folder isn't on this machine (moved, or added from
+/// another computer): left over, or waiting for their new folder.
+#[tauri::command]
+pub fn missing_project_paths(db: State<DbConnection>) -> Result<Vec<String>, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    missing_paths(&conn)
+}
+
+pub(crate) fn missing_paths(conn: &rusqlite::Connection) -> Result<Vec<String>, String> {
+    let mut stmt = conn.prepare("SELECT id, path FROM projects").map_err(|e| e.to_string())?;
+    let rows: Vec<(String, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
+    Ok(rows.into_iter().filter(|(_, p)| !std::path::Path::new(p).is_dir()).map(|(id, _)| id).collect())
+}
+
+#[tauri::command]
 pub fn update_project(db: State<DbConnection>, id: String, name: String) -> Result<Project, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     let name = if name.trim().is_empty() { "untitled project".to_string() } else { name.trim().to_string() };

@@ -107,21 +107,27 @@ pub(crate) fn refresh_connected(conn: &Connection) {
 /// secret has gone is still handed over without one rather than dropped, so
 /// the agent's error names the server instead of it silently vanishing.
 pub(crate) fn servers_for_project(conn: &Connection, project_id: &str) -> Vec<AgentServer> {
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT s.kind, s.label, s.base_url, s.credential_ref FROM knowledge_sources s
-          WHERE s.all_projects = 1
-             OR EXISTS (SELECT 1 FROM knowledge_source_links l WHERE l.source_id = s.id AND l.project_id = ?1)
-          ORDER BY s.created_at",
-    ) else {
+    docs_servers(conn, None, &[project_id.to_string()])
+}
+
+/// The sources an agent reads: the ones its profile chose (`chosen`), or else
+/// every "all projects" source plus those linked to any of `projects`.
+pub(crate) fn docs_servers(conn: &Connection, chosen: Option<&[String]>, projects: &[String]) -> Vec<AgentServer> {
+    let Ok(mut stmt) = conn.prepare("SELECT s.id, s.kind, s.label, s.base_url, s.credential_ref, s.all_projects FROM knowledge_sources s ORDER BY s.created_at") else {
         return Vec::new();
     };
-    let Ok(rows) = stmt.query_map(params![project_id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?))
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, bool>(5)?))
     }) else {
         return Vec::new();
     };
+    let rows: Vec<_> = rows.filter_map(Result::ok).collect();
+    let wanted = |id: &str, all: bool| match chosen {
+        Some(ids) => ids.iter().any(|c| c == id),
+        None => all || project_ids(conn, id).iter().any(|p| projects.contains(p)),
+    };
     let mut servers: Vec<AgentServer> = Vec::new();
-    for (kind, label, base_url, credential_ref) in rows.filter_map(Result::ok) {
+    for (_, kind, label, base_url, credential_ref, _) in rows.into_iter().filter(|r| wanted(&r.0, r.5)) {
         let base = slug(&label);
         let mut name = base.clone();
         let mut n = 2;
@@ -330,6 +336,11 @@ mod tests {
             "Outline's MCP is under /mcp; a generic one is its URL; two alike labels don't collide"
         );
         assert_eq!(servers_for_project(&conn, "p2").len(), 1, "p2 only gets the one for everyone");
+
+        let names = |s: Vec<AgentServer>| s.into_iter().map(|s| s.url).collect::<Vec<_>>();
+        assert_eq!(names(docs_servers(&conn, None, &["p2".into(), "p1".into()])).len(), 2, "several projects: their sources, once each");
+        assert_eq!(names(docs_servers(&conn, None, &[])), vec!["https://docs.acme.com/mcp".to_string()], "no project: only the ones for everyone");
+        assert_eq!(names(docs_servers(&conn, Some(&["c".to_string()]), &["p1".into()])), vec!["https://x.example/mcp".to_string()], "an agent's own choice replaces the projects'");
     }
 
     #[test]

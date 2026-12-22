@@ -84,10 +84,13 @@ export function AgentOpenPanel({
       seen.add(dir);
       out.push({ path: dir, label: dir.split('/').pop() || dir, hint: 'habitual' });
     }
-    for (const p of projects.filter((p) => !p.hidden)) {
+    // Its own projects first, then the rest.
+    const own = agent?.projects ?? [];
+    const ordered = [...projects.filter((p) => own.includes(p.id)), ...projects.filter((p) => !p.hidden && !own.includes(p.id))];
+    for (const p of ordered) {
       if (seen.has(p.path)) continue;
       seen.add(p.path);
-      out.push({ path: p.path, label: p.name, hint: 'proyecto' });
+      out.push({ path: p.path, label: p.name, hint: own.includes(p.id) ? 'su proyecto' : 'proyecto' });
     }
     return out;
   }, [agent, projects]);
