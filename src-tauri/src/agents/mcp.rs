@@ -535,8 +535,7 @@ fn docs_for<R: Runtime>(app: &AppHandle<R>, server: &HangarMcp, grant: &Grant, r
     if let (false, Some(cached)) = (refresh, cached) {
         return cached;
     }
-    let Some(project_id) = grant.project_id.as_deref() else { return Vec::new() };
-    let servers = match with_conn(app, |c| Ok(crate::knowledge_sources::servers_for_project(c, project_id))) {
+    let servers = match with_conn(app, |c| Ok(docs_servers_for(c, grant))) {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
@@ -548,6 +547,23 @@ fn docs_for<R: Runtime>(app: &AppHandle<R>, server: &HangarMcp, grant: &Grant, r
         docs.insert(grant.terminal_id.clone(), tools.clone());
     }
     tools
+}
+
+/// The docs servers a terminal reads: the ones its agent's profile chose, or
+/// else its project's — and for the chief, which has no project, those of the
+/// projects it splits work in.
+pub(crate) fn docs_servers_for(conn: &Connection, grant: &Grant) -> Vec<crate::knowledge_sources::AgentServer> {
+    let agent = super::get(conn, &grant.agent_id).ok();
+    let chosen = agent.as_ref().and_then(|a| a.docs.clone()).filter(|d| !d.is_empty());
+    let projects: Vec<String> = match (&grant.project_id, &agent) {
+        (Some(p), _) => vec![p.clone()],
+        (None, Some(a)) if grant.chief => super::chief::chief_projects(conn, a).unwrap_or_default().into_iter().map(|p| p.0).collect(),
+        _ => Vec::new(),
+    };
+    if chosen.is_none() && projects.is_empty() && !grant.chief {
+        return Vec::new();
+    }
+    crate::knowledge_sources::docs_servers(conn, chosen.as_deref(), &projects)
 }
 
 /// Spec 11: a documentation tool called by a card on another machine, served

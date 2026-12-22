@@ -147,3 +147,19 @@ Antes de repartir una tarea, el jefe la lee entera y comprueba si ya está hecha
   - Una propuesta nueva del jefe no borra una etapa pendiente.
 - **Agentes sin rol:** `agents` los marca y las reglas le dicen al jefe que te pregunte qué hacen antes de darles trabajo. La ficha avisa cuando hay un jefe y el agente no tiene rol.
 - **Datos:** la migración 62 reconstruye `chief_proposals`, porque su CHECK de `kind` admite ahora `skip` y `stage`; añade `then_json`, `base_branch` y `notes`, y la tabla `card_stages`.
+
+## Proyectos, repos y documentación de cada agente (22-12-2026, rama `feat/agent-projects-docs`)
+
+**Qué pasaba.** Había dos proyectos `tms-server`, y uno apuntaba a una carpeta que ya no existía. Ningún proyecto tenía su lista de ClickUp enlazada, así que la misma tarea salía en los dos y el jefe no podía proponerla («in several projects»). Además, el jefe no recibía la documentación.
+
+- **Nombres repetidos.**
+  - `project_named` elige primero el proyecto cuya carpeta está en esta máquina y, si no basta, el que usan los agentes. Si aun así hay varios, el error los lista con su ruta.
+  - `propose_now` cambia el nombre de cada proyecto por su id, de modo que un proyecto ya no puede entrar dos veces.
+  - Si falta la carpeta, `evidence` y `search_code` dicen de qué proyecto es, cuál es su ruta y dónde se corrige.
+- **Ficha del agente (migración 63: `agents.projects_json` y `docs_json`).**
+  - **PROYECTOS Y REPOS:** con qué proyectos trabaja. Por cada uno se ve su carpeta, con «Cambiar carpeta…» (`set_project_path`), y su lista de ClickUp (`link_task_source`). La carpeta y la lista son del proyecto, no del agente.
+  - El jefe no da a un agente tareas de un proyecto que no está en su ficha.
+  - Para el jefe, su lista limita el backlog. Si no tiene, usa los proyectos de las fichas de sus agentes y los de sus tarjetas y mesas. En `agents` ve «works on: …».
+  - **DOCUMENTACIÓN:** «la de sus proyectos» o fuentes concretas, siempre de solo lectura.
+- **Documentación del jefe.** `docs_servers_for` usa las fuentes que elige la ficha. Si no hay, usa las del proyecto de la terminal; en el caso del jefe, las de sus proyectos más las que son para todos.
+- **Proyectos viejos.** Ajustes › projects marca «carpeta no encontrada» (`missing_project_paths`).

@@ -894,6 +894,8 @@ mod tests {
                 heartbeat_minutes: 10,
                 kind: super::super::default_kind(),
                 sees: None,
+                projects: None,
+                docs: None,
             },
         )
         .unwrap()

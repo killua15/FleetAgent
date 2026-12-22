@@ -460,6 +460,12 @@ const MIGRATIONS: &[Migration] = &[
         run: chief_stages,
         transactional: true,
     },
+    Migration {
+        version: 63,
+        name: "agent_projects_docs",
+        run: agent_projects_docs,
+        transactional: true,
+    },
 ];
 
 /// Whether `table` already has a column named `column`.
@@ -1340,7 +1346,9 @@ pub(crate) const AGENTS_DDL: &str = "CREATE TABLE IF NOT EXISTS agents (
   heartbeat_minutes INTEGER NOT NULL DEFAULT 10,
   default_machine_id TEXT,
   kind         TEXT NOT NULL DEFAULT 'worker',
-  sees_json    TEXT
+  sees_json    TEXT,
+  projects_json TEXT,
+  docs_json    TEXT
 );";
 
 /// Branches an agent of Hangar pushed, so it may push them again — and only
@@ -1708,6 +1716,15 @@ fn chief_agent_tables(conn: &Connection) -> Result<(), String> {
         }
     }
     conn.execute_batch(CHIEF_DDL).map_err(|e| format!("could not create the chief's tables: {e}"))
+}
+
+fn agent_projects_docs(conn: &Connection) -> Result<(), String> {
+    for (column, ddl) in [("projects_json", "ALTER TABLE agents ADD COLUMN projects_json TEXT;"), ("docs_json", "ALTER TABLE agents ADD COLUMN docs_json TEXT;")] {
+        if !has_column(conn, "agents", column)? {
+            conn.execute_batch(ddl).map_err(|e| format!("could not add agents.{column}: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 fn remote_agents_columns(conn: &Connection) -> Result<(), String> {

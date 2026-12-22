@@ -35,7 +35,9 @@ This session crosses the user's agents: you see what each one has running and wh
 - `backlog` lists the tasks assigned to the user that no agent has yet, with their dependencies.
 - Before you give a task to anyone, **read it and check it isn't done already**: `task` gives its whole description; `evidence` looks for branches, commits, merge requests and cards that mention it and whether they reached the default branch; `search_code` looks in the project's code for what the task asks (an endpoint, a table, a screen). All read-only.
 - Then decide, per task: **leave it** (`agent: \"none\"`, with the evidence as the reason — «looks done: branch feat/CU-12 merged into dev») ; **one agent**; or **a chain**, the first agent now and `then` the next ones in order — for example the one that writes the TDD from the PRD, then the one that implements it. A chain's next stage is proposed to the user when the previous card reaches review; it starts on top of that card's branch.
-- Judge who fits by each agent's role, its usual directories and what you remember. **If an agent has no role, don't guess: ask the user what it does** before giving it work.
+- The team's docs (the `docs_*` tools, read-only) hold PRDs, TDDs and decisions: before proposing a chain that starts by writing a TDD, look there for one already written.
+- An agent whose profile lists its projects only works on those: give it nothing from another project.
+- Judge who fits by each agent's role, its projects, its usual directories and what you remember. **If an agent has no role, don't guess: ask the user what it does** before giving it work.
 - `propose_assignments` proposes, in one go, which agent takes each task, with a short reason; `propose_reassign` proposes moving a card that hasn't started to another agent. **Nothing happens until the user approves it in Hangar** — never take a «yes» in this conversation as an approval. A new proposal replaces the one the user hadn't decided yet.
 - Approved tasks queue on each agent's board: they start in plan mode when their dependencies and the agent's \"in parallel\" limit allow, not before.
 - `status` sums up everything: running, in review, paused, questions waiting, conflicts, merge requests with threads or ready by the policy.
@@ -127,6 +129,29 @@ fn resolve(seen: &[Agent], who: &str) -> Result<Agent, String> {
         .ok_or_else(|| format!("you don't see an agent called «{who}»: `agents` lists the ones you see"))
 }
 
+/// A project's name, if it still exists.
+fn project_name(conn: &Connection, id: &str) -> Option<String> {
+    conn.query_row("SELECT name FROM projects WHERE id = ?1", params![id], |r| r.get(0)).ok()
+}
+
+/// The chief's projects: the ones its profile lists; otherwise the ones its
+/// agents' profiles list, plus where they have cards or a desk.
+pub(crate) fn chief_projects(conn: &Connection, chief: &Agent) -> Result<Vec<(String, String)>, String> {
+    if let Some(ids) = chief.projects.as_ref().filter(|l| !l.is_empty()) {
+        return Ok(ids.iter().filter_map(|id| project_name(conn, id).map(|n| (id.clone(), n))).collect());
+    }
+    let seen = visible(conn, chief)?;
+    let mut out = projects(conn, &seen)?;
+    for id in seen.iter().filter_map(|a| a.projects.as_ref()).flatten() {
+        if !out.iter().any(|(i, _)| i == id) {
+            if let Some(name) = project_name(conn, id) {
+                out.push((id.clone(), name));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The projects its agents touch: where they have cards or a desk.
 fn projects(conn: &Connection, seen: &[Agent]) -> Result<Vec<(String, String)>, String> {
     let ids: Vec<String> = seen.iter().map(|a| a.id.clone()).collect();
@@ -143,12 +168,45 @@ fn projects(conn: &Connection, seen: &[Agent]) -> Result<Vec<(String, String)>, 
     Ok(out)
 }
 
-/// A project by name (or id).
+/// A project by name (or id). Two projects can share a name (the same repo
+/// added again from another folder): the one whose folder is on this machine
+/// wins, then the one the agents work on; otherwise the user must tell.
 fn project_named(conn: &Connection, name: &str) -> Result<(String, String), String> {
-    conn.query_row("SELECT id, name FROM projects WHERE id = ?1 OR name = ?1 COLLATE NOCASE", params![name.trim()], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("no project called «{name}»"))
+    let mut stmt = conn.prepare("SELECT id, name, path FROM projects WHERE id = ?1 OR name = ?1 COLLATE NOCASE ORDER BY name").map_err(|e| e.to_string())?;
+    let all: Vec<(String, String, String)> = stmt.query_map(params![name.trim()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
+    if let Some(exact) = all.iter().find(|p| p.0 == name.trim()) {
+        return Ok((exact.0.clone(), exact.1.clone()));
+    }
+    let pick = |list: Vec<&(String, String, String)>| match list.as_slice() {
+        [one] => Some((one.0.clone(), one.1.clone())),
+        _ => None,
+    };
+    if all.is_empty() {
+        return Err(format!("no project called «{name}»"));
+    }
+    if let Some(one) = pick(all.iter().collect()) {
+        return Ok(one);
+    }
+    let on_disk: Vec<&(String, String, String)> = all.iter().filter(|p| std::path::Path::new(&p.2).is_dir()).collect();
+    if let Some(one) = pick(on_disk.clone()) {
+        return Ok(one);
+    }
+    let used: Vec<String> = {
+        let mut ids: Vec<String> = conn
+            .prepare("SELECT project_id FROM agent_cards UNION SELECT project_id FROM agent_desks")
+            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.filter_map(Result::ok).collect()))
+            .unwrap_or_default();
+        ids.extend(super::list(conn)?.into_iter().filter_map(|a| a.projects).flatten());
+        ids
+    };
+    let pool = if on_disk.is_empty() { all.iter().collect::<Vec<_>>() } else { on_disk };
+    if let Some(one) = pick(pool.iter().copied().filter(|p| used.contains(&p.0)).collect()) {
+        return Ok(one);
+    }
+    Err(format!(
+        "several projects are called «{name}»: {} — pass the id as `project`, and tell the user to remove or rename the one left over",
+        all.iter().map(|p| format!("{} ({}{})", p.0, p.2, if std::path::Path::new(&p.2).is_dir() { "" } else { ", folder not on this machine" })).collect::<Vec<_>>().join("; ")
+    ))
 }
 
 // ---------------------------------------------------------------- reading
@@ -177,6 +235,10 @@ pub fn agents_text(conn: &Connection, chief: &Agent) -> Result<String, String> {
             line.push_str("\n  role: (none — ask the user what this agent does before giving it work)");
         } else {
             line.push_str(&format!("\n  role: {role}"));
+        }
+        if let Some(ids) = &a.projects {
+            let names: Vec<String> = ids.iter().filter_map(|id| project_name(conn, id)).collect();
+            line.push_str(&format!("\n  works on: {}", if names.is_empty() { "(projects that no longer exist)".into() } else { names.join(", ") }));
         }
         if !a.dirs.is_empty() {
             line.push_str(&format!("\n  usual directories: {}", a.dirs.join(", ")));
@@ -231,7 +293,7 @@ fn fetch<R: Runtime>(app: &AppHandle<R>, project_id: &str) -> Result<crate::task
 fn backlog<R: Runtime>(app: &AppHandle<R>, chief: &Agent, project: Option<&str>) -> Result<String, String> {
     let wanted = with_conn(app, |c| match project.map(str::trim).filter(|p| !p.is_empty()) {
         Some(name) => Ok(vec![project_named(c, name)?]),
-        None => projects(c, &visible(c, chief)?),
+        None => chief_projects(c, chief),
     })?;
     if wanted.is_empty() {
         return Ok("Your agents touch no project yet: name one with `project`.".into());
@@ -475,6 +537,10 @@ pub fn propose_assignments(conn: &Connection, chief: &Agent, asks: &[Ask], tasks
                 continue;
             }
         };
+        if let Some(off) = agent.iter().chain(then.iter()).find(|a| a.projects.as_ref().is_some_and(|ps| !ps.is_empty() && !ps.contains(&project.0))) {
+            refused.push(format!("{key}: {} doesn't work on {} (its profile lists its projects) — pick another agent, or the user adds the project in its profile", off.name, project.1));
+            continue;
+        }
         let existing: Vec<Card> = cards::list(conn, None, Some(&project.0))?.into_iter().filter(|c| c.source_id == task.source_id && c.external_id == task.external_id).collect();
         let base = match &agent {
             None => None,
@@ -778,11 +844,17 @@ fn project_path(conn: &Connection, project_id: &str) -> Option<std::path::PathBu
     conn.query_row("SELECT path FROM projects WHERE id = ?1", params![project_id], |r| r.get::<_, String>(0)).ok().map(std::path::PathBuf::from).filter(|p| p.is_dir())
 }
 
+/// Says which folder is missing and where the user fixes it.
+fn missing_folder(conn: &Connection, project: &(String, String)) -> String {
+    let path: String = conn.query_row("SELECT path FROM projects WHERE id = ?1", params![project.0], |r| r.get(0)).unwrap_or_default();
+    format!("the folder of «{}» ({path}) isn't on this machine: the user fixes it in an agent's profile (PROYECTOS Y REPOS) or removes the project if it's left over", project.1)
+}
+
 /// Finds one task among the projects the chief can see (or the one named).
 fn find_task<R: Runtime>(app: &AppHandle<R>, chief: &Agent, key: &str, project: Option<&str>) -> Result<((String, String), crate::task_sources::Task), String> {
     let wanted = with_conn(app, |c| match project.map(str::trim).filter(|p| !p.is_empty()) {
         Some(name) => Ok(vec![project_named(c, name)?]),
-        None => projects(c, &visible(c, chief)?),
+        None => chief_projects(c, chief),
     })?;
     if wanted.is_empty() {
         return Err("your agents touch no project yet: name one with `project`".into());
@@ -866,7 +938,7 @@ pub fn evidence_text(conn: &Connection, project: &(String, String), t: &crate::t
     }
     let key = t.key.trim();
     match project_path(conn, &project.0) {
-        None => found.push("git: the project's folder isn't on this machine — no git evidence".into()),
+        None => found.push(format!("git: no git evidence — {}", missing_folder(conn, project))),
         Some(dir) if key.len() >= 2 => {
             let default = default_ref(&dir);
             let lower = key.to_lowercase();
@@ -910,7 +982,7 @@ pub fn search_code_text(conn: &Connection, project: &(String, String), query: &s
     if query.chars().count() < 3 {
         return Err("give at least 3 characters to look for".into());
     }
-    let dir = project_path(conn, &project.0).ok_or_else(|| format!("{}'s folder isn't on this machine", project.1))?;
+    let dir = project_path(conn, &project.0).ok_or_else(|| missing_folder(conn, project))?;
     let out = git_read(&dir, &["grep", "-n", "-i", "-I", "-F", "-e", query]).unwrap_or_default();
     let lines: Vec<String> = out.lines().take(CODE_LINES_MAX).map(|l| clip(l, 220)).collect();
     if lines.is_empty() {
@@ -974,16 +1046,8 @@ pub fn call<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &str, args: &Va
 }
 
 fn propose_now<R: Runtime>(app: &AppHandle<R>, chief: &Agent, asks: &[Ask]) -> Result<String, String> {
-    let projects = with_conn(app, |c| {
-        let mut wanted = projects(c, &visible(c, chief)?)?;
-        for name in asks.iter().filter_map(|a| a.project.as_deref()).filter(|p| !p.trim().is_empty()) {
-            let p = project_named(c, name)?;
-            if !wanted.contains(&p) {
-                wanted.push(p);
-            }
-        }
-        Ok(wanted)
-    })?;
+    let (projects, asks) = with_conn(app, |c| resolve_projects(c, chief, asks))?;
+    let asks = asks.as_slice();
     let mut tasks = Vec::new();
     for p in projects {
         let fetched = fetch(app, &p.0)?;
@@ -993,6 +1057,25 @@ fn propose_now<R: Runtime>(app: &AppHandle<R>, chief: &Agent, asks: &[Ask]) -> R
     let n = with_conn(app, |c| pending(c)).map(|p| p.len()).unwrap_or(0);
     proposed(app, n);
     Ok(out)
+}
+
+/// The projects to read for these asks, and the asks with their project
+/// named by id — so a name two projects share can't put a task in both.
+fn resolve_projects(conn: &Connection, chief: &Agent, asks: &[Ask]) -> Result<(Vec<(String, String)>, Vec<Ask>), String> {
+    let mut wanted = chief_projects(conn, chief)?;
+    let mut out = Vec::new();
+    for ask in asks {
+        let mut ask = ask.clone();
+        if let Some(name) = ask.project.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            let p = project_named(conn, name)?;
+            ask.project = Some(p.0.clone());
+            if !wanted.iter().any(|w| w.0 == p.0) {
+                wanted.push(p);
+            }
+        }
+        out.push(ask);
+    }
+    Ok((wanted, out))
 }
 
 fn proposed<R: Runtime>(app: &AppHandle<R>, n: usize) {
@@ -1367,5 +1450,65 @@ mod tests {
         assert!(text.contains("description:\nAs a user I want to log in."), "{text}");
         assert!(agents_text(&conn, &chief).unwrap().contains("role: (none — ask the user"));
         assert!(TOOLS.contains(&"evidence") && TOOLS.contains(&"search_code") && TOOLS.contains(&"task"));
+    }
+
+    #[test]
+    fn a_name_two_projects_share_resolves_to_the_one_on_this_machine_and_the_proposal_goes_through() {
+        let conn = conn();
+        let dir = std::env::temp_dir().join(format!("hangar-chief-dup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let here = dir.to_string_lossy().to_string();
+        conn.execute("UPDATE projects SET path = ?1 WHERE id = 'p1'", params![here]).unwrap();
+        conn.execute("INSERT INTO projects VALUES ('p0', 'tms', '/nowhere/old')", []).unwrap();
+        assert_eq!(project_named(&conn, "TMS").unwrap().0, "p1", "the one whose folder is here");
+        assert_eq!(project_named(&conn, "p0").unwrap().0, "p0", "an id is never ambiguous");
+        conn.execute("UPDATE projects SET path = '/nowhere/new' WHERE id = 'p1'", []).unwrap();
+        let err = project_named(&conn, "tms").unwrap_err();
+        assert!(err.contains("p0 (/nowhere/old") && err.contains("p1 (/nowhere/new"), "{err}");
+        conn.execute("UPDATE projects SET path = ?1 WHERE id = 'p1'", params![here]).unwrap();
+
+        let chief = agent(&conn, "boss", "chief", 3, "");
+        agent(&conn, "dev-tms", "worker", 2, "Implements TMS");
+        let mut a = ask("CU-12", "dev-tms");
+        a.project = Some("tms".into());
+        let (projects, asks) = resolve_projects(&conn, &chief, &[a]).unwrap();
+        assert_eq!(asks[0].project.as_deref(), Some("p1"));
+        // Unlinked, both projects read the whole tracker: the task is in both.
+        let tasks: Vec<_> = projects.into_iter().chain([("p0".to_string(), "tms".to_string())]).map(|p| (p, vec![task("12")])).collect();
+        propose_assignments(&conn, &chief, &asks, &tasks).unwrap();
+        assert_eq!(pending(&conn).unwrap().len(), 1);
+        assert!(evidence_text(&conn, &("p0".into(), "tms".into()), &task("12")).unwrap().contains("the folder of «tms» (/nowhere/old) isn't on this machine"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_agent_with_its_projects_gets_nothing_from_another_and_the_chief_splits_within_its_own() {
+        let conn = conn();
+        conn.execute("INSERT INTO projects VALUES ('p2', 'Gateway', '/gw')", []).unwrap();
+        let save_with = |slug: &str, kind: &str, id: Option<String>, projects: Option<Vec<String>>, docs: Option<Vec<String>>| {
+            let mut i = super::super::tests_input(slug);
+            i.id = id;
+            i.name = slug.into();
+            i.kind = kind.into();
+            i.account_id = None;
+            i.role_prompt = "does things".into();
+            i.projects = projects;
+            i.docs = docs;
+            super::super::save(&conn, i).unwrap()
+        };
+        let dev = save_with("dev-gw", "worker", None, Some(vec!["p2".into()]), Some(vec!["k1".into()]));
+        assert_eq!((dev.projects.clone(), dev.docs.clone()), (Some(vec!["p2".to_string()]), Some(vec!["k1".to_string()])));
+        assert_eq!(save_with("dev-gw", "worker", Some(dev.id.clone()), Some(vec!["p2".into()]), Some(vec![])).docs, None, "an empty choice is «each project's»");
+
+        let chief = save_with("boss", "chief", None, None, None);
+        assert_eq!(chief_projects(&conn, &chief).unwrap(), vec![("p2".to_string(), "Gateway".to_string())], "from its agents' profiles");
+        assert!(agents_text(&conn, &chief).unwrap().contains("works on: Gateway"));
+        let tasks = vec![(p1(), vec![task("12")])];
+        let err = propose_assignments(&conn, &chief, &[ask("CU-12", "dev-gw")], &tasks).unwrap_err();
+        assert!(err.contains("dev-gw doesn't work on TMS"), "{err}");
+        assert!(pending(&conn).unwrap().is_empty());
+
+        let chief = save_with("boss", "chief", Some(chief.id.clone()), Some(vec!["p1".into()]), None);
+        assert_eq!(chief_projects(&conn, &chief).unwrap(), vec![p1()], "its own list wins");
     }
 }
