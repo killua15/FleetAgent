@@ -261,6 +261,25 @@ pub fn fetch_head_branch(repo: &RepoRef, number: i64) -> Result<String, String> 
     Ok(json.get("headRefName").and_then(|v| v.as_str()).ok_or_else(|| "gh did not return a headRefName".to_string())?.to_string())
 }
 
+/// A pull request's description.
+pub fn fetch_body(repo: &RepoRef, number: i64) -> Result<String, String> {
+    let output = gh_output(None, &["pr", "view", &number.to_string(), "--repo", &repo.path(), "--json", "body"])?;
+    if !output.status.success() {
+        return Err(format!("gh pr view failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    let json: Value = serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+    Ok(json.get("body").and_then(|v| v.as_str()).unwrap_or_default().to_string())
+}
+
+/// A pull request's unified diff.
+pub fn fetch_diff(repo: &RepoRef, number: i64) -> Result<String, String> {
+    let output = gh_output(None, &["pr", "diff", &number.to_string(), "--repo", &repo.path()])?;
+    if !output.status.success() {
+        return Err(format!("gh pr diff failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
 /// Names of the repo's protected branches. `None` when they can't be read
 /// (no admin view, no login): the caller keeps its own fixed list.
 pub fn protected_branches(repo: &RepoRef) -> Option<Vec<String>> {

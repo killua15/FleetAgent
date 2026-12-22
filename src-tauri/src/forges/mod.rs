@@ -546,6 +546,22 @@ pub fn protected_branches(repo: &RepoRef) -> Option<Vec<String>> {
 
 /// The branch a change request was opened from — backfilled lazily for one
 /// Hangar didn't open itself.
+/// A change request's description.
+pub fn fetch_body(repo: &RepoRef, number: i64) -> Result<String, String> {
+    match repo.forge {
+        Forge::Github => github::fetch_body(repo, number),
+        Forge::Gitlab => gitlab::fetch_body(repo, number),
+    }
+}
+
+/// A change request's unified diff.
+pub fn fetch_diff(repo: &RepoRef, number: i64) -> Result<String, String> {
+    match repo.forge {
+        Forge::Github => github::fetch_diff(repo, number),
+        Forge::Gitlab => gitlab::fetch_diff(repo, number),
+    }
+}
+
 pub fn fetch_head_branch(repo: &RepoRef, number: i64) -> Result<String, String> {
     match repo.forge {
         Forge::Github => github::fetch_head_branch(repo, number),

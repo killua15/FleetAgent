@@ -33,6 +33,8 @@ export interface Agent {
   projects: string[] | null;
   /** The docs sources it reads; `null` is each project's. */
   docs: string[] | null;
+  /** Hangar's tool blocks it gets (spec 13): block id → `read` | `propose`. */
+  tools: Record<string, string>;
   createdAt: string;
   updatedAt: string;
 }

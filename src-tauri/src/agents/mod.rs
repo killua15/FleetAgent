@@ -34,6 +34,7 @@ pub mod mcp;
 pub mod memory;
 pub mod recall;
 pub mod sandbox;
+pub mod toolbox;
 pub mod workplace;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -95,6 +96,10 @@ pub struct Agent {
     /// The docs sources it reads; `None` is whatever each project offers.
     #[serde(default)]
     pub docs: Option<Vec<String>>,
+    /// Hangar's tool blocks it gets (`toolbox`): block id → `read` or
+    /// `propose`. A block not here is off.
+    #[serde(default)]
+    pub tools: std::collections::BTreeMap<String, String>,
 }
 
 impl Agent {
@@ -133,6 +138,8 @@ pub struct AgentInput {
     pub projects: Option<Vec<String>>,
     #[serde(default)]
     pub docs: Option<Vec<String>>,
+    #[serde(default)]
+    pub tools: std::collections::BTreeMap<String, String>,
 }
 
 pub fn default_heartbeat() -> i64 {
@@ -234,10 +241,11 @@ fn row_to_agent(row: &rusqlite::Row) -> rusqlite::Result<Agent> {
         sees: row.get::<_, Option<String>>(17)?.and_then(|s| serde_json::from_str(&s).ok()),
         projects: row.get::<_, Option<String>>(18)?.and_then(|s| serde_json::from_str(&s).ok()),
         docs: row.get::<_, Option<String>>(19)?.and_then(|s| serde_json::from_str(&s).ok()),
+        tools: serde_json::from_str(&row.get::<_, String>(20)?).unwrap_or_default(),
     })
 }
 
-const COLUMNS: &str = "id, slug, name, color, account_id, model, effort, role_prompt, skills_json, dirs_json, max_parallel, created_at, updated_at, domains_json, remote_control, heartbeat_minutes, kind, sees_json, projects_json, docs_json";
+const COLUMNS: &str = "id, slug, name, color, account_id, model, effort, role_prompt, skills_json, dirs_json, max_parallel, created_at, updated_at, domains_json, remote_control, heartbeat_minutes, kind, sees_json, projects_json, docs_json, tools_json";
 
 pub fn list(conn: &Connection) -> Result<Vec<Agent>, String> {
     let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM agents ORDER BY name COLLATE NOCASE")).map_err(|e| e.to_string())?;
@@ -291,13 +299,14 @@ pub fn save(conn: &Connection, input: AgentInput) -> Result<Agent, String> {
         l.as_ref().filter(|l| !l.is_empty()).map(serde_json::to_string).transpose().map_err(|e| e.to_string())
     };
     let (projects, docs) = (listed(&input.projects)?, listed(&input.docs)?);
+    let tools = serde_json::to_string(&toolbox::clean_levels(&input.tools)).map_err(|e| e.to_string())?;
     let id = match input.id {
         Some(id) => {
             let changed = conn
                 .execute(
                     "UPDATE agents SET slug = ?2, name = ?3, color = ?4, account_id = ?5, model = ?6, effort = ?7, role_prompt = ?8,
-                     skills_json = ?9, dirs_json = ?10, max_parallel = ?11, updated_at = ?12, domains_json = ?13, remote_control = ?14, heartbeat_minutes = ?15, kind = ?16, sees_json = ?17, projects_json = ?18, docs_json = ?19 WHERE id = ?1",
-                    params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now, domains, input.remote_control, heartbeat, input.kind, sees, projects, docs],
+                     skills_json = ?9, dirs_json = ?10, max_parallel = ?11, updated_at = ?12, domains_json = ?13, remote_control = ?14, heartbeat_minutes = ?15, kind = ?16, sees_json = ?17, projects_json = ?18, docs_json = ?19, tools_json = ?20 WHERE id = ?1",
+                    params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now, domains, input.remote_control, heartbeat, input.kind, sees, projects, docs, tools],
                 )
                 .map_err(|e| e.to_string())?;
             if changed == 0 {
@@ -308,8 +317,8 @@ pub fn save(conn: &Connection, input: AgentInput) -> Result<Agent, String> {
         None => {
             let id = uuid::Uuid::new_v4().to_string();
             conn.execute(
-                &format!("INSERT INTO agents ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)"),
-                params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now, domains, input.remote_control, heartbeat, input.kind, sees, projects, docs],
+                &format!("INSERT INTO agents ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)"),
+                params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now, domains, input.remote_control, heartbeat, input.kind, sees, projects, docs, tools],
             )
             .map_err(|e| e.to_string())?;
             id
@@ -489,6 +498,9 @@ impl AgentLaunch {
         if self.agent.is_chief() {
             text.push_str(&format!("\n{}", chief::CHIEF_RULES));
         }
+        if let Some(tools) = toolbox::rules(&self.agent) {
+            text.push_str(&format!("\n{tools}"));
+        }
         Some(text)
     }
 }
@@ -527,6 +539,7 @@ mod tests {
             sees: None,
             projects: None,
             docs: None,
+            tools: Default::default(),
         }
     }
 

@@ -19,6 +19,8 @@ import { slugify } from '../lib/agentFormat';
 import { AgentsActivityPanel } from '../components/AgentsActivityPanel';
 import { ChiefPanel } from '../components/ChiefPanel';
 import { AgentDocsField, AgentProjectsField } from '../components/AgentWorkFields';
+import { AgentToolsField } from '../components/AgentToolsField';
+import { AgentActionsPanel } from '../components/AgentActionsPanel';
 import styles from './Agents.module.css';
 
 interface ConsoleCommand {
@@ -51,6 +53,7 @@ function blank(accounts: Account[], used: number): AgentInput {
     sees: null,
     projects: null,
     docs: null,
+    tools: {},
   };
 }
 
@@ -178,6 +181,13 @@ export function Agents() {
             + Nuevo agente
           </Button>
         </section>
+
+        {agents.some((a) => Object.keys(a.tools ?? {}).length > 0) && (
+          <section className={styles.section}>
+            <span className={styles.label}>PENDIENTE DE APROBAR</span>
+            <AgentActionsPanel />
+          </section>
+        )}
 
         {(() => {
           const chief = agents.find((a) => a.kind === 'chief');
@@ -504,6 +514,7 @@ export function Agents() {
                 onProjectsChanged={() => invoke<Project[]>('list_projects').then(setProjects).catch(() => {})}
               />
               <AgentDocsField value={editing.docs ?? null} onChange={(next) => set('docs', next)} />
+              <AgentToolsField value={editing.tools ?? {}} onChange={(next) => set('tools', next)} />
               <div className={styles.field}>
                 <span className={styles.label}>SKILLS (además de las del proyecto)</span>
                 <div className={styles.skills}>
