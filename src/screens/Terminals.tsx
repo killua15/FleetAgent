@@ -851,6 +851,7 @@ export function Terminals() {
                       >
                         <span className={styles.agentChipDot} style={{ background: t.agent.color }} />
                         {t.agent.name}
+                        {t.agent.card && <span className={styles.agentChipMode}>{t.agent.card.key}</span>}
                         <span className={styles.agentChipAccount}>· {t.accountName}</span>
                         {t.agent.readOnly && <span className={styles.agentChipMode}>plan</span>}
                       </span>

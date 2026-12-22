@@ -10,6 +10,7 @@ import { providerMeta, type Account } from '../types/account';
 import type { Project } from '../types/session';
 import type { Skill } from '../types/settings';
 import { AgentNotes } from '../components/AgentNotes';
+import { AgentCards } from '../components/AgentCards';
 import { AGENT_COLORS, CHECK_LABEL, type Agent, type AgentInput, type CheckReport } from '../types/agent';
 import { slugify } from '../lib/agentFormat';
 import { AgentsActivityPanel } from '../components/AgentsActivityPanel';
@@ -213,6 +214,7 @@ export function Agents() {
                   </div>
                 );
               })()}
+              <AgentCards agentId={agent.id} />
               <AgentNotes agentId={agent.id} />
             </div>
           ))}

@@ -138,7 +138,7 @@ fn slug(title: &str) -> String {
 /// and a trailing slash. A task title contains at least one of those often
 /// enough that leaving it to git means a failure at worktree-creation time,
 /// several steps after the mistake was made and with a cryptic message.
-fn sanitize_ref(raw: &str) -> String {
+pub(crate) fn sanitize_ref(raw: &str) -> String {
     let mut out = String::new();
     for ch in raw.chars() {
         match ch {
@@ -637,7 +637,7 @@ pub(crate) fn create_in_scope(db: &DbConnection, source_id: &str, scope_id: &str
     }
 }
 
-fn credential_for(db: &DbConnection, source_id: &str) -> Result<String, String> {
+pub(crate) fn credential_for(db: &DbConnection, source_id: &str) -> Result<String, String> {
     let reference: Option<String> = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         conn.query_row("SELECT credential_ref FROM task_sources WHERE id = ?1", params![source_id], |row| row.get(0))

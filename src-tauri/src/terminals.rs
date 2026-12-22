@@ -1193,6 +1193,21 @@ pub(crate) fn open_terminal_blocking<R: Runtime>(
 
 /// `open_terminal_blocking` for an agent: its account, its flags, its chip.
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn open_agent_terminal_with<R: Runtime>(
+    app: AppHandle<R>,
+    target: TerminalTarget,
+    launch: crate::agents::AgentLaunch,
+    init: InitCommand,
+    session_uuid: Option<String>,
+    prompt: Option<String>,
+    cols: u16,
+    rows: u16,
+) -> Result<TerminalInfo, String> {
+    let account_id = launch.account_id()?;
+    open_terminal_with(app, target, Some(account_id), Some(init), session_uuid, prompt, cols, rows, false, Some(launch))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_agent_terminal_blocking<R: Runtime>(
     app: AppHandle<R>,
     target: TerminalTarget,
@@ -1410,6 +1425,7 @@ pub(crate) fn prepare_launch<R: Runtime>(
             terminal_id: id.clone(),
             cwd: std::path::PathBuf::from(&cwd),
             project_id: project_id.clone(),
+            card_id: launch.card.as_ref().map(|c| c.id.clone()),
         };
         if let Some((token, port)) = crate::agents::mcp::grant(app, grant) {
             let base = context.agent_mcp.config.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
@@ -1433,7 +1449,14 @@ pub(crate) fn prepare_launch<R: Runtime>(
         let db = app.state::<DbConnection>();
         let inputs = {
             let conn = db.0.lock().map_err(|e| e.to_string())?;
-            crate::agents::recall::inputs(&conn, &launch.agent.id, project_id.as_deref(), repo)
+            let mut inputs = crate::agents::recall::inputs(&conn, &launch.agent.id, project_id.as_deref(), repo);
+            inputs.card = launch.card.as_ref().and_then(|tag| crate::agents::cards::get(&conn, &tag.id).ok()).map(|card| crate::agents::recall::CardMemory {
+                key: card.key,
+                title: card.title,
+                url: card.url,
+                feature: card.feature,
+            });
+            inputs
         };
         let recall = crate::agents::recall::compose(&inputs, &crate::agents::recall::OutlineReader, Some(&*db as &dyn crate::agents::recall::Store));
         if let Ok(conn) = db.0.lock() {
@@ -1781,6 +1804,15 @@ fn open_terminal_with<R: Runtime>(
     // Mirror the terminal to disk so it can be reopened next launch. Only a
     // registered terminal is persisted, so this can't outlive the shell.
     persist_terminal(&app, &info);
+    // A card's terminal: the card holds it (and its conversation) from now on.
+    if let Some(card) = info.agent.as_ref().and_then(|a| a.card.as_ref()) {
+        if let Some(db) = app.try_state::<DbConnection>() {
+            if let Ok(conn) = db.0.lock() {
+                let session = (info.kind == TargetKind::Session).then_some(info.source_id.as_str());
+                let _ = crate::agents::cards::attach(&conn, &card.id, session, Some(&info.id), info.session_uuid.as_deref());
+            }
+        }
+    }
 
     log::info!("terminal {id} opened in {cwd}");
 
@@ -1815,11 +1847,12 @@ fn kind_from_name(name: &str) -> Option<TargetKind> {
 /// The agent a persisted terminal ran, ready to launch again. `None` when it
 /// ran none — or when its profile was deleted since, in which case the panel
 /// comes back as a plain account terminal rather than not at all.
-fn persisted_agent<R: Runtime>(app: &AppHandle<R>, agent_id: Option<&str>, read_only: bool) -> Option<crate::agents::AgentLaunch> {
+fn persisted_agent<R: Runtime>(app: &AppHandle<R>, agent_id: Option<&str>, read_only: bool, card_id: Option<&str>) -> Option<crate::agents::AgentLaunch> {
     let id = agent_id?;
     let db = app.try_state::<DbConnection>()?;
     let conn = db.0.lock().ok()?;
-    crate::agents::get(&conn, id).ok().map(|agent| crate::agents::AgentLaunch { agent, read_only })
+    let card = card_id.and_then(|c| crate::agents::cards::get(&conn, c).ok()).map(|c| crate::agents::CardTag { id: c.id, key: c.key });
+    crate::agents::get(&conn, id).ok().map(|agent| crate::agents::AgentLaunch { agent, read_only, card })
 }
 
 /// Records an open terminal in `open_terminals` so a restart can reopen it.
@@ -1831,10 +1864,11 @@ fn persist_terminal<R: Runtime>(app: &AppHandle<R>, info: &TerminalInfo) {
     let kind = kind_name(info.kind);
     let agent_id = info.agent.as_ref().map(|a| a.id.clone());
     let read_only = info.agent.as_ref().is_some_and(|a| a.read_only);
+    let card_id = info.agent.as_ref().and_then(|a| a.card.as_ref()).map(|c| c.id.clone());
     if let Err(e) = conn.execute(
-        "INSERT OR REPLACE INTO open_terminals (id, target_kind, source_id, account_id, session_uuid, display_name, minimized, auto_continue, agent_id, read_only, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        rusqlite::params![info.id, kind, info.source_id, info.account_id, info.session_uuid, info.display_name, info.minimized, info.auto_continue, agent_id, read_only, chrono::Utc::now().to_rfc3339()],
+        "INSERT OR REPLACE INTO open_terminals (id, target_kind, source_id, account_id, session_uuid, display_name, minimized, auto_continue, agent_id, read_only, card_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        rusqlite::params![info.id, kind, info.source_id, info.account_id, info.session_uuid, info.display_name, info.minimized, info.auto_continue, agent_id, read_only, card_id, chrono::Utc::now().to_rfc3339()],
     ) {
         log::warn!("persist_terminal: {e}");
     }
@@ -2065,6 +2099,8 @@ pub fn close_terminal<R: Runtime>(app: AppHandle<R>, id: String) -> Result<(), S
     // NOT come back next launch. (`kill_all` on app exit deliberately skips
     // this, which is exactly what distinguishes "forget" from "remember".)
     forget_terminal(&app, &id);
+    // A card lets go of its terminal and its slot: the next queued one starts.
+    crate::agents::board::terminal_closed(&app, &id);
     if let Ok(root) = crate::app_data::root(&app) {
         crate::auto_continue::forget_terminal(&root, &id);
         let _ = std::fs::remove_file(crate::auto_continue::terminals_dir(&root).join(format!("{id}.mcp.json")));
@@ -2119,6 +2155,7 @@ struct PersistedTerminal {
     auto_continue: bool,
     agent_id: Option<String>,
     read_only: bool,
+    card_id: Option<String>,
 }
 
 /// Reopens the terminals that were open when Hangar last closed — the first
@@ -2153,7 +2190,7 @@ fn restore_terminals_blocking<R: Runtime>(app: AppHandle<R>, cols: u16, rows: u1
         let db = app.state::<DbConnection>();
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
-            .prepare("SELECT target_kind, source_id, account_id, session_uuid, display_name, minimized, auto_continue, agent_id, read_only FROM open_terminals ORDER BY created_at ASC")
+            .prepare("SELECT target_kind, source_id, account_id, session_uuid, display_name, minimized, auto_continue, agent_id, read_only, card_id FROM open_terminals ORDER BY created_at ASC")
             .map_err(|e| e.to_string())?;
         let collected: Vec<PersistedTerminal> = stmt
             .query_map([], |r| {
@@ -2167,6 +2204,7 @@ fn restore_terminals_blocking<R: Runtime>(app: AppHandle<R>, cols: u16, rows: u1
                     auto_continue: r.get::<_, i64>(6)? != 0,
                     agent_id: r.get(7)?,
                     read_only: r.get::<_, i64>(8)? != 0,
+                    card_id: r.get(9)?,
                 })
             })
             .map_err(|e| e.to_string())?
@@ -2184,7 +2222,7 @@ fn restore_terminals_blocking<R: Runtime>(app: AppHandle<R>, cols: u16, rows: u1
         // An agent comes back as itself, on the account it ran on: if the
         // profile now names another account, it reopens as a plain account
         // terminal so the conversation isn't lost.
-        let agent = persisted_agent(&app, row.agent_id.as_deref(), row.read_only).filter(|launch| launch.agent.account_id == row.account_id);
+        let agent = persisted_agent(&app, row.agent_id.as_deref(), row.read_only, row.card_id.as_deref()).filter(|launch| launch.agent.account_id == row.account_id);
         // The choice comes back with the panel: a restart is exactly when Claude
         // Code's own wait is lost, so this is when it matters most.
         match open_terminal_with(app.clone(), target, row.account_id.clone(), init, session_uuid, None, cols, rows, row.auto_continue, agent) {
@@ -2847,9 +2885,10 @@ fn relaunch_terminal<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<Termina
         auto_continue: old.auto_continue,
         agent_id: old.agent.as_ref().map(|a| a.id.clone()),
         read_only: old.agent.as_ref().is_some_and(|a| a.read_only),
+        card_id: old.agent.as_ref().and_then(|a| a.card.as_ref()).map(|c| c.id.clone()),
     };
     let (init, session_uuid) = decide_restore_init(app, &row);
-    let agent = persisted_agent(app, row.agent_id.as_deref(), row.read_only).filter(|launch| launch.agent.account_id == row.account_id);
+    let agent = persisted_agent(app, row.agent_id.as_deref(), row.read_only, row.card_id.as_deref()).filter(|launch| launch.agent.account_id == row.account_id);
     let target = TerminalTarget { kind: old.kind, id: old.source_id.clone() };
     // Open before closing, like an account switch: if the new one can't start,
     // the user keeps the one they had.
@@ -5316,7 +5355,7 @@ mod tests {
     fn restore_starts_a_plain_shell_when_there_was_no_account() {
         let app = tauri::test::mock_app();
         app.manage(crate::db::DbConnection(Mutex::new(seed())));
-        let row = PersistedTerminal { target_kind: "project".into(), source_id: "proj1".into(), account_id: None, session_uuid: None, display_name: None, minimized: false, auto_continue: false, agent_id: None, read_only: false };
+        let row = PersistedTerminal { target_kind: "project".into(), source_id: "proj1".into(), account_id: None, session_uuid: None, display_name: None, minimized: false, auto_continue: false, agent_id: None, read_only: false, card_id: None };
         assert_eq!(decide_restore_init(app.handle(), &row), (None, None));
     }
 
@@ -5340,11 +5379,11 @@ mod tests {
         let handle = app.handle();
 
         // Transcript present → resume that exact session.
-        let with = PersistedTerminal { target_kind: "project".into(), source_id: "proj1".into(), account_id: Some("accR".into()), session_uuid: Some(uuid.into()), display_name: None , minimized: false, auto_continue: false, agent_id: None, read_only: false };
+        let with = PersistedTerminal { target_kind: "project".into(), source_id: "proj1".into(), account_id: Some("accR".into()), session_uuid: Some(uuid.into()), display_name: None , minimized: false, auto_continue: false, agent_id: None, read_only: false, card_id: None };
         assert_eq!(decide_restore_init(handle, &with), (Some(InitCommand::Resume), Some(uuid.to_string())));
 
         // Same account, a session id with no transcript on disk → fresh start.
-        let without = PersistedTerminal { target_kind: "project".into(), source_id: "proj1".into(), account_id: Some("accR".into()), session_uuid: Some("no-such-uuid".into()), display_name: None , minimized: false, auto_continue: false, agent_id: None, read_only: false };
+        let without = PersistedTerminal { target_kind: "project".into(), source_id: "proj1".into(), account_id: Some("accR".into()), session_uuid: Some("no-such-uuid".into()), display_name: None , minimized: false, auto_continue: false, agent_id: None, read_only: false, card_id: None };
         assert_eq!(decide_restore_init(handle, &without), (Some(InitCommand::Start), None));
 
         let _ = std::fs::remove_dir_all(&cfg);

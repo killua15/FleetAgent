@@ -397,6 +397,77 @@ pub struct Inputs {
     pub roles: Vec<RoleEntry>,
     pub sources: Vec<Source>,
     pub notes: Vec<Note>,
+    /// The board card the agent works (spec 4): layer 5.
+    pub card: Option<CardMemory>,
+}
+
+/// What the memory needs of a card: its task and the feature it belongs to.
+#[derive(Debug, Clone, Default)]
+pub struct CardMemory {
+    pub key: String,
+    pub title: String,
+    pub url: String,
+    pub feature: Option<super::cards::FeatureLink>,
+}
+
+/// An entry narrowed to one feature: `Features/FT-*/CONTEXT` becomes
+/// `Features/FT-0003 Routes/CONTEXT` when the feature came from the pattern
+/// `Features/FT-*` of the same source.
+pub fn narrow(entry: &RoleEntry, feature: &super::cards::FeatureLink) -> RoleEntry {
+    if entry.source_id != feature.source_id || entry.kind != "pattern" && entry.kind != "path" {
+        return entry.clone();
+    }
+    let value = if entry.value == feature.pattern {
+        feature.path.clone()
+    } else if let Some(rest) = entry.value.strip_prefix(&format!("{}/", feature.pattern)) {
+        format!("{}/{rest}", feature.path)
+    } else {
+        return entry.clone();
+    };
+    RoleEntry { value, ..entry.clone() }
+}
+
+/// The section of a markdown document about one task: the heading that names
+/// its key (or, failing that, its title), down to the next heading of the
+/// same level or higher. Capped.
+pub fn task_block(markdown: &str, key: &str, title: &str) -> Option<String> {
+    const CAP: usize = 8_000;
+    let lines: Vec<&str> = markdown.lines().collect();
+    let level = |l: &str| l.trim_start().chars().take_while(|c| *c == '#').count();
+    let names = |l: &str, needle: &str| !needle.trim().is_empty() && l.to_lowercase().contains(&needle.trim().to_lowercase());
+    let short_title: String = title.chars().take(40).collect();
+    let start = [key, title, short_title.as_str()]
+        .iter()
+        .find_map(|needle| lines.iter().position(|l| level(l) > 0 && names(l, needle)))?;
+    let lvl = level(lines[start]);
+    let end = lines.iter().enumerate().skip(start + 1).find(|(_, l)| (1..=lvl).contains(&level(l))).map(|(i, _)| i).unwrap_or(lines.len());
+    let block = lines[start..end].join("\n");
+    Some(if block.chars().count() > CAP { format!("{}…", block.chars().take(CAP).collect::<String>()) } else { block })
+}
+
+/// The features a card can belong to, from the "feature context" role.
+pub fn feature_options(entries: &[RoleEntry], repo: Option<&Path>, sources: &[Source], reader: &dyn Reader) -> Vec<super::cards::FeatureLink> {
+    let mut out = Vec::new();
+    for entry in entries.iter().filter(|e| e.role == "feature_context") {
+        match (&entry.source_id, entry.kind.as_str()) {
+            (Some(sid), "pattern" | "collection") => {
+                let Some(source) = sources.iter().find(|s| &s.id == sid && s.kind == "outline") else { continue };
+                let Ok(tree) = reader.outline_tree(source) else { continue };
+                let pattern = if entry.kind == "collection" { format!("{}/*", entry.value.trim_end_matches('/')) } else { entry.value.clone() };
+                for d in tree.into_iter().filter(|d| glob_match(&pattern, &d.path)) {
+                    out.push(super::cards::FeatureLink { source_id: Some(sid.clone()), pattern: pattern.clone(), path: d.path, title: d.title });
+                }
+            }
+            (None, "path") if is_glob(&entry.value) => {
+                let Some(repo) = repo else { continue };
+                for path in repo_glob(repo, &entry.value).into_iter().filter(|p| is_text_doc(p)) {
+                    out.push(super::cards::FeatureLink { source_id: None, pattern: entry.value.clone(), path: path.clone(), title: path });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 const PREAMBLE: &str = "# Your memory
@@ -408,6 +479,13 @@ The team's documentation below is the source of truth. It wins over your notes a
 pub fn compose(inputs: &Inputs, reader: &dyn Reader, conn: Option<&dyn Store>) -> Recall {
     let pid = inputs.project_id.as_deref().unwrap_or("global");
     let repo = inputs.repo.as_deref();
+    // With a card's feature, the patterns of that feature's source point at
+    // that feature only.
+    let narrowed: Vec<RoleEntry> = match inputs.card.as_ref().and_then(|c| c.feature.as_ref()) {
+        Some(feature) => inputs.roles.iter().map(|e| narrow(e, feature)).collect(),
+        None => inputs.roles.clone(),
+    };
+    let roles = &narrowed;
     let mut out = Recall::default();
     let mut sections: Vec<String> = Vec::new();
     let mut used = 0usize;
@@ -421,7 +499,7 @@ pub fn compose(inputs: &Inputs, reader: &dyn Reader, conn: Option<&dyn Store>) -
         }
     }
     for role in WHOLE_ROLES {
-        for entry in inputs.roles.iter().filter(|e| &e.role == role) {
+        for entry in roles.iter().filter(|e| &e.role == role) {
             for doc in resolve(entry, repo, &inputs.sources, reader) {
                 whole.push((role, doc));
             }
@@ -463,9 +541,11 @@ pub fn compose(inputs: &Inputs, reader: &dyn Reader, conn: Option<&dyn Store>) -
         }
         sections.push(s);
     }
+    if let Some(card) = &inputs.card {
+        sections.push(task_section(card, roles, repo, &inputs.sources, reader, conn, pid));
+    }
     for role in INDEX_ROLES {
-        let lines: Vec<String> = inputs
-            .roles
+        let lines: Vec<String> = roles
             .iter()
             .filter(|e| &e.role == role)
             .flat_map(|e| resolve(e, repo, &inputs.sources, reader))
@@ -489,6 +569,34 @@ pub fn compose(inputs: &Inputs, reader: &dyn Reader, conn: Option<&dyn Store>) -
     out.chars = used;
     out.text = format!("{PREAMBLE}\n\n{}", sections.join("\n\n"));
     out
+}
+
+/// Layer 5: the card's task, its block in the tasks document, its feature.
+fn task_section(card: &CardMemory, roles: &[RoleEntry], repo: Option<&Path>, sources: &[Source], reader: &dyn Reader, conn: Option<&dyn Store>, pid: &str) -> String {
+    let mut s = format!(
+        "## Your task\n\n{} — {}\n{}\nThe brief is in `.hangar/task-{}.md` in your worktree.",
+        card.key,
+        card.title,
+        card.url,
+        crate::task_sources::sanitize_ref(&card.key)
+    );
+    if let Some(f) = &card.feature {
+        s.push_str(&format!("\nIt belongs to the feature «{}».", f.title));
+    }
+    for entry in roles.iter().filter(|e| e.role == "tasks") {
+        for doc in resolve(entry, repo, sources, reader) {
+            if let DocRef::Pointer { .. } = doc {
+                continue;
+            }
+            if let Ok(got) = read(conn, pid, &doc, repo, sources, reader, false) {
+                if let Some(block) = task_block(&got.body, &card.key, &card.title) {
+                    s.push_str(&format!("\n\nIts block in «{}» ({}):\n\n<document>\n{block}\n</document>", got.title, got.place));
+                    return s;
+                }
+            }
+        }
+    }
+    s
 }
 
 fn notes_section(notes: &[Note], project_id: Option<&str>) -> String {
@@ -523,7 +631,7 @@ pub fn record_loads(conn: &Connection, terminal_id: &str, loads: &[Load]) {
 pub fn inputs(conn: &Connection, agent_id: &str, project_id: Option<&str>, repo: Option<PathBuf>) -> Inputs {
     let roles = project_id.and_then(|p| memory::roles(conn, p).ok()).unwrap_or_default();
     let sources = if roles.iter().any(|r| r.source_id.is_some()) { sources(conn) } else { Vec::new() };
-    Inputs { project_id: project_id.map(str::to_string), repo, roles, sources, notes: memory::notes_for(conn, agent_id, project_id).unwrap_or_default() }
+    Inputs { project_id: project_id.map(str::to_string), repo, roles, sources, notes: memory::notes_for(conn, agent_id, project_id).unwrap_or_default(), card: None }
 }
 
 /// Every connected docs source, with its token.
@@ -909,6 +1017,7 @@ mod tests {
             ],
             sources: vec![outline()],
             notes: vec![],
+            card: None,
         };
         let r = compose(&inputs, &fake(), None);
         assert!(r.text.contains("## Team rules"));
@@ -936,6 +1045,7 @@ mod tests {
             roles: vec![entry("team_rules", Some("s1"), "pattern", "Internal/Processes/*")],
             sources: vec![outline()],
             notes: vec![],
+            card: None,
         };
         let r = compose(&inputs, &f2, None);
         assert_eq!(r.over_budget, vec!["Handbook".to_string()]);
@@ -960,7 +1070,7 @@ mod tests {
 
     #[test]
     fn an_empty_project_still_says_how_to_remember() {
-        let r = compose(&Inputs { project_id: None, repo: None, roles: vec![], sources: vec![], notes: vec![] }, &fake(), None);
+        let r = compose(&Inputs { project_id: None, repo: None, roles: vec![], sources: vec![], notes: vec![], card: None }, &fake(), None);
         assert!(r.text.contains("None yet."));
         assert!(r.loads.is_empty());
     }
@@ -969,7 +1079,7 @@ mod tests {
     fn agents_md_counts_when_there_is_no_claude_md() {
         let repo = tmp();
         std::fs::write(repo.as_path().join("AGENTS.md"), "Run make test.").unwrap();
-        let inputs = Inputs { project_id: Some("p1".into()), repo: Some(repo.as_path().into()), roles: vec![], sources: vec![], notes: vec![] };
+        let inputs = Inputs { project_id: Some("p1".into()), repo: Some(repo.as_path().into()), roles: vec![], sources: vec![], notes: vec![], card: None };
         assert!(compose(&inputs, &fake(), None).text.contains("Run make test."));
         std::fs::write(repo.as_path().join("CLAUDE.md"), "x").unwrap();
         assert!(!compose(&inputs, &fake(), None).text.contains("Run make test."), "Claude Code reads CLAUDE.md itself");
@@ -1018,6 +1128,32 @@ mod tests {
         assert!(has("tasks", "Features/FT-*/TASKS"));
         assert!(has("open_decisions", "Features/FT-*/REVIEW"));
         assert_eq!(got.iter().filter(|e| e.role == "vocabulary").count(), 1, "one entry for every feature's CONTEXT");
+    }
+
+    #[test]
+    fn a_card_narrows_to_its_feature_and_brings_its_block() {
+        let mut f = fake();
+        f.tree.push(tree("Features/FT-0002 Maps/CONTEXT", "c2"));
+        f.tree.push(tree("Features/FT-0001 Routes/TASKS", "t1"));
+        f.docs.borrow_mut().push(("c2".into(), doc("CONTEXT", "Say «map».", "1")));
+        f.docs.borrow_mut().push(("t1".into(), doc("TASKS", "# Tasks\n## T6 Model\nfirst\n## T7 CU-9 Routes API\nDepende de: T6\n### Notes\nx\n## T8 UI\nlast", "4")));
+        let feature = crate::agents::cards::FeatureLink { source_id: Some("s1".into()), pattern: "Features/FT-*".into(), path: "Features/FT-0001 Routes".into(), title: "FT-0001 Routes".into() };
+        let inputs = Inputs {
+            project_id: Some("p1".into()),
+            repo: None,
+            roles: vec![entry("vocabulary", Some("s1"), "pattern", "Features/FT-*/CONTEXT"), entry("tasks", Some("s1"), "pattern", "Features/FT-*/TASKS")],
+            sources: vec![outline()],
+            notes: vec![],
+            card: Some(CardMemory { key: "CU-9".into(), title: "Routes API".into(), url: "https://x/t/9".into(), feature: Some(feature.clone()) }),
+        };
+        let r = compose(&inputs, &f, None);
+        assert!(r.text.contains("Say «route», never «path»."));
+        assert!(!r.text.contains("Say «map»."), "another feature's vocabulary stays out");
+        assert!(r.text.contains("## Your task\n\nCU-9 — Routes API"));
+        assert!(r.text.contains("Depende de: T6") && r.text.contains("### Notes") && !r.text.contains("T8 UI"), "{}", r.text);
+        let options = feature_options(&[entry("feature_context", Some("s1"), "pattern", "Features/FT-*")], None, &[outline()], &f);
+        assert_eq!(options.len(), 2);
+        assert_eq!(narrow(&entry("vocabulary", None, "path", "Features/FT-*/CONTEXT"), &feature).value, "Features/FT-*/CONTEXT", "another source isn't narrowed");
     }
 
     #[test]

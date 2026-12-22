@@ -398,6 +398,12 @@ const MIGRATIONS: &[Migration] = &[
         run: agent_memory_tables,
         transactional: true,
     },
+    Migration {
+        version: 53,
+        name: "agent_cards",
+        run: agent_cards_tables,
+        transactional: true,
+    },
 ];
 
 /// Whether `table` already has a column named `column`.
@@ -1339,6 +1345,62 @@ CREATE TABLE IF NOT EXISTS memory_loads (
   told_at     TEXT,
   PRIMARY KEY (terminal_id, reference)
 );";
+
+/// Board cards an agent works (`crate::agents::cards`, spec 4), what moved
+/// their task, and which real status plays each of the four roles.
+pub(crate) const AGENT_CARDS_DDL: &str = "
+CREATE TABLE IF NOT EXISTS agent_cards (
+  id              TEXT PRIMARY KEY,
+  agent_id        TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  project_id      TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  source_id       TEXT NOT NULL,
+  source_kind     TEXT NOT NULL,
+  external_id     TEXT NOT NULL,
+  key             TEXT NOT NULL,
+  title           TEXT NOT NULL,
+  url             TEXT NOT NULL DEFAULT '',
+  task_json       TEXT NOT NULL,
+  notes           TEXT,
+  branch          TEXT NOT NULL,
+  create_branch   INTEGER NOT NULL DEFAULT 1,
+  base_branch     TEXT,
+  feature_json    TEXT,
+  session_id      TEXT,
+  terminal_id     TEXT,
+  conversation_id TEXT,
+  state           TEXT NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'planning', 'working', 'paused', 'review', 'done')),
+  last_status     TEXT,
+  queued_at       TEXT NOT NULL,
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL,
+  UNIQUE (agent_id, source_id, external_id)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_cards_agent ON agent_cards(agent_id, state);
+CREATE TABLE IF NOT EXISTS card_events (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  card_id    TEXT NOT NULL REFERENCES agent_cards(id) ON DELETE CASCADE,
+  by_whom    TEXT NOT NULL CHECK (by_whom IN ('agent', 'hangar', 'outside', 'user')),
+  from_state TEXT,
+  to_state   TEXT,
+  status     TEXT,
+  note       TEXT NOT NULL DEFAULT '',
+  at         TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task_roles (
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  source_id  TEXT NOT NULL,
+  role       TEXT NOT NULL CHECK (role IN ('todo', 'in_progress', 'paused', 'in_review')),
+  status     TEXT NOT NULL,
+  PRIMARY KEY (project_id, source_id, role)
+);";
+
+fn agent_cards_tables(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(AGENT_CARDS_DDL).map_err(|e| format!("could not create the agent card tables: {e}"))?;
+    if !has_column(conn, "open_terminals", "card_id")? {
+        conn.execute_batch("ALTER TABLE open_terminals ADD COLUMN card_id TEXT;").map_err(|e| format!("could not add open_terminals.card_id: {e}"))?;
+    }
+    Ok(())
+}
 
 fn agent_memory_tables(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(AGENT_MEMORY_DDL).map_err(|e| format!("could not create the agent memory tables: {e}"))

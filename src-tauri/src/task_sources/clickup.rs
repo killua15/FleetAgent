@@ -54,6 +54,57 @@ fn get(url: &str, token: &str) -> Result<serde_json::Value, String> {
     serde_json::from_str(&body).map_err(|e| format!("could not read ClickUp's answer: {e}"))
 }
 
+/// ClickUp's API root, for the calls an agent card makes (`agents::cards`),
+/// which take it as a parameter so their tests run against a stand-in.
+pub const API_ROOT: &str = API;
+
+/// The statuses of one list, in board order.
+pub fn list_statuses(api: &str, token: &str, list_id: &str) -> Result<Vec<String>, String> {
+    let body = get(&format!("{api}/list/{list_id}"), token)?;
+    Ok(body
+        .get("statuses")
+        .and_then(|s| s.as_array())
+        .map(|list| list.iter().filter_map(|s| s.get("status").and_then(|v| v.as_str()).map(str::to_string)).collect())
+        .unwrap_or_default())
+}
+
+/// What an agent card needs to know about its task before moving it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskState {
+    pub status: String,
+    pub subtasks: usize,
+    pub parent: Option<String>,
+}
+
+pub fn parse_task_state(body: &serde_json::Value) -> Result<TaskState, String> {
+    let status = body.pointer("/status/status").and_then(|v| v.as_str()).ok_or("ClickUp answered without the task's status")?.to_string();
+    let subtasks = body.get("subtasks").and_then(|s| s.as_array()).map(|a| a.len()).unwrap_or(0);
+    let parent = body.get("parent").and_then(value_as_id).filter(|p| !p.is_empty());
+    Ok(TaskState { status, subtasks, parent })
+}
+
+/// A task's status, subtasks and parent, read fresh.
+pub fn task_state(api: &str, token: &str, task_id: &str) -> Result<TaskState, String> {
+    parse_task_state(&get(&format!("{api}/task/{task_id}?include_subtasks=true"), token)?)
+}
+
+/// Sets a task's status: the only thing an agent card ever writes to ClickUp,
+/// and only through `task_status`'s checks.
+pub fn set_status(api: &str, token: &str, task_id: &str, status: &str) -> Result<(), String> {
+    let client = reqwest::blocking::Client::builder().timeout(TIMEOUT).build().map_err(|e| format!("could not start an HTTP client: {e}"))?;
+    let response = client
+        .put(format!("{api}/task/{task_id}"))
+        .header("Authorization", token)
+        .json(&serde_json::json!({ "status": status }))
+        .send()
+        .map_err(|e| format!("request to ClickUp failed: {e}"))?;
+    let code = response.status();
+    if !code.is_success() {
+        return Err(format!("ClickUp answered {} when moving the task: {}", code.as_u16(), response.text().unwrap_or_default().trim()));
+    }
+    Ok(())
+}
+
 /// Creates a task in one list, assigned to whoever owns the token, and
 /// returns its id and url. The description is markdown.
 pub fn create_task(list_id: &str, token: &str, user_id: Option<i64>, name: &str, description: &str) -> Result<(String, String), String> {

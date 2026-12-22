@@ -125,3 +125,14 @@
   white-space: pre-wrap;
   color: var(--txt);
 }
+
+.statusRow {
+  display: grid;
+  grid-template-columns: 110px 220px 1fr;
+  gap: 8px;
+  align-items: center;
+}
+
+.statusName {
+  font: 500 12px var(--font-ui);
+}

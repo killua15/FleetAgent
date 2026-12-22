@@ -71,6 +71,8 @@ export interface AgentBadge {
   name: string;
   color: string;
   readOnly: boolean;
+  /** The board card it works (spec 4): its id and the task key. */
+  card?: { id: string; key: string } | null;
 }
 
 export const PLACE_LABEL: Record<PlaceKind, string> = {

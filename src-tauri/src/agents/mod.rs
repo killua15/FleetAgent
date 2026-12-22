@@ -13,6 +13,8 @@
 //! the appended file survives with or without it.
 
 pub mod activity;
+pub mod board;
+pub mod cards;
 pub mod check;
 pub mod cli;
 pub mod commands;
@@ -231,6 +233,16 @@ pub struct AgentLaunch {
     /// Plan mode: the agent reads and proposes, and edits nothing. The default
     /// whenever the caller doesn't say otherwise.
     pub read_only: bool,
+    /// The board card it works (`cards`), when opened from one.
+    pub card: Option<CardTag>,
+}
+
+/// The card a terminal works: its id, and the task key the chip shows.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CardTag {
+    pub id: String,
+    pub key: String,
 }
 
 /// What every agent is told about the walls it runs in (spec 1).
@@ -241,6 +253,17 @@ pub const AGENT_RULES: &str = "Your shell commands run in a sandbox: they reach 
 - Nothing lets you merge or approve: people review and merge.
 ";
 
+/// What an agent working a board card is told on top (spec 4).
+pub const CARD_RULES: &str = "## Your card
+
+You were given a task from the project's board. Its brief is in `.hangar/task-<key>.md` in your worktree.
+
+- Start with a plan and wait for the user's yes.
+- Move your task with `task_status`: `in_progress` when you start editing, `paused` when you're stuck or waiting for an answer from the user, `in_progress` again when you resume. When you open the merge request with `open_merge_request`, Hangar moves it to in review for you.
+- Only your own task moves, and only along those steps. Never touch another task, its parent, or anything else in the tracker.
+- If Hangar tells you your task was moved outside Hangar and isn't in progress, stop working on it.
+";
+
 /// The chip a terminal carries: enough to draw it and to find the profile.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -249,11 +272,12 @@ pub struct AgentBadge {
     pub name: String,
     pub color: String,
     pub read_only: bool,
+    pub card: Option<CardTag>,
 }
 
 impl AgentLaunch {
     pub fn badge(&self) -> AgentBadge {
-        AgentBadge { id: self.agent.id.clone(), name: self.agent.name.clone(), color: self.agent.color.clone(), read_only: self.read_only }
+        AgentBadge { id: self.agent.id.clone(), name: self.agent.name.clone(), color: self.agent.color.clone(), read_only: self.read_only, card: self.card.clone() }
     }
 
     /// The account it runs under, or why it can't open.
@@ -288,6 +312,9 @@ impl AgentLaunch {
         let role = self.agent.role_prompt.trim();
         if !role.is_empty() {
             text.push_str(&format!("\n## Your role\n\nYou are the user's agent \"{}\". {role}\n", self.agent.name));
+        }
+        if self.card.is_some() {
+            text.push_str(&format!("\n{CARD_RULES}"));
         }
         Some(text)
     }
@@ -363,7 +390,7 @@ mod tests {
     fn launch_flags_and_role() {
         let conn = conn();
         let agent = save(&conn, input("dev-tms")).unwrap();
-        let launch = AgentLaunch { agent, read_only: true };
+        let launch = AgentLaunch { agent, read_only: true, card: None };
         assert_eq!(launch.cli_args("tms-server"), vec!["--model", "opus", "--name", "Dev TMS · tms-server", "--strict-mcp-config"]);
         let section = launch.role_section().unwrap();
         assert!(section.contains("Implement tasks.") && section.contains("git_push"));

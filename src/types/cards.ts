@@ -1,0 +1,76 @@
+/** Board cards an agent works (spec 4). Matches `agents::cards` and `agents::board`. */
+import type { BoardTask } from './task';
+
+export type CardState = 'queued' | 'planning' | 'working' | 'paused' | 'review' | 'done';
+
+export interface FeatureLink {
+  sourceId: string | null;
+  pattern: string;
+  path: string;
+  title: string;
+}
+
+export interface AgentCard {
+  id: string;
+  agentId: string;
+  projectId: string;
+  sourceId: string;
+  sourceKind: string;
+  externalId: string;
+  key: string;
+  title: string;
+  url: string;
+  notes: string | null;
+  branch: string;
+  createBranch: boolean;
+  baseBranch: string | null;
+  feature: FeatureLink | null;
+  sessionId: string | null;
+  terminalId: string | null;
+  conversationId: string | null;
+  state: CardState;
+  lastStatus: string | null;
+  queuedAt: string;
+  queuePosition: number | null;
+}
+
+export interface NewCard {
+  task: BoardTask;
+  branch: string;
+  create: boolean;
+  baseBranch: string | null;
+  notes: string | null;
+  feature: FeatureLink | null;
+}
+
+export interface RoleMap {
+  todo: string | null;
+  inProgress: string | null;
+  paused: string | null;
+  inReview: string | null;
+}
+
+export interface SourceRoles {
+  sourceId: string;
+  label: string;
+  kind: string;
+  statuses: string[];
+  map: RoleMap;
+  note: string | null;
+}
+
+export const CARD_STATE_LABEL: Record<CardState, string> = {
+  queued: 'en cola',
+  planning: 'planificando',
+  working: 'en marcha',
+  paused: 'en pausa',
+  review: 'en revisión',
+  done: 'terminada',
+};
+
+export const STATUS_ROLES: { key: keyof RoleMap; label: string; hint: string }[] = [
+  { key: 'todo', label: 'Por hacer', hint: 'de donde coge la tarea' },
+  { key: 'inProgress', label: 'En marcha', hint: 'mientras la trabaja' },
+  { key: 'paused', label: 'Pausa', hint: 'atascado o esperando tu respuesta' },
+  { key: 'inReview', label: 'En revisión', hint: 'con la MR abierta (lo mueve Hangar)' },
+];

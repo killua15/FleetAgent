@@ -325,6 +325,7 @@ pub async fn preview_memory<R: Runtime>(app: AppHandle<R>, project_id: String, e
                 roles: entries,
                 sources: super::recall::sources(&conn),
                 notes: Vec::new(),
+                card: None,
             }
         };
         let recall = super::recall::compose(&inputs, &super::recall::OutlineReader, Some(&*db as &dyn super::recall::Store));

@@ -385,6 +385,8 @@ CREATE TABLE IF NOT EXISTS open_terminals (
   -- The agent this terminal runs (`crate::agents`), and whether in plan mode.
   agent_id     TEXT,
   read_only    INTEGER NOT NULL DEFAULT 0,
+  -- The board card it works (`crate::agents::cards`), so a restore keeps it.
+  card_id      TEXT,
   created_at   TEXT NOT NULL
 );
 

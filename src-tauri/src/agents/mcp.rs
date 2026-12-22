@@ -50,6 +50,9 @@ pub struct Grant {
     pub terminal_id: String,
     pub cwd: PathBuf,
     pub project_id: Option<String>,
+    /// The board card the terminal works (`super::cards`): `task_status` and
+    /// the move to "in review" act on its task only.
+    pub card_id: Option<String>,
 }
 
 /// The running server: its port and the live tokens.
@@ -233,6 +236,21 @@ pub fn tools() -> Value {
     ])
 }
 
+/// `task_status`, listed only for a terminal that works a board card.
+pub fn task_status_tool() -> Value {
+    json!({
+        "name": "task_status",
+        "description": "Move the task of your board card in the project's tracker. Only these steps: to do → in_progress (when you start editing), in_progress → paused (stuck, or waiting for the user), in_review → paused, paused → in_progress. Hangar moves it to in review itself when you open the merge request. Refused for any other task, a parent task, or a task someone moved outside Hangar.",
+        "inputSchema": {
+            "type": "object",
+            "properties": { "status": { "type": "string", "enum": ["in_progress", "paused", "in_review"] } },
+            "required": ["status"],
+            "additionalProperties": false
+        },
+        "annotations": { "title": "Move your task", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true }
+    })
+}
+
 /// One JSON-RPC message → its answer, or `None` for a notification. `tools`
 /// is what this caller may see; the work is `call`, which returns the tool's
 /// `result` or an error text — so the protocol is tested without git or a
@@ -358,6 +376,9 @@ fn serve_connection<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) -> Re
     let docs = docs_for(app, &server, &grant, wants_list);
     let mut tools = tools();
     if let Some(list) = tools.as_array_mut() {
+        if grant.card_id.is_some() {
+            list.push(task_status_tool());
+        }
         list.extend(docs.iter().map(|d| d.def.clone()));
     }
     let mut call = |name: &str, args: &Value| match docs.iter().find(|d| d.exposed == name) {
@@ -502,7 +523,12 @@ fn call_tool<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &str, args: &V
             let body = arg(args, "body").map(str::to_string).or_else(|| template(cwd)).unwrap_or_default();
             let body = format!("{}\n\n---\n_Opened by the Hangar agent «{}»._", body.trim_end(), grant.agent_name);
             let created = crate::forges::create_change_request(&repo, cwd, &crate::forges::NewChangeRequest { title, body: &body, base: &base, head: &head })?;
-            Ok(format!("Opened #{} ({head} → {base}): {}\nYou can't merge or approve it: people review it.", created.number, created.url))
+            let mut text = format!("Opened #{} ({head} → {base}): {}\nYou can't merge or approve it: people review it.", created.number, created.url);
+            // The card's task goes to in review with it (`super::board`).
+            if let Some(moved) = super::board::merge_request_opened(app, grant.card_id.as_deref(), &head) {
+                text.push_str(&format!("\n{moved}"));
+            }
+            Ok(text)
         }
         "remember" => {
             let text = arg(args, "text").ok_or("say what to remember")?;
@@ -541,6 +567,10 @@ fn call_tool<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &str, args: &V
                 crate::notifications::Target::new("decision", decision.id.clone()),
             );
             Ok("Proposed: the user sees it in Hangar's notifications and decides. Nothing was written to the documentation; don't treat it as decided until it's there.".to_string())
+        }
+        "task_status" => {
+            let status = arg(args, "status").ok_or("which status? in_progress, paused or in_review")?;
+            super::board::task_status(app, grant.card_id.as_deref(), status)
         }
         "memory_status" => {
             let changed = memory_changes(app, grant, false)?;
@@ -593,7 +623,8 @@ fn memory_notice<R: Runtime>(app: &AppHandle<R>, server: &HangarMcp, grant: &Gra
     if !due.unwrap_or(false) {
         return String::new();
     }
-    memory_changes(app, grant, true).ok().flatten().unwrap_or_default()
+    let parts: Vec<String> = [super::board::outside_notice(app, grant.card_id.as_deref()), memory_changes(app, grant, true).ok().flatten()].into_iter().flatten().collect();
+    parts.join("\n\n")
 }
 
 /// The `UserPromptSubmit` hook of an agent's settings: asks Hangar whether a

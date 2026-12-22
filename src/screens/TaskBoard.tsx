@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import { invoke } from '../lib/invoke';
 import { AppTopBar } from '../components/AppTopBar';
 import { toastError } from '../components/ErrorOverlay';
@@ -11,6 +12,9 @@ import type { TerminalInfo } from '../types/terminal';
 import { bySource as tasksBySource, containerOptions, filterTasks, statusOptions } from '../lib/taskFilters';
 import { worktreeForTask } from '../lib/tasksPanel';
 import type { TaskWorktree } from '../types/gitPanel';
+import type { Agent } from '../types/agent';
+import { CARD_STATE_LABEL, type AgentCard, type FeatureLink } from '../types/cards';
+import { proposeFeature } from '../lib/cardFeature';
 import styles from './TaskBoard.module.css';
 
 /**
@@ -49,6 +53,36 @@ export function TaskBoard() {
   // Which tasks already have a worktree somewhere — sending one of those goes
   // back into it rather than cutting a second.
   const [worktrees, setWorktrees] = useState<TaskWorktree[]>([]);
+  // Spec 4: instead of an account, an agent — each task becomes its card,
+  // with its sandbox, memory and role, queued by its "in parallel: N".
+  const [agents, setAgents] = useState<Agent[]>([]);
+  const [agentId, setAgentId] = useState('');
+  const [cards, setCards] = useState<AgentCard[]>([]);
+  const [featureOptions, setFeatureOptions] = useState<FeatureLink[]>([]);
+  const [features, setFeatures] = useState<Record<string, FeatureLink | null>>({});
+
+  const loadCards = useCallback(() => {
+    if (!projectId) return setCards([]);
+    invoke<AgentCard[]>('list_agent_cards', { projectId, agentId: null })
+      .then(setCards)
+      .catch(() => setCards([]));
+  }, [projectId]);
+
+  useEffect(() => {
+    loadCards();
+    const off = listen('agent-cards-changed', loadCards);
+    return () => {
+      off.then((f) => f());
+    };
+  }, [loadCards]);
+
+  useEffect(() => {
+    setFeatureOptions([]);
+    if (!projectId || !agentId) return;
+    invoke<FeatureLink[]>('card_feature_options', { projectId })
+      .then(setFeatureOptions)
+      .catch(() => setFeatureOptions([]));
+  }, [projectId, agentId]);
 
   useEffect(() => {
     Promise.all([
@@ -59,6 +93,7 @@ export function TaskBoard() {
         if (found.length === 1) setProjectId(found[0].id);
       }),
       invoke<Account[]>('list_accounts').then(setAccounts),
+      invoke<Agent[]>('list_agents').then(setAgents).catch(() => setAgents([])),
       invoke<TaskWorktree[]>('list_task_worktrees').then(setWorktrees).catch(() => setWorktrees([])),
       invoke<TaskSource[]>('list_task_sources').then((found) => {
         setSources(found);
@@ -122,7 +157,44 @@ export function TaskBoard() {
   const statuses = statusOptions(all, sourceFilter);
   const shown = filterTasks(all, filters);
 
+  const featureFor = (task: BoardTask): FeatureLink | null =>
+    idOf(task) in features ? features[idOf(task)] : proposeFeature(task, featureOptions);
+
+  const cardFor = (task: BoardTask) => cards.find((c) => c.sourceId === task.sourceId && c.externalId === task.externalId);
+
+  const sendToAgent = async () => {
+    if (!agentId || !projectId || chosen.length === 0) return;
+    setOpening(true);
+    try {
+      await invoke<AgentCard[]>('start_agent_cards', {
+        agentId,
+        projectId,
+        cardsIn: chosen.map((task) => ({
+          task,
+          branch: task.suggestedBranch,
+          create: true,
+          baseBranch: null,
+          notes: notes.trim() || null,
+          feature: featureFor(task),
+        })),
+      });
+      setPicked({});
+      loadCards();
+      navigate('terminals');
+    } catch (e) {
+      toastError(String(e));
+    } finally {
+      setOpening(false);
+    }
+  };
+
+  const openCard = (card: AgentCard) =>
+    invoke<TerminalInfo>('open_agent_card', { cardId: card.id, cols: 80, rows: 24 })
+      .then((info) => navigate('terminals', { focusTerminalId: info.id }))
+      .catch((e) => toastError(String(e)));
+
   const send = async () => {
+    if (agentId) return sendToAgent();
     if (!accountId || !projectId || chosen.length === 0) return;
     setOpening(true);
     try {
@@ -251,6 +323,26 @@ export function TaskBoard() {
               {task.container && <span className={styles.container}>{task.container}</span>}
               {task.status && <span className={styles.status}>{task.status}</span>}
               {(() => {
+                const card = cardFor(task);
+                if (!card) return null;
+                const agent = agents.find((a) => a.id === card.agentId);
+                return (
+                  <span
+                    className={styles.card}
+                    style={{ borderColor: agent?.color }}
+                    title={`${agent?.name ?? 'agent'} · ${card.branch}${card.lastStatus ? ` · ${card.lastStatus}` : ''} — click to open its terminal`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openCard(card);
+                    }}
+                  >
+                    <span className={styles.cardDot} style={{ background: agent?.color }} />
+                    {agent?.name ?? 'agent'} · {CARD_STATE_LABEL[card.state]}
+                    {card.queuePosition ? ` ${card.queuePosition}.º` : ''}
+                  </span>
+                );
+              })()}
+              {(() => {
                 const worktree = worktreeForTask(task, worktrees);
                 return worktree ? (
                   <span className={styles.worktree} title={`${worktree.path}${worktree.branch ? ` — on ${worktree.branch}` : ''}`}>
@@ -287,6 +379,28 @@ export function TaskBoard() {
               placeholder="optional — e.g. plan only, don't touch the migrations, open a PR when it's green"
             />
           </label>
+          {agentId && featureOptions.length > 0 && (
+            <div className={styles.features}>
+              <span className={styles.fieldLabel}>feature of each task — its vocabulary and context only</span>
+              {chosen.map((task) => (
+                <label key={idOf(task)} className={styles.featureRow}>
+                  <span className={styles.key}>{task.key}</span>
+                  <select
+                    className={styles.select}
+                    value={featureFor(task)?.path ?? ''}
+                    onChange={(e) => setFeatures((f) => ({ ...f, [idOf(task)]: featureOptions.find((o) => o.path === e.target.value) ?? null }))}
+                  >
+                    <option value="">no feature</option>
+                    {featureOptions.map((o) => (
+                      <option key={o.path} value={o.path}>
+                        {o.title}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ))}
+            </div>
+          )}
           <div className={styles.barRow}>
             <span className={styles.barCount}>
               {chosen.length} task{chosen.length === 1 ? '' : 's'} — {chosen.length === 1 ? 'one worktree' : `${chosen.length} worktrees, one branch each`}
@@ -301,6 +415,17 @@ export function TaskBoard() {
                 </option>
               ))}
             </select>
+            <select className={styles.select} value={agentId} onChange={(e) => setAgentId(e.target.value)} title="Give the tasks to an agent: each becomes its card, in plan mode first">
+              <option value="">no agent</option>
+              {agents
+                .filter((a) => a.accountId)
+                .map((a) => (
+                  <option key={a.id} value={a.id}>
+                    agent · {a.name} (in parallel: {a.maxParallel})
+                  </option>
+                ))}
+            </select>
+            {!agentId && (
             <select className={styles.select} value={accountId} onChange={(e) => setAccountId(e.target.value)}>
               <option value="">account…</option>
               {accounts.map((a) => (
@@ -309,8 +434,9 @@ export function TaskBoard() {
                 </option>
               ))}
             </select>
-            <Button size="sm" disabled={!accountId || !projectId || opening} onClick={send}>
-              {opening ? 'opening…' : 'Send to terminals'}
+            )}
+            <Button size="sm" disabled={!(agentId || accountId) || !projectId || opening} onClick={send}>
+              {opening ? 'opening…' : agentId ? 'Give to the agent' : 'Send to terminals'}
             </Button>
           </div>
         </div>

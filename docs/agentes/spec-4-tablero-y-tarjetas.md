@@ -1,10 +1,56 @@
 # Spec 4 · Tablero y tarjeta → agente
 
-Estado: **propuesta, sin aprobar** · 22-12-2026 · depende de las specs 0, 1 y 3 · plan completo en `agentes-plan.html` (secciones 5, 6 y 8)
+Estado: **implementada 22-12-2026 en la rama `feat/agents`** · falta probarla en la interfaz y mover una tarea real en una lista de prueba · depende de las specs 0, 1 y 3 · plan completo en `agentes-plan.html` (secciones 5, 6 y 8)
 
 Todo es genérico: cualquier proyecto y cualquier gestor de tareas que Hangar ya lea (hoy ClickUp e issues de GitHub). Technomar con ClickUp solo sirve de ejemplo.
 
 Con esta spec se llega al **primer hito real**: un agente coge una tarjeta y termina con la MR abierta.
+
+## Decisiones (22-12-2026)
+
+- **«En revisión» al abrir la MR:** lo hace Hangar, en el mismo paso.
+- **Arranque:** en modo plan; tras tu sí, edita.
+- **Issues de GitHub:** funcionan como tarjetas, pero sin `task_status`.
+- **Hueco de «en paralelo»:** solo lo ocupan las tarjetas planificando o en marcha con terminal abierto.
+
+## Hecho
+
+- **Datos** (migración 53): `agent_cards`, `card_events`, `task_roles`, y `open_terminals.card_id` para que una tarjeta vuelva tras reiniciar o reabrir su terminal. Código en `src-tauri/src/agents/cards.rs` (modelo, cola, transiciones) y `agents/board.rs` (arranque, cola, MCP, comandos).
+- **Tarjetas:**
+  - En Tareas, selector «agent · nombre (in parallel: N)» junto a la cuenta; «Give to the agent» crea una tarjeta por tarea y arranca lo que cabe.
+  - La primera vez abre su worktree en su rama y su sesión en modo plan, con el brief.
+  - Al reabrirla retoma la conversación (`--resume`) fuera del modo plan.
+  - Cada fila del tablero lleva el chip del agente con el estado y su sitio en la cola; al pulsarlo se abre el terminal.
+- **Cola por agente:** como mucho «en paralelo: N» tarjetas planificando o en marcha con terminal abierto. Al pasar una a pausa o a revisión, o al cerrar su terminal, Hangar abre la siguiente. Si una no puede arrancar, queda en pausa con el motivo y no bloquea a las demás.
+- **Estados:** «Ajustes del proyecto › Estados para los agentes» lee los estados (de la lista enlazada y de las tareas del tablero, sin cambiar nada) y asigna los 4 papeles.
+- **`task_status`:** solo aparece en terminales de una tarjeta y solo mueve su tarea. Antes de mover, relee el estado en ClickUp. Rechaza:
+  - una transición que no sea una de las 5;
+  - una tarea padre (con subtareas);
+  - una tarea fuera de los 4 estados (alguien la movió);
+  - un issue de GitHub.
+- **Al abrir la MR** de la rama de la tarjeta, Hangar mueve la tarea a «en revisión» por pasos permitidos (por hacer → en marcha → en revisión) y la tarjeta pasa a «review».
+- **Movimientos a mano:** el hook de la spec 3 también pregunta por la tarea. Si cambió sin Hangar, se lo dice al agente una vez (si ya no está en marcha, que pare) y actualiza la tarjeta.
+- **Memoria (capa 5):**
+  - «Your task» con clave, título, enlace y brief;
+  - el bloque de su tarea, sacado del documento del rol «Tareas»;
+  - la feature enlazada (Hangar la propone por el código `FT-…` o el título, y tú la confirmas al darle la tarea) limita el vocabulario y el contexto a esa feature.
+- **Pantallas:** chip de la tarjeta en Tareas, «TARJETAS» en cada ficha de agente (abrir u olvidar) y la clave de la tarea en el chip del agente en el grid.
+
+**Comprobado:**
+- Tests de las 5 transiciones (y que todo lo demás se rechaza), cola, sesión recordada, movimiento fuera de Hangar, bloque de la tarea, feature y propuesta de feature.
+- Las llamadas HTTP reales de ClickUp contra un servidor simulado: un `GET` de la tarea y un único `PUT /task/{id}` con `{status}` y el token.
+- Con una app de Tauri simulada y un ClickUp simulado con estado:
+  - `task_status` rechaza saltarse un paso y mueve a «em andamento»;
+  - abrir la MR mueve a «verificar»;
+  - un cambio a mano se avisa una sola vez;
+  - las únicas escrituras fueron dos `PUT` de estado sobre esa tarea;
+  - la cola intentó arrancar la siguiente tarjeta sola.
+- 958 tests de backend y 214 de frontend en verde. Hangar dev aplicó la migración 53 sobre los datos de prueba.
+- **No se movió nada en ClickUp real.**
+
+**Pendiente:**
+- Probar en la interfaz: dar 2 tareas a un agente con «en paralelo: 1» y ver la cola.
+- Mover una tarea de verdad en una **lista de prueba** de ClickUp, y abrir una MR real en un repo de prueba.
 
 ## Problema
 
