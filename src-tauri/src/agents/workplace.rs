@@ -97,6 +97,11 @@ fn owning_project(conn: &Connection, dir: &Path) -> Result<Option<(String, Strin
         .max_by_key(|(_, _, root)| root.components().count()))
 }
 
+/// The project `dir` belongs to (its checkout or one of its worktrees).
+pub fn project_of(conn: &Connection, dir: &Path) -> Result<Option<String>, String> {
+    Ok(owning_project(conn, &canonical(dir))?.map(|(id, _, _)| id))
+}
+
 /// Classifies `path` for opening an agent in it.
 pub fn describe(conn: &Connection, path: &str) -> Result<Place, String> {
     let dir = canonical(Path::new(path));

@@ -57,14 +57,16 @@ pub async fn start<R: Runtime>(app: AppHandle<R>, card_id: String, cols: u16, ro
     let tag = super::CardTag { id: card.id.clone(), key: card.key.clone() };
     let worktree = session.worktree_path.clone();
     let resume = card.conversation_id.clone().filter(|_| opened.reused);
+    // What the desk told a card that wasn't open (`super::desk`).
+    let message = super::desk::take_pending(&card.id);
     let app2 = app.clone();
     let card2 = card.clone();
     let info = crate::blocking::run_blocking(move || {
         if let Some(conversation) = resume {
             // Back to its conversation, out of plan mode: the plan was its
             // first exchange already.
-            let launch = super::AgentLaunch { agent: agent.clone(), read_only: false, card: Some(tag.clone()) };
-            match crate::terminals::open_agent_terminal_with(app2.clone(), target.clone(), launch, InitCommand::Resume, Some(conversation), None, cols, rows) {
+            let launch = super::AgentLaunch { agent: agent.clone(), read_only: false, card: Some(tag.clone()), desk: None };
+            match crate::terminals::open_agent_terminal_with(app2.clone(), target.clone(), launch, InitCommand::Resume, Some(conversation), message.clone(), cols, rows) {
                 Ok(info) => return Ok(info),
                 Err(e) => log::warn!("cards: could not resume {}: {e}", card2.key),
             }
@@ -73,7 +75,11 @@ pub async fn start<R: Runtime>(app: AppHandle<R>, card_id: String, cols: u16, ro
             (Some(task), Some(dir)) => Some(crate::task_sources::write_task_brief(Path::new(dir), &task, card2.notes.as_deref())),
             _ => None,
         };
-        let launch = super::AgentLaunch { agent, read_only: true, card: Some(tag) };
+        let prompt = match (prompt, message) {
+            (Some(p), Some(m)) => Some(format!("{p} — {m}")),
+            (p, m) => p.or(m),
+        };
+        let launch = super::AgentLaunch { agent, read_only: true, card: Some(tag), desk: None };
         crate::terminals::open_agent_terminal_with(app2, target, launch, InitCommand::Start, None, prompt, cols, rows)
     })
     .await??;
@@ -141,6 +147,11 @@ fn tracker<R: Runtime>(app: &AppHandle<R>, card: &Card) -> Result<cards::ClickUp
     let db = app.try_state::<DbConnection>().ok_or("no database")?;
     let token = crate::task_sources::credential_for(&db, &card.source_id)?;
     Ok(cards::ClickUp { api: crate::task_sources::clickup::API_ROOT.to_string(), token })
+}
+
+/// The card's tracker, for the other agent modules.
+pub(crate) fn tracker_for<R: Runtime>(app: &AppHandle<R>, card: &Card) -> Result<cards::ClickUp, String> {
+    tracker(app, card)
 }
 
 fn card_of<R: Runtime>(app: &AppHandle<R>, card_id: Option<&str>) -> Result<(Card, RoleMap), String> {
@@ -360,17 +371,22 @@ pub fn save_task_roles(db: tauri::State<DbConnection>, project_id: String, sourc
 pub async fn card_feature_options<R: Runtime>(app: AppHandle<R>, project_id: String) -> Result<Vec<cards::FeatureLink>, String> {
     crate::blocking::run_blocking(move || {
         let db = app.state::<DbConnection>();
-        let (entries, repo, sources) = {
-            let conn = db.0.lock().map_err(|e| e.to_string())?;
-            let repo = conn
-                .query_row("SELECT path FROM projects WHERE id = ?1", rusqlite::params![project_id], |r| r.get::<_, String>(0))
-                .ok()
-                .map(std::path::PathBuf::from);
-            (super::memory::roles(&conn, &project_id)?, repo, super::recall::sources(&conn))
-        };
-        Ok(super::recall::feature_options(&entries, repo.as_deref(), &sources, &super::recall::OutlineReader))
+        feature_options_for(&db, &project_id)
     })
     .await?
+}
+
+/// The features a project's cards can belong to (also the desk's `give_cards`).
+pub(crate) fn feature_options_for(db: &DbConnection, project_id: &str) -> Result<Vec<cards::FeatureLink>, String> {
+    let (entries, repo, sources) = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let repo = conn
+            .query_row("SELECT path FROM projects WHERE id = ?1", rusqlite::params![project_id], |r| r.get::<_, String>(0))
+            .ok()
+            .map(std::path::PathBuf::from);
+        (super::memory::roles(&conn, project_id)?, repo, super::recall::sources(&conn))
+    };
+    Ok(super::recall::feature_options(&entries, repo.as_deref(), &sources, &super::recall::OutlineReader))
 }
 
 #[cfg(test)]
@@ -405,8 +421,94 @@ mod tests {
         (api, state, log)
     }
 
+    /// The tests here share `TEST_API`: one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_question_pauses_the_task_and_the_answer_goes_back_to_the_hook() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        use super::super::questions;
+        use serde_json::json;
+        let conn = super::cards::tests::conn();
+        cards::save_role_map(&conn, "p1", "src", &RoleMap { todo: Some("backlog".into()), in_progress: Some("em andamento".into()), paused: Some("pausa".into()), in_review: Some("verificar".into()) }).unwrap();
+        let card = cards::enqueue(&conn, "a1", "p1", &NewCard { task: super::cards::tests::task("9"), branch: "feat/CU-9".into(), create: true, base_branch: None, notes: None, feature: None }).unwrap();
+        cards::set_state(&conn, &card.id, "working", "agent", Some("em andamento"), "").unwrap();
+        cards::attach(&conn, &card.id, None, Some("t1"), None).unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(DbConnection(Mutex::new(conn)));
+        let handle = app.handle().clone();
+        let (api, status, _log) = stand_in("em andamento");
+        *TEST_API.lock().unwrap() = Some(api);
+        let grant = super::super::mcp::Grant {
+            agent_id: "a1".into(),
+            agent_name: "Dev".into(),
+            terminal_id: "t1".into(),
+            cwd: std::env::temp_dir(),
+            project_id: Some("p1".into()),
+            card_id: Some(card.id.clone()),
+            desk: None,
+        };
+        let q = json!([{ "question": "api or core?", "header": "Place", "options": [{ "label": "api", "description": "" }, { "label": "core", "description": "" }], "multiSelect": false }]);
+        let input = json!({ "hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion", "tool_input": { "questions": q } });
+
+        let pending = |h: &AppHandle<tauri::test::MockRuntime>| with_conn(h, |c| questions::list(c, true)).unwrap();
+        let wait_for_pending = |h: &AppHandle<tauri::test::MockRuntime>| {
+            for _ in 0..100 {
+                if let Some(q) = pending(h).into_iter().next() {
+                    return q;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("the question never arrived");
+        };
+
+        // Answered from Hangar: the hook gets the answer, the task pauses
+        // while it waits and comes back after.
+        let (h, g, i) = (handle.clone(), grant.clone(), input.clone());
+        let hook = std::thread::spawn(move || questions::ask_for(&h, &g, &i, std::time::Duration::from_secs(10)));
+        let asked = wait_for_pending(&handle);
+        assert_eq!(*status.lock().unwrap(), "pausa");
+        let now = with_conn(&handle, |c| cards::get(c, &card.id)).unwrap();
+        assert!(now.asking);
+        assert_eq!(now.state, "working", "it keeps its slot while it waits");
+        assert_eq!(with_conn(&handle, |c| cards::slots_used(c, "a1")).unwrap(), 1);
+        let mut answers = std::collections::HashMap::new();
+        answers.insert("api or core?".to_string(), "core".to_string());
+        questions::answer_agent_question(handle.clone(), asked.id.clone(), answers.clone()).unwrap();
+        let out = hook.join().unwrap().expect("the hook got an answer");
+        assert_eq!(out["hookSpecificOutput"]["updatedInput"]["answers"]["api or core?"], "core");
+        assert!(questions::answer_agent_question(handle.clone(), asked.id.clone(), answers).is_err(), "answered once");
+        questions::asked(&handle, &grant, &json!({ "tool_response": {} }));
+        assert_eq!(*status.lock().unwrap(), "em andamento");
+        assert!(!with_conn(&handle, |c| cards::get(c, &card.id)).unwrap().asking);
+
+        // Not answered in time: the hook lets the terminal ask; the answer
+        // given there closes it.
+        let (h, g, i) = (handle.clone(), grant.clone(), input.clone());
+        let hook = std::thread::spawn(move || questions::ask_for(&h, &g, &i, std::time::Duration::from_millis(300)));
+        let late = wait_for_pending(&handle);
+        assert!(hook.join().unwrap().is_none(), "no answer: Claude Code asks in the terminal");
+        assert_eq!(with_conn(&handle, |c| questions::get(c, &late.id)).unwrap().state, "expired");
+        assert!(questions::answer_agent_question(handle.clone(), late.id.clone(), std::collections::HashMap::from([("api or core?".to_string(), "api".to_string())])).is_err());
+        assert_eq!(*status.lock().unwrap(), "pausa");
+        questions::asked(&handle, &grant, &json!({ "tool_response": { "answers": { "api or core?": "api" } } }));
+        let closed = with_conn(&handle, |c| questions::get(c, &late.id)).unwrap();
+        assert_eq!((closed.state.as_str(), closed.answered_by.as_deref()), ("answered", Some("terminal")));
+        assert_eq!(*status.lock().unwrap(), "em andamento");
+
+        // A closed terminal ends its open question.
+        let (h, g, i) = (handle.clone(), grant.clone(), input);
+        let hook = std::thread::spawn(move || questions::ask_for(&h, &g, &i, std::time::Duration::from_secs(10)));
+        let open = wait_for_pending(&handle);
+        questions::terminal_closed(&handle, "t1");
+        assert!(hook.join().unwrap().is_none());
+        assert_eq!(with_conn(&handle, |c| questions::get(c, &open.id)).unwrap().state, "cancelled");
+        *TEST_API.lock().unwrap() = None;
+    }
+
     #[test]
     fn a_cards_task_moves_only_as_allowed_and_the_queue_follows() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let conn = super::cards::tests::conn();
         cards::save_role_map(&conn, "p1", "src", &RoleMap { todo: Some("backlog".into()), in_progress: Some("em andamento".into()), paused: Some("pausa".into()), in_review: Some("verificar".into()) }).unwrap();
         conn.execute("UPDATE agents SET max_parallel = 1 WHERE id = 'a1'", []).unwrap();

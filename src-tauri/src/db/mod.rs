@@ -404,6 +404,12 @@ const MIGRATIONS: &[Migration] = &[
         run: agent_cards_tables,
         transactional: true,
     },
+    Migration {
+        version: 54,
+        name: "agent_desk",
+        run: agent_desk_tables,
+        transactional: true,
+    },
 ];
 
 /// Whether `table` already has a column named `column`.
@@ -1279,7 +1285,8 @@ pub(crate) const AGENTS_DDL: &str = "CREATE TABLE IF NOT EXISTS agents (
   max_parallel INTEGER NOT NULL DEFAULT 3,
   created_at   TEXT NOT NULL,
   updated_at   TEXT NOT NULL,
-  domains_json TEXT NOT NULL DEFAULT '[]'
+  domains_json TEXT NOT NULL DEFAULT '[]',
+  remote_control INTEGER NOT NULL DEFAULT 0
 );";
 
 /// Branches an agent of Hangar pushed, so it may push them again — and only
@@ -1370,6 +1377,8 @@ CREATE TABLE IF NOT EXISTS agent_cards (
   conversation_id TEXT,
   state           TEXT NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'planning', 'working', 'paused', 'review', 'done')),
   last_status     TEXT,
+  last_message    TEXT,
+  last_message_at TEXT,
   queued_at       TEXT NOT NULL,
   created_at      TEXT NOT NULL,
   updated_at      TEXT NOT NULL,
@@ -1393,6 +1402,51 @@ CREATE TABLE IF NOT EXISTS task_roles (
   status     TEXT NOT NULL,
   PRIMARY KEY (project_id, source_id, role)
 );";
+
+/// Questions agents ask and their desks (`crate::agents::questions`,
+/// `crate::agents::desk`, spec 5).
+pub(crate) const AGENT_DESK_DDL: &str = "
+CREATE TABLE IF NOT EXISTS agent_questions (
+  id             TEXT PRIMARY KEY,
+  terminal_id    TEXT NOT NULL,
+  card_id        TEXT,
+  agent_id       TEXT NOT NULL,
+  questions_json TEXT NOT NULL,
+  answers_json   TEXT,
+  state          TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'answered', 'expired', 'cancelled')),
+  answered_by    TEXT,
+  moved_task     INTEGER NOT NULL DEFAULT 0,
+  asked_at       TEXT NOT NULL,
+  answered_at    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_agent_questions_terminal ON agent_questions(terminal_id, state);
+CREATE TABLE IF NOT EXISTS agent_desks (
+  agent_id         TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  project_id       TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  conversation_id  TEXT,
+  terminal_id      TEXT,
+  seen_event       INTEGER NOT NULL DEFAULT 0,
+  seen_question_at TEXT NOT NULL DEFAULT '',
+  created_at       TEXT NOT NULL,
+  PRIMARY KEY (agent_id, project_id)
+);";
+
+/// Spec 5: questions, desks, a card's last message, Remote Control per agent,
+/// and which desk a restored terminal was.
+fn agent_desk_tables(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(AGENT_DESK_DDL).map_err(|e| format!("could not create the agent desk tables: {e}"))?;
+    for (table, column, ddl) in [
+        ("agent_cards", "last_message", "ALTER TABLE agent_cards ADD COLUMN last_message TEXT;"),
+        ("agent_cards", "last_message_at", "ALTER TABLE agent_cards ADD COLUMN last_message_at TEXT;"),
+        ("agents", "remote_control", "ALTER TABLE agents ADD COLUMN remote_control INTEGER NOT NULL DEFAULT 0;"),
+        ("open_terminals", "desk_project_id", "ALTER TABLE open_terminals ADD COLUMN desk_project_id TEXT;"),
+    ] {
+        if !has_column(conn, table, column)? {
+            conn.execute_batch(ddl).map_err(|e| format!("could not add {table}.{column}: {e}"))?;
+        }
+    }
+    Ok(())
+}
 
 fn agent_cards_tables(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(AGENT_CARDS_DDL).map_err(|e| format!("could not create the agent card tables: {e}"))?;

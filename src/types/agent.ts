@@ -18,6 +18,9 @@ export interface Agent {
   /** Hosts its commands may reach besides the package registries. Never a
    * code host: Hangar pushes for it. */
   domains: string[];
+  /** Its sessions start with `--remote-control`, to follow and answer them
+   * from the Claude app. Off by default. */
+  remoteControl: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -73,6 +76,8 @@ export interface AgentBadge {
   readOnly: boolean;
   /** The board card it works (spec 4): its id and the task key. */
   card?: { id: string; key: string } | null;
+  /** The terminal is the agent's desk for its project (spec 5). */
+  desk?: boolean;
 }
 
 export const PLACE_LABEL: Record<PlaceKind, string> = {

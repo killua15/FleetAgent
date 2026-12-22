@@ -387,6 +387,8 @@ CREATE TABLE IF NOT EXISTS open_terminals (
   read_only    INTEGER NOT NULL DEFAULT 0,
   -- The board card it works (`crate::agents::cards`), so a restore keeps it.
   card_id      TEXT,
+  -- The project whose desk it is (`crate::agents::desk`), so a restore keeps it.
+  desk_project_id TEXT,
   created_at   TEXT NOT NULL
 );
 

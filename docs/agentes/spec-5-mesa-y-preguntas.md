@@ -1,8 +1,85 @@
 # Spec 5 · La mesa y las preguntas
 
-Estado: **escrita 22-12-2026 · por aprobar** · depende de las specs 0, 1, 3 y 4 · plan completo en `agentes-plan.html` (sección 4)
+Estado: **implementada 22-12-2026 en la rama `feat/agents`** · falta probarla en la interfaz con un agente de verdad · depende de las specs 0, 1, 3 y 4 · plan completo en `agentes-plan.html` (sección 4)
 
 Todo es genérico: cualquier proyecto, cualquier directorio y cualquier gestor de tareas que Hangar ya lea. Technomar con ClickUp solo sirve de ejemplo.
+
+## Decisiones (22-12-2026)
+
+- **Espera del hook:** 30 minutos; después, el diálogo normal en el terminal.
+- **Hueco de «en paralelo»:** la tarjeta que espera respuesta lo conserva.
+- **La mesa:** arranca, pausa, retoma y escribe a tarjetas sin pedirte confirmación.
+- **Remote Control:** una opción por agente en su ficha, apagada por defecto.
+
+## Hecho
+
+- **Datos** (migración 54):
+  - tablas `agent_questions` y `agent_desks`;
+  - `agent_cards.last_message` y `last_message_at`;
+  - `agents.remote_control`;
+  - `open_terminals.desk_project_id`, para que la mesa vuelva tras reiniciar.
+- **Código:** `src-tauri/src/agents/questions.rs` (preguntas) y `agents/desk.rs` (mesa).
+- **Hooks de cada terminal de agente** (`mcp::hooks`):
+  - `UserPromptSubmit`: avisos de memoria y de la mesa;
+  - `PreToolUse` y `PostToolUse` con matcher `AskUserQuestion`;
+  - `Stop`: guarda el último mensaje.
+  - Todos usan `curl -sf … || true`. Si Hangar no responde o el token no vale, no se escribe nada en la conversación. Antes, el aviso de memoria de la spec 3 metía el JSON del 401 en la conversación.
+- **Preguntas:**
+  - El hook espera hasta 30 min. Si contestas en el aviso, la respuesta vuelve como `updatedInput.answers` y el agente sigue en el mismo turno.
+  - Si se acaba el tiempo, o se cierra Hangar, el hook no devuelve nada y aparece el diálogo normal en el terminal.
+  - Si contestas allí, `PostToolUse` marca la pregunta como contestada «en el terminal».
+  - Al cerrar el terminal, la pregunta queda cancelada.
+- **«Te pregunta» no es un estado más de la tarjeta.** Es una marca que se calcula (hay una pregunta pendiente). La tarjeta sigue «en marcha» y conserva su hueco. Su tarea de ClickUp pasa a pausa y vuelve a en marcha al contestar, solo con las transiciones de la spec 4.
+- **Aviso «Pregunta»** en el panel de avisos (`QuestionNotice.tsx`):
+  - un botón por opción (varias si la pregunta es de selección múltiple) y un campo para escribir otra respuesta;
+  - «Responder»;
+  - después muestra «Contestada · respuesta»;
+  - si el hook ya no espera, ofrece «abrir terminal».
+- **Pantallas:**
+  - chip ámbar «? te pregunta» en el panel del terminal, que abre los avisos;
+  - chip «mesa» en el terminal de la mesa;
+  - «te pregunta» en el chip de la tarjeta (Tareas y Agentes);
+  - el último mensaje en el tooltip de cada tarjeta.
+- **La mesa:**
+  - En Agentes, el selector «Mesa…» elige el proyecto. También por consola: `hangar agent <nombre> --desk [dir]`.
+  - Hay una por agente y proyecto. Si su terminal está abierto, lo reutiliza; si no, retoma la conversación con `--resume`, o empieza una nueva si ya no existe.
+  - Herramientas: `board`, `cards`, `give_cards`, `tell_card`, `pause_card` y `resume_card`, sin confirmación.
+  - No tiene `git_fetch`, `git_push`, `open_merge_request` ni `task_status`.
+  - Si `tell_card` escribe a una tarjeta cerrada, la tarjeta pasa la primera de la cola y el mensaje llega al retomarla. Si la tarjeta está preguntando, `tell_card` se niega.
+  - Al escribirle, recibe una vez lo que pasó en sus tarjetas desde la última vez: cambios de estado, MR, estado del gestor y preguntas.
+- **La mesa no puede escribir:**
+  - deniega `Edit`, `Write` y `NotebookEdit`;
+  - su sandbox tiene `denyWrite` sobre el proyecto y quita de `allowWrite` cualquier ruta dentro de él (incluido `.git`).
+- **`--name «agente · sitio»`** en todo terminal de agente: la tarjeta, «Desk» o la carpeta. **`--remote-control`** cuando el agente lo tiene activado (por defecto no).
+
+### Comprobado
+
+- `cargo test --lib`: 966 en verde. `npm test`: 214 en verde.
+- `board::tests::a_question_pauses_the_task_and_the_answer_goes_back_to_the_hook`, contra el ClickUp simulado, prueba tres casos:
+  - contestada: pausa, respuesta, en marcha;
+  - caducada y contestada después en el terminal;
+  - cancelada al cerrar el terminal.
+- `mcp::tests::the_hook_commands_round_trip_through_the_server` ejecuta los comandos reales de los hooks con `/bin/sh` y `curl`.
+- Con el CLI real 2.1.355 y la API simulada:
+  - el hook contesta `AskUserQuestion`;
+  - `PostToolUse` llega con las respuestas;
+  - un hook sin salida deja el diálogo nativo;
+  - `Stop` trae `last_assistant_message`.
+- Con Hangar dev sobre datos de prueba, la migración 54 se aplica y la mesa se abre por la consola. Sus ajustes llevan los 4 hooks, permisos y sandbox. Por MCP con su token:
+  - `cards` y `pause_card` funcionan;
+  - `git_push` no existe para ella;
+  - el aviso de novedades llega una sola vez.
+- Con el CLI real usando esos ajustes:
+  - Claude Code ni siquiera le ofrece `Edit`, `Write` ni `NotebookEdit`;
+  - `touch` en el proyecto falla («Operation not permitted»);
+  - leer con `git log` funciona;
+  - `mcp__hangar__cards` se ejecuta sin pedir permiso.
+
+### Sin comprobar todavía
+
+- Una espera real de 30 min en el hook. Probado solo con respuestas rápidas y con el corte del servidor.
+- Que `--remote-control` conviva con el hook.
+- La interfaz con un agente de verdad: el aviso, los chips y el selector de mesa.
 
 ## Problema
 

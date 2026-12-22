@@ -24,6 +24,8 @@ pub(crate) mod kind {
     pub const TASK: &str = "task";
     /// A decision an agent proposes for the team's docs (`agents::memory`).
     pub const DECISION: &str = "decision";
+    /// An agent asks with `AskUserQuestion` (`crate::agents::questions`).
+    pub const QUESTION: &str = "question";
 }
 
 /// Where clicking a notification takes you.

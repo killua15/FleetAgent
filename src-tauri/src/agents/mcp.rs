@@ -53,6 +53,9 @@ pub struct Grant {
     /// The board card the terminal works (`super::cards`): `task_status` and
     /// the move to "in review" act on its task only.
     pub card_id: Option<String>,
+    /// The project whose desk this terminal is (`super::desk`): it gets the
+    /// desk tools and none of the git or tracker ones.
+    pub desk: Option<String>,
 }
 
 /// The running server: its port and the live tokens.
@@ -346,7 +349,7 @@ fn serve_connection<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) -> Re
     stream.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok();
     let request = read_request(&mut stream)?;
     let path = request.path.split('?').next().unwrap_or_default().to_string();
-    if path != "/mcp" && path != "/memory-notice" {
+    if !matches!(path.as_str(), "/mcp" | "/memory-notice" | "/ask" | "/asked" | "/turn-end") {
         return respond(&mut stream, "404 Not Found", None);
     }
     if request.method != "POST" {
@@ -357,6 +360,25 @@ fn serve_connection<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) -> Re
     let Some(grant) = request.bearer.as_deref().and_then(|t| server.grant_for(t)) else {
         return respond(&mut stream, "401 Unauthorized", Some(&json!({ "error": "unknown or expired token: reopen the agent from Hangar" })));
     };
+    // The hooks of spec 5 (`hooks`): the body is the hook's own input.
+    if matches!(path.as_str(), "/ask" | "/asked" | "/turn-end") {
+        let input: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        return match path.as_str() {
+            // Waits for the user's answer (up to `questions::WAIT`).
+            "/ask" => match super::questions::ask(app, &grant, &input) {
+                Some(output) => respond(&mut stream, "200 OK", Some(&output)),
+                None => respond(&mut stream, "200 OK", None),
+            },
+            "/asked" => {
+                super::questions::asked(app, &grant, &input);
+                respond(&mut stream, "200 OK", None)
+            }
+            _ => {
+                turn_ended(app, &grant, &input);
+                respond(&mut stream, "200 OK", None)
+            }
+        };
+    }
     if path == "/memory-notice" {
         let text = memory_notice(app, &server, &grant);
         let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", text.len());
@@ -378,6 +400,10 @@ fn serve_connection<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) -> Re
     if let Some(list) = tools.as_array_mut() {
         if grant.card_id.is_some() {
             list.push(task_status_tool());
+        }
+        if grant.desk.is_some() {
+            list.retain(|t| !t.get("name").and_then(Value::as_str).is_some_and(|n| super::desk::DENIED.contains(&n)));
+            list.extend(super::desk::tool_defs());
         }
         list.extend(docs.iter().map(|d| d.def.clone()));
     }
@@ -477,6 +503,16 @@ fn call_tool<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &str, args: &V
     use super::git_tools;
     let cwd = grant.cwd.as_path();
     log::info!("agents mcp: {} ({}) calls {name}", grant.agent_name, grant.terminal_id);
+    if grant.desk.is_some() {
+        if super::desk::DENIED.contains(&name) {
+            return Err(format!("`{name}` isn't available at the desk: the desk hands out and follows cards, and each card works in its own session"));
+        }
+        if let Some(result) = super::desk::call(app, grant, name, args) {
+            return result;
+        }
+    } else if super::desk::TOOLS.contains(&name) {
+        return Err(format!("`{name}` is a desk tool: open the agent's desk for this project"));
+    }
     match name {
         "git_fetch" => {
             let out = git_tools::fetch(cwd, arg(args, "branch"), &git_env(app, grant))?;
@@ -610,6 +646,24 @@ pub fn memory_changes<R: Runtime>(app: &AppHandle<R>, grant: &Grant, untold_only
 const NOTICE_EVERY_SECS: u64 = 300;
 
 fn memory_notice<R: Runtime>(app: &AppHandle<R>, server: &HangarMcp, grant: &Grant) -> String {
+    // A desk hears about its cards on every message: it's a database read.
+    let desk = super::desk::notice(app, grant);
+    let rest = throttled_notice(app, server, grant);
+    [desk, (!rest.is_empty()).then_some(rest)].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
+}
+
+/// `Stop`: what the agent said at the end of its turn, kept on its card.
+fn turn_ended<R: Runtime>(app: &AppHandle<R>, grant: &Grant, input: &Value) {
+    let (Some(card_id), Some(text)) = (grant.card_id.as_deref(), input.get("last_assistant_message").and_then(Value::as_str)) else { return };
+    if text.trim().is_empty() {
+        return;
+    }
+    if with_conn(app, |c| super::cards::set_last_message(c, card_id, text)).is_ok() {
+        let _ = app.emit("agent-cards-changed", ());
+    }
+}
+
+fn throttled_notice<R: Runtime>(app: &AppHandle<R>, server: &HangarMcp, grant: &Grant) -> String {
     let due = server.notice_checked.lock().map(|mut m| {
         let now = std::time::Instant::now();
         match m.get(&grant.terminal_id) {
@@ -627,12 +681,26 @@ fn memory_notice<R: Runtime>(app: &AppHandle<R>, server: &HangarMcp, grant: &Gra
     parts.join("\n\n")
 }
 
-/// The `UserPromptSubmit` hook of an agent's settings: asks Hangar whether a
-/// document the agent loaded changed, and prints the answer, which Claude Code
-/// adds to the conversation. Silent (and harmless) when Hangar isn't there.
-pub fn prompt_hook(port: u16) -> Value {
-    let command = format!("curl -s -m 4 -X POST -H \"Authorization: Bearer ${TOKEN_ENV}\" http://127.0.0.1:{port}/memory-notice || true");
-    json!({ "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": command, "timeout": 10 }] }] })
+/// The hooks of an agent's settings. All run outside the sandbox, talk to
+/// 127.0.0.1 only, and are silent (and harmless) when Hangar isn't there.
+/// - `UserPromptSubmit`: asks whether a document it loaded changed, its task
+///   moved outside Hangar, or (a desk) what happened to its cards; Claude
+///   Code adds the answer to the conversation.
+/// - `PreToolUse` on `AskUserQuestion`: the question goes to the user as a
+///   notification and the hook waits for the answer (`super::questions`).
+/// - `PostToolUse` on `AskUserQuestion`: the question is over.
+/// - `Stop`: what it said at the end of the turn.
+pub fn hooks(port: u16) -> Value {
+    let auth = format!("-H \"Authorization: Bearer ${TOKEN_ENV}\"");
+    let post = |path: &str, secs: u64| format!("curl -sf -m {secs} -X POST {auth} -H \"Content-Type: application/json\" --data-binary @- http://127.0.0.1:{port}{path} || true");
+    let notice = format!("curl -sf -m 4 -X POST {auth} http://127.0.0.1:{port}/memory-notice || true");
+    let wait = super::questions::HOOK_TIMEOUT_SECS;
+    json!({
+        "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": notice, "timeout": 10 }] }],
+        "PreToolUse": [{ "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": post("/ask", wait), "timeout": wait + 10 }] }],
+        "PostToolUse": [{ "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": post("/asked", 4), "timeout": 10 }] }],
+        "Stop": [{ "hooks": [{ "type": "command", "command": post("/turn-end", 4), "timeout": 10 }] }],
+    })
 }
 
 /// The port the server listens on, if it started.
@@ -697,5 +765,74 @@ mod tests {
         record_push(&conn, "h/ns/r", "feat/x", "a1").unwrap();
         assert!(owned(&conn, "h/ns/r", "feat/x").unwrap());
         assert!(!owned(&conn, "h/ns/other", "feat/x").unwrap());
+    }
+
+    /// The hooks' own commands, run by a shell as Claude Code runs them,
+    /// against the real server: the question waits for the answer given in
+    /// Hangar, and the end of a turn lands on the card.
+    #[test]
+    fn the_hook_commands_round_trip_through_the_server() {
+        use std::io::Write as _;
+        let conn = super::super::cards::tests::conn();
+        let card = super::super::cards::enqueue(
+            &conn,
+            "a1",
+            "p1",
+            &super::super::cards::NewCard { task: super::super::cards::tests::task("9"), branch: "feat/CU-9".into(), create: true, base_branch: None, notes: None, feature: None },
+        )
+        .unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(crate::db::DbConnection(Mutex::new(conn)));
+        let handle = app.handle().clone();
+        start(&handle);
+        let g = Grant { agent_id: "a1".into(), agent_name: "Dev".into(), terminal_id: "t9".into(), cwd: std::env::temp_dir(), project_id: Some("p1".into()), card_id: Some(card.id.clone()), desk: None };
+        let (token, port) = grant(&handle, g).unwrap();
+        let hooks = hooks(port);
+        let run = |command: &str, input: Value| {
+            let mut child = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(command)
+                .env(TOKEN_ENV, &token)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+            child
+        };
+
+        let ask = hooks["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap().to_string();
+        assert_eq!(hooks["PreToolUse"][0]["matcher"], "AskUserQuestion");
+        let q = json!([{ "question": "api or core?", "header": "Place", "options": [{ "label": "api", "description": "" }, { "label": "core", "description": "" }], "multiSelect": false }]);
+        let child = run(&ask, json!({ "hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion", "tool_input": { "questions": q } }));
+        let mut asked = None;
+        for _ in 0..200 {
+            asked = with_conn(&handle, |c| super::super::questions::list(c, true)).unwrap().into_iter().next();
+            if asked.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let asked = asked.expect("the hook reached Hangar");
+        assert_eq!(asked.card_id.as_deref(), Some(card.id.as_str()));
+        super::super::questions::answer_agent_question(handle.clone(), asked.id, std::collections::HashMap::from([("api or core?".to_string(), "core".to_string())])).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let printed: Value = serde_json::from_slice(&out.stdout).expect("the hook printed JSON");
+        assert_eq!(printed["hookSpecificOutput"]["permissionDecision"], "allow");
+        assert_eq!(printed["hookSpecificOutput"]["updatedInput"]["answers"]["api or core?"], "core");
+
+        let stop = hooks["Stop"][0]["hooks"][0]["command"].as_str().unwrap().to_string();
+        let out = run(&stop, json!({ "hook_event_name": "Stop", "last_assistant_message": "Tests pass; opening the MR next." })).wait_with_output().unwrap();
+        assert!(out.stdout.is_empty(), "the Stop hook prints nothing");
+        let card = with_conn(&handle, |c| super::super::cards::get(c, &card.id)).unwrap();
+        assert_eq!(card.last_message.as_deref(), Some("Tests pass; opening the MR next."));
+
+        // A wrong token (Hangar restarted under a running agent) is refused,
+        // and the hooks stay silent instead of printing the error into the
+        // conversation.
+        for command in [stop.as_str(), hooks["UserPromptSubmit"][0]["hooks"][0]["command"].as_str().unwrap()] {
+            let out = std::process::Command::new("/bin/sh").arg("-c").arg(command).env(TOKEN_ENV, "nope").stdin(std::process::Stdio::null()).output().unwrap();
+            assert!(out.status.success() && out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+        }
     }
 }

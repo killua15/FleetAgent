@@ -1,10 +1,10 @@
 /** Matches `notifications::kind` in Rust: what's worth a row. Quota, spend cap
  * and updates have their own banners and only reach the OS. */
-export type NotificationKind = 'approval' | 'pr' | 'task' | 'agent' | 'decision';
+export type NotificationKind = 'approval' | 'pr' | 'task' | 'agent' | 'decision' | 'question';
 
 /** Where clicking a notification takes you. Matches `notifications::Target`. */
 export interface NotificationTarget {
-  kind: 'terminal' | 'session' | 'pr' | 'task' | 'factory' | 'decision';
+  kind: 'terminal' | 'session' | 'pr' | 'task' | 'factory' | 'decision' | 'question';
   id: string | null;
 }
 

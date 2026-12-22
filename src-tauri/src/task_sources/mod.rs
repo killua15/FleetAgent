@@ -558,14 +558,24 @@ pub async fn list_project_tasks<R: tauri::Runtime>(app: tauri::AppHandle<R>, pro
     crate::blocking::run_blocking(move || {
         use tauri::Manager;
         let db = app.state::<DbConnection>();
+        fetch_project(&db, &project_id)
+    })
+    .await?
+}
+
+/// Every source a project is linked to (all of them when it has no link),
+/// with each link's scope and branch template. Also what an agent's desk
+/// reads (`crate::agents::desk`).
+pub(crate) fn fetch_project(db: &DbConnection, project_id: &str) -> Result<TaskFetch, String> {
+    {
         // A link is how a project *narrows* a source — to one list, or to a
         // different branch shape. Not having one shouldn't mean seeing nothing:
         // adding ClickUp in Settings and getting an empty board until you also
         // tick a checkbox is a ritual, not a feature. So an unlinked project
         // reads every configured source at its default scope.
-        let mut links = links_for_project(&db, &project_id)?;
+        let mut links = links_for_project(db, project_id)?;
         if links.is_empty() {
-            links = all_sources(&db)?
+            links = all_sources(db)?
                 .into_iter()
                 .map(|source| TaskSourceLink { source_id: source.id, kind: source.kind, label: source.label, scope_id: None, branch_template: None })
                 .collect();
@@ -586,8 +596,8 @@ pub async fn list_project_tasks<R: tauri::Runtime>(app: tauri::AppHandle<R>, pro
             let fetched = match link.kind.as_str() {
                 "github" => github::fetch(&link, Path::new(&project_path)),
                 "clickup" => {
-                    let token = credential_for(&db, &link.source_id)?;
-                    let config = config_for(&db, &link.source_id)?;
+                    let token = credential_for(db, &link.source_id)?;
+                    let config = config_for(db, &link.source_id)?;
                     clickup::fetch(&link, &token, &config)
                 }
                 other => Err(format!("unknown task source: {other}")),
@@ -602,8 +612,7 @@ pub async fn list_project_tasks<R: tauri::Runtime>(app: tauri::AppHandle<R>, pro
             return Err(errors.join("; "));
         }
         Ok(TaskFetch { tasks, errors })
-    })
-    .await?
+    }
 }
 
 /// The open tasks of one source, narrowed to one scope (a ClickUp list, a

@@ -11,6 +11,8 @@ export const KIND_META: Record<NotificationKind, { label: string; icon: string }
   agent: { label: 'Agents', icon: '◐' },
   // A decision an agent proposes for the team's docs: copy it or discard it.
   decision: { label: 'Decisions', icon: '✎' },
+  // An agent asks with AskUserQuestion: answer it right here.
+  question: { label: 'Questions', icon: '?' },
 };
 
 export const KIND_ORDER = Object.keys(KIND_META) as NotificationKind[];

@@ -39,8 +39,8 @@ export function AgentCards({ agentId }: { agentId: string }) {
         <ul className={styles.list}>
           {cards.map((c) => (
             <li key={c.id} className={styles.item}>
-              <span className={styles.scope}>
-                {CARD_STATE_LABEL[c.state]}
+              <span className={styles.scope} style={c.asking ? { color: 'var(--amber)' } : undefined}>
+                {c.asking ? 'te pregunta' : CARD_STATE_LABEL[c.state]}
                 {c.queuePosition ? ` ${c.queuePosition}.º` : ''}
               </span>
               <span
@@ -48,7 +48,7 @@ export function AgentCards({ agentId }: { agentId: string }) {
                 role="button"
                 tabIndex={0}
                 style={{ cursor: 'pointer' }}
-                title={`${c.branch}${c.lastStatus ? ` · ${c.lastStatus}` : ''} — abrir su terminal`}
+                title={`${c.branch}${c.lastStatus ? ` · ${c.lastStatus}` : ''}${c.lastMessage ? `\n\nÚltimo mensaje: ${c.lastMessage.slice(0, 400)}` : ''}\n\nabrir su terminal`}
                 onClick={() =>
                   invoke<TerminalInfo>('open_agent_card', { cardId: c.id, cols: 80, rows: 24 })
                     .then((info) => navigate('terminals', { focusTerminalId: info.id }))

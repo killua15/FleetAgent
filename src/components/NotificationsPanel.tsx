@@ -19,6 +19,7 @@ import type { AppNotification, NotificationKind } from '../types/notification';
 import { AccountPickerButton } from './AccountPickerButton';
 import { toastError } from './ErrorOverlay';
 import { Button } from './ui/button';
+import { QuestionNotice } from './QuestionNotice';
 import styles from './NotificationsPanel.module.css';
 
 /** The providers whose accounts run Claude Code, which is what classifying
@@ -173,7 +174,19 @@ export function NotificationsPanel() {
     }
   };
 
-  const row = (n: AppNotification) => (
+  const row = (n: AppNotification) =>
+    n.kind === 'question' && n.target?.id ? (
+      <QuestionNotice
+        key={n.id}
+        n={n}
+        ago={ago(n.createdAt)}
+        onRead={() => !n.readAt && markRead([n.id])}
+        onOpenTerminal={(terminalId) => {
+          navigate('terminals', { focusTerminalId: terminalId });
+          setNotificationsOpen(false);
+        }}
+      />
+    ) : (
     <button key={n.id} className={n.readAt ? styles.item : styles.itemUnread} onClick={() => go(n)} title={targetRoute(n) ? 'Go there' : undefined}>
       <span className={styles.itemIcon}>{KIND_META[n.kind]?.icon ?? '•'}</span>
       <span className={styles.itemText}>
@@ -196,7 +209,7 @@ export function NotificationsPanel() {
       </span>
       <span className={styles.itemAgo}>{ago(n.createdAt)}</span>
     </button>
-  );
+    );
 
   const clear = (readOnly: boolean) =>
     invoke('clear_notifications', { kind: kind === 'all' ? null : kind, readOnly })

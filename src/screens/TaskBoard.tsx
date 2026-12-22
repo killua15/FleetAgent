@@ -330,14 +330,14 @@ export function TaskBoard() {
                   <span
                     className={styles.card}
                     style={{ borderColor: agent?.color }}
-                    title={`${agent?.name ?? 'agent'} · ${card.branch}${card.lastStatus ? ` · ${card.lastStatus}` : ''} — click to open its terminal`}
+                    title={`${agent?.name ?? 'agent'} · ${card.branch}${card.lastStatus ? ` · ${card.lastStatus}` : ''}${card.lastMessage ? `\n\n${card.lastMessage.slice(0, 400)}` : ''}\n\nclick to open its terminal`}
                     onClick={(e) => {
                       e.stopPropagation();
                       openCard(card);
                     }}
                   >
                     <span className={styles.cardDot} style={{ background: agent?.color }} />
-                    {agent?.name ?? 'agent'} · {CARD_STATE_LABEL[card.state]}
+                    {agent?.name ?? 'agent'} · {card.asking ? 'te pregunta' : CARD_STATE_LABEL[card.state]}
                     {card.queuePosition ? ` ${card.queuePosition}.º` : ''}
                   </span>
                 );

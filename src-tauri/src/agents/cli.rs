@@ -1,4 +1,5 @@
-//! `hangar agents` and `hangar agent <slug> [dir] [--here] [--edit|--worktree]`.
+//! `hangar agents`, `hangar agent <slug> [dir] [--here] [--edit|--worktree]`
+//! and `hangar agent <slug> --desk [dir]`.
 //!
 //! Runs before any window exists: the same binary, called with these words,
 //! answers on the console and exits. Opening goes through the running Hangar
@@ -15,6 +16,7 @@ const USAGE: &str = "usage:
   hangar agents                                   list your agents
   hangar agent <name> [dir] [--edit|--worktree]   open it inside Hangar (read-only unless told otherwise)
   hangar agent <name> [dir] --here [--edit]       run it in this terminal
+  hangar agent <name> --desk [dir]                open its desk for the project of dir
   hangar agent <name> --check                     prove its sandbox and tools (no quota spent)";
 
 /// What the words on the command line ask for.
@@ -22,6 +24,7 @@ const USAGE: &str = "usage:
 pub enum Command {
     List,
     Open { slug: String, dir: PathBuf, mode: WorkMode, here: bool },
+    Desk { slug: String, dir: PathBuf },
     Check { slug: String },
     Help,
 }
@@ -42,10 +45,12 @@ fn parse_agent(args: &[String], cwd: &Path) -> Result<Command, String> {
     let mut mode = WorkMode::Read;
     let mut here = false;
     let mut check = false;
+    let mut desk = false;
     for arg in args {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
             "--check" => check = true,
+            "--desk" => desk = true,
             "--here" => here = true,
             "--edit" => mode = WorkMode::Edit,
             "--worktree" => mode = WorkMode::Worktree,
@@ -57,6 +62,9 @@ fn parse_agent(args: &[String], cwd: &Path) -> Result<Command, String> {
     }
     if here && mode == WorkMode::Worktree {
         return Err("--here runs in this directory; a worktree opens inside Hangar (drop --here)".to_string());
+    }
+    if desk && (here || mode != WorkMode::Read) {
+        return Err("a desk opens inside Hangar and edits nothing: --desk takes no other option".to_string());
     }
     let slug = slug.ok_or_else(|| USAGE.to_string())?;
     if check {
@@ -73,6 +81,9 @@ fn parse_agent(args: &[String], cwd: &Path) -> Result<Command, String> {
         }
         None => cwd.to_path_buf(),
     };
+    if desk {
+        return Ok(Command::Desk { slug, dir });
+    }
     Ok(Command::Open { slug, dir, mode, here })
 }
 
@@ -128,6 +139,13 @@ fn execute(command: Command) -> Result<(), String> {
             } else {
                 Err("some checks failed".to_string())
             }
+        }
+        Command::Desk { slug, dir } => {
+            let dir = std::fs::canonicalize(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            ensure_running(&root, true)?;
+            let response = ask(&root, &Request::Desk { slug, path: dir.to_string_lossy().to_string() })?;
+            println!("opened in Hangar: {}", response.title.unwrap_or_default());
+            Ok(())
         }
         Command::Open { slug, dir, mode, here } => {
             let dir = std::fs::canonicalize(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -265,5 +283,7 @@ mod tests {
         assert!(parse(&words("agent x --bogus"), cwd).unwrap().is_err());
         assert!(parse(&words("agent x a b"), cwd).unwrap().is_err());
         assert!(parse(&words("agent x --here --worktree"), cwd).unwrap().is_err());
+        assert_eq!(parse(&words("agent dev-tms --desk apps/web"), cwd).unwrap().unwrap(), Command::Desk { slug: "dev-tms".into(), dir: "/work/apps/web".into() });
+        assert!(parse(&words("agent x --desk --edit"), cwd).unwrap().is_err());
     }
 }

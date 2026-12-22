@@ -281,3 +281,63 @@
     animation-name: sheet-enter;
   }
 }
+
+/* A question an agent asks (spec 5), answered in place. */
+.question {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 4px;
+}
+
+.questionOptions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.option,
+.optionOn {
+  padding: 3px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--txt);
+  font: 500 11.5px var(--font-ui);
+  cursor: pointer;
+}
+
+.optionOn {
+  border-color: var(--acc);
+  background: var(--panel2);
+  color: var(--acc);
+}
+
+.questionInput {
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--txt);
+  font: 500 12px var(--font-ui);
+}
+
+.questionInput:focus {
+  outline: none;
+  border-color: var(--acc);
+}
+
+.answer {
+  padding: 4px 12px;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: var(--acc);
+  color: var(--bg);
+  font: 600 11.5px var(--font-ui);
+  cursor: pointer;
+}
+
+.answer:disabled {
+  opacity: 0.5;
+  cursor: default;
+}

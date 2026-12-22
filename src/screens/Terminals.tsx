@@ -20,6 +20,8 @@ import type { Project, Session } from '../types/session';
 import { TERMINAL_STATE_META, type AutoContinueStatus, type FanOutBranch, type InitCommand, type SuggestedAccount, type TerminalActivity, type TerminalInfo, type TerminalTarget } from '../types/terminal';
 import { formatResumeAt } from '../lib/autoContinue';
 import { publishFocused, publishTerminals, toggleDictation, toggleMarked, useVoiceState } from '../voice/voiceStore';
+import { setNotificationsOpen } from '../lib/notifications';
+import type { AgentQuestion } from '../types/questions';
 import styles from './Terminals.module.css';
 
 
@@ -102,6 +104,20 @@ export function Terminals() {
   // Live agent state per terminal, keyed by id. Seeded once and then driven by
   // events — polling six PTYs for "are you done" would be the wrong shape.
   const [activity, setActivity] = useState<Record<string, TerminalActivity>>({});
+  // Agents waiting for your answer (spec 5): a chip on their panel that opens
+  // the notification where you answer.
+  const [asking, setAsking] = useState<Record<string, AgentQuestion>>({});
+  useEffect(() => {
+    const load = () =>
+      invoke<AgentQuestion[]>('list_agent_questions', { pendingOnly: true })
+        .then((list) => setAsking(Object.fromEntries(list.map((q) => [q.terminalId, q]))))
+        .catch(() => setAsking({}));
+    load();
+    const off = listen('agent-questions-changed', load);
+    return () => {
+      off.then((f) => f());
+    };
+  }, []);
   const [autoContinue, setAutoContinue] = useState<Record<string, AutoContinueStatus>>({});
   // The panel the sidebar last sent you to, highlighted briefly so a click on a
   // row of twelve lands somewhere visible instead of scrolling silently.
@@ -852,9 +868,22 @@ export function Terminals() {
                         <span className={styles.agentChipDot} style={{ background: t.agent.color }} />
                         {t.agent.name}
                         {t.agent.card && <span className={styles.agentChipMode}>{t.agent.card.key}</span>}
+                        {t.agent.desk && <span className={styles.agentChipMode}>mesa</span>}
                         <span className={styles.agentChipAccount}>· {t.accountName}</span>
                         {t.agent.readOnly && <span className={styles.agentChipMode}>plan</span>}
                       </span>
+                    )}
+                    {asking[t.id] && (
+                      <button
+                        className={styles.askingChip}
+                        title={`Te pregunta: ${asking[t.id].questions.map((q) => q.question).join(' · ')} — contéstale en Avisos`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setNotificationsOpen(true);
+                        }}
+                      >
+                        ? te pregunta
+                      </button>
                     )}
                     {!t.agent && t.accountName && t.accountId && (
                       <AccountSwitcher

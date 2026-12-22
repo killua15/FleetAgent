@@ -45,3 +45,18 @@
 .check code { font: 500 11px var(--font-mono); color: var(--mut); }
 .checkOk { color: var(--grn, #34d399); }
 .checkNote { color: var(--dim); font-size: 11px; }
+
+/* Remote Control in the profile (spec 5). */
+.checkRow { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; color: var(--dim); line-height: 1.45; }
+.checkRow b { color: var(--txt); }
+
+/* «Mesa…»: the agent's desk, one per project. */
+.deskPicker {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--txt);
+  font: 500 12px var(--font-ui);
+}

@@ -180,6 +180,11 @@ pub struct Card {
     pub queued_at: String,
     /// 1-based place in the agent's queue, for a queued card.
     pub queue_position: Option<usize>,
+    /// What the agent said when its last turn ended (spec 5, the `Stop` hook).
+    pub last_message: Option<String>,
+    pub last_message_at: Option<String>,
+    /// It asked the user something and waits for the answer (spec 5).
+    pub asking: bool,
 }
 
 impl Card {
@@ -188,7 +193,7 @@ impl Card {
     }
 }
 
-const COLUMNS: &str = "id, agent_id, project_id, source_id, source_kind, external_id, key, title, url, task_json, notes, branch, create_branch, base_branch, feature_json, session_id, terminal_id, conversation_id, state, last_status, queued_at";
+const COLUMNS: &str = "id, agent_id, project_id, source_id, source_kind, external_id, key, title, url, task_json, notes, branch, create_branch, base_branch, feature_json, session_id, terminal_id, conversation_id, state, last_status, queued_at, last_message, last_message_at, EXISTS (SELECT 1 FROM agent_questions q WHERE q.card_id = agent_cards.id AND q.state = 'pending')";
 
 fn row_to_card(r: &rusqlite::Row) -> rusqlite::Result<Card> {
     let feature: Option<String> = r.get(14)?;
@@ -215,6 +220,9 @@ fn row_to_card(r: &rusqlite::Row) -> rusqlite::Result<Card> {
         last_status: r.get(19)?,
         queued_at: r.get(20)?,
         queue_position: None,
+        last_message: r.get(21)?,
+        last_message_at: r.get(22)?,
+        asking: r.get(23)?,
     })
 }
 
@@ -366,6 +374,43 @@ pub fn detach_terminal(conn: &Connection, terminal_id: &str) -> Option<Card> {
     Some(card)
 }
 
+/// What the agent said at the end of its turn, kept short.
+pub fn set_last_message(conn: &Connection, id: &str, text: &str) -> Result<(), String> {
+    const MAX: usize = 4_000;
+    let text = text.trim();
+    let text = if text.chars().count() > MAX { format!("{}…", text.chars().take(MAX).collect::<String>()) } else { text.to_string() };
+    conn.execute("UPDATE agent_cards SET last_message = ?2, last_message_at = ?3 WHERE id = ?1", params![id, text, now()]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Back in the agent's queue, ahead of everything queued (the desk's
+/// `resume_card`): it starts as soon as a slot is free.
+pub fn queue_first(conn: &Connection, id: &str, by: &str) -> Result<(), String> {
+    let first: Option<String> = conn
+        .query_row("SELECT MIN(queued_at) FROM agent_cards WHERE agent_id = (SELECT agent_id FROM agent_cards WHERE id = ?1) AND state = 'queued'", params![id], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    // Just before the first one: RFC 3339 strings order like the times.
+    let at = first
+        .and_then(|f| chrono::DateTime::parse_from_rfc3339(&f).ok())
+        .map(|t| (t - chrono::Duration::milliseconds(1)).with_timezone(&chrono::Utc).to_rfc3339())
+        .unwrap_or_else(now);
+    set_state(conn, id, "queued", by, None, "back in the queue")?;
+    conn.execute("UPDATE agent_cards SET queued_at = ?2 WHERE id = ?1", params![id, at]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The agent's card for a task key in a project, case aside.
+pub fn by_key(conn: &Connection, agent_id: &str, project_id: &str, key: &str) -> Result<Card, String> {
+    conn.query_row(
+        &format!("SELECT {COLUMNS} FROM agent_cards WHERE agent_id = ?1 AND project_id = ?2 AND (key = ?3 COLLATE NOCASE OR external_id = ?3)"),
+        params![agent_id, project_id, key.trim()],
+        row_to_card,
+    )
+    .optional()
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| format!("you have no card '{key}' in this project: see `cards`"))
+}
+
 pub fn remove(conn: &Connection, id: &str) -> Result<(), String> {
     conn.execute("DELETE FROM agent_cards WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
     Ok(())
@@ -472,6 +517,7 @@ pub(crate) mod tests {
         let conn = crate::agents::memory::tests::conn();
         conn.execute_batch("CREATE TABLE open_terminals (id TEXT PRIMARY KEY);").unwrap();
         conn.execute_batch(crate::db::AGENT_CARDS_DDL).unwrap();
+        conn.execute_batch(crate::db::AGENT_DESK_DDL).unwrap();
         conn
     }
 

@@ -15,6 +15,8 @@
 pub mod activity;
 pub mod board;
 pub mod cards;
+pub mod desk;
+pub mod questions;
 pub mod check;
 pub mod cli;
 pub mod commands;
@@ -61,6 +63,10 @@ pub struct Agent {
     /// (`sandbox::DEFAULT_DOMAINS`). Never a code host.
     #[serde(default)]
     pub domains: Vec<String>,
+    /// Its sessions start with `--remote-control`, to follow and answer them
+    /// from the Claude app (spec 5). Off unless the user turns it on.
+    #[serde(default)]
+    pub remote_control: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -83,6 +89,8 @@ pub struct AgentInput {
     pub max_parallel: i64,
     #[serde(default)]
     pub domains: Vec<String>,
+    #[serde(default)]
+    pub remote_control: bool,
 }
 
 /// The longest slug accepted. Long enough for `dev-tms-backend-review`, short
@@ -155,10 +163,11 @@ fn row_to_agent(row: &rusqlite::Row) -> rusqlite::Result<Agent> {
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
         domains: serde_json::from_str(&row.get::<_, String>(13)?).unwrap_or_default(),
+        remote_control: row.get(14)?,
     })
 }
 
-const COLUMNS: &str = "id, slug, name, color, account_id, model, effort, role_prompt, skills_json, dirs_json, max_parallel, created_at, updated_at, domains_json";
+const COLUMNS: &str = "id, slug, name, color, account_id, model, effort, role_prompt, skills_json, dirs_json, max_parallel, created_at, updated_at, domains_json, remote_control";
 
 pub fn list(conn: &Connection) -> Result<Vec<Agent>, String> {
     let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM agents ORDER BY name COLLATE NOCASE")).map_err(|e| e.to_string())?;
@@ -198,8 +207,8 @@ pub fn save(conn: &Connection, input: AgentInput) -> Result<Agent, String> {
             let changed = conn
                 .execute(
                     "UPDATE agents SET slug = ?2, name = ?3, color = ?4, account_id = ?5, model = ?6, effort = ?7, role_prompt = ?8,
-                     skills_json = ?9, dirs_json = ?10, max_parallel = ?11, updated_at = ?12, domains_json = ?13 WHERE id = ?1",
-                    params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now, domains],
+                     skills_json = ?9, dirs_json = ?10, max_parallel = ?11, updated_at = ?12, domains_json = ?13, remote_control = ?14 WHERE id = ?1",
+                    params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now, domains, input.remote_control],
                 )
                 .map_err(|e| e.to_string())?;
             if changed == 0 {
@@ -210,8 +219,8 @@ pub fn save(conn: &Connection, input: AgentInput) -> Result<Agent, String> {
         None => {
             let id = uuid::Uuid::new_v4().to_string();
             conn.execute(
-                &format!("INSERT INTO agents ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13)"),
-                params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now, domains],
+                &format!("INSERT INTO agents ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14)"),
+                params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now, domains, input.remote_control],
             )
             .map_err(|e| e.to_string())?;
             id
@@ -235,6 +244,9 @@ pub struct AgentLaunch {
     pub read_only: bool,
     /// The board card it works (`cards`), when opened from one.
     pub card: Option<CardTag>,
+    /// The project whose desk this is (`desk`, spec 5): hands out and follows
+    /// the cards, and edits nothing.
+    pub desk: Option<String>,
 }
 
 /// The card a terminal works: its id, and the task key the chip shows.
@@ -262,6 +274,18 @@ You were given a task from the project's board. Its brief is in `.hangar/task-<k
 - Move your task with `task_status`: `in_progress` when you start editing, `paused` when you're stuck or waiting for an answer from the user, `in_progress` again when you resume. When you open the merge request with `open_merge_request`, Hangar moves it to in review for you.
 - Only your own task moves, and only along those steps. Never touch another task, its parent, or anything else in the tracker.
 - If Hangar tells you your task was moved outside Hangar and isn't in progress, stop working on it.
+- When you need a decision from the user, ask it with `AskUserQuestion` rather than leaving a question at the end of your turn: Hangar delivers it to the user and moves your task to paused while you wait, and back when they answer. Don't move it yourself for that.
+";
+
+/// What an agent's desk is told (spec 5).
+pub const DESK_RULES: &str = "## Your desk
+
+This session is your desk for this project: where the user hands you work and asks how it goes. You don't program here: you can't edit files, push or move tasks. Each task you work runs in its own card session, with its own worktree and branch.
+
+- `board` lists the tasks assigned to the user in this project; `cards` lists your cards, with their state, queue place, tracker status, pending question and last message.
+- `give_cards` turns tasks into your cards (they queue by your \"in parallel\" limit and start in plan mode); `tell_card` writes to a card's session as if the user had; `pause_card` and `resume_card` stop and resume one.
+- Questions a card asks go to the user, who answers them: tell the user about them, never answer them yourself.
+- When asked how something goes, answer from `cards` (state and last message) instead of guessing.
 ";
 
 /// The chip a terminal carries: enough to draw it and to find the profile.
@@ -273,11 +297,20 @@ pub struct AgentBadge {
     pub color: String,
     pub read_only: bool,
     pub card: Option<CardTag>,
+    /// A desk's terminal (spec 5).
+    pub desk: bool,
 }
 
 impl AgentLaunch {
     pub fn badge(&self) -> AgentBadge {
-        AgentBadge { id: self.agent.id.clone(), name: self.agent.name.clone(), color: self.agent.color.clone(), read_only: self.read_only, card: self.card.clone() }
+        AgentBadge {
+            id: self.agent.id.clone(),
+            name: self.agent.name.clone(),
+            color: self.agent.color.clone(),
+            read_only: self.read_only,
+            card: self.card.clone(),
+            desk: self.desk.is_some(),
+        }
     }
 
     /// The account it runs under, or why it can't open.
@@ -297,7 +330,18 @@ impl AgentLaunch {
         if let Some(effort) = &self.agent.effort {
             args.extend(["--effort".to_string(), effort.clone()]);
         }
-        args.extend(["--name".to_string(), format!("{} · {place}", self.agent.name)]);
+        // «Dev TMS · CU-102», «Dev TMS · Desk»: how it reads in `/resume` and
+        // in the Claude app.
+        let place = match (&self.card, &self.desk) {
+            (Some(card), _) => card.key.clone(),
+            (None, Some(_)) => "Desk".to_string(),
+            _ => place.to_string(),
+        };
+        let name = format!("{} · {place}", self.agent.name);
+        args.extend(["--name".to_string(), name.clone()]);
+        if self.agent.remote_control {
+            args.extend(["--remote-control".to_string(), name]);
+        }
         // Only the servers Hangar hands it: the account's own connectors
         // (ClickUp, the forge, the wiki…) could write where the agent must not.
         args.push("--strict-mcp-config".to_string());
@@ -315,6 +359,9 @@ impl AgentLaunch {
         }
         if self.card.is_some() {
             text.push_str(&format!("\n{CARD_RULES}"));
+        }
+        if self.desk.is_some() {
+            text.push_str(&format!("\n{DESK_RULES}"));
         }
         Some(text)
     }
@@ -345,6 +392,7 @@ mod tests {
             dirs: vec![],
             max_parallel: 3,
             domains: vec![],
+            remote_control: false,
         }
     }
 
@@ -390,7 +438,7 @@ mod tests {
     fn launch_flags_and_role() {
         let conn = conn();
         let agent = save(&conn, input("dev-tms")).unwrap();
-        let launch = AgentLaunch { agent, read_only: true, card: None };
+        let launch = AgentLaunch { agent, read_only: true, card: None, desk: None };
         assert_eq!(launch.cli_args("tms-server"), vec!["--model", "opus", "--name", "Dev TMS · tms-server", "--strict-mcp-config"]);
         let section = launch.role_section().unwrap();
         assert!(section.contains("Implement tasks.") && section.contains("git_push"));

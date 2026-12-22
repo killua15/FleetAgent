@@ -9,6 +9,7 @@ import { useNavigation } from '../nav/NavigationProvider';
 import { providerMeta, type Account } from '../types/account';
 import type { Project } from '../types/session';
 import type { Skill } from '../types/settings';
+import type { TerminalInfo } from '../types/terminal';
 import { AgentNotes } from '../components/AgentNotes';
 import { AgentCards } from '../components/AgentCards';
 import { AGENT_COLORS, CHECK_LABEL, type Agent, type AgentInput, type CheckReport } from '../types/agent';
@@ -40,6 +41,7 @@ function blank(accounts: Account[], used: number): AgentInput {
     dirs: [],
     maxParallel: 3,
     domains: [],
+    remoteControl: false,
   };
 }
 
@@ -118,6 +120,11 @@ export function Agents() {
     setEditing({ ...agent });
   };
 
+  const openDesk = (agent: Agent, projectId: string) =>
+    invoke<TerminalInfo>('open_agent_desk', { agentId: agent.id, projectId, cols: 100, rows: 30 })
+      .then((info) => navigate('terminals', { focusTerminalId: info.id }))
+      .catch((e) => toastError(String(e)));
+
   const duplicate = (agent: Agent) => {
     setSlugTouched(true);
     setEditing({ ...agent, id: null, name: `${agent.name} (copia)`, slug: `${agent.slug}-2`.slice(0, 40) });
@@ -182,6 +189,20 @@ export function Agents() {
                 <Button size="sm" onClick={() => setOpening(agent.id)} disabled={!agent.accountId}>
                   Abrir…
                 </Button>
+                <select
+                  className={styles.deskPicker}
+                  value=""
+                  disabled={!agent.accountId}
+                  title="La mesa del agente: una por proyecto. Reparte, para y retoma sus tarjetas, y te dice cómo va cada una. No edita."
+                  onChange={(e) => e.target.value && openDesk(agent, e.target.value)}
+                >
+                  <option value="">Mesa…</option>
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
                 <Button size="sm" variant="outline" onClick={() => edit(agent)}>
                   Editar
                 </Button>
@@ -386,6 +407,12 @@ export function Agents() {
                 />
                 <span className={styles.hint}>
                   Sus comandos corren en el sandbox de Claude Code: solo llegan a los registros de paquetes (npm, PyPI, crates…) y a estos dominios. Nunca a la forja: Hangar sube y abre la MR por él.
+                </span>
+              </label>
+              <label className={styles.checkRow}>
+                <input type="checkbox" checked={editing.remoteControl ?? false} onChange={(e) => set('remoteControl', e.target.checked)} />
+                <span>
+                  <b>Remote Control</b> — sus sesiones se ven y se contestan desde la app de Claude («{editing.name || 'Agente'} · CU-102»). Las expone a tu cuenta de Claude en el móvil.
                 </span>
               </label>
               <div className={styles.formActions}>

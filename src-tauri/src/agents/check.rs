@@ -216,7 +216,7 @@ fn run_in<R: Runtime>(app: &AppHandle<R>, agent: &super::Agent, dir: &Path) -> R
     std::fs::write(&settings, json!({ "sandbox": sandbox }).to_string()).map_err(|e| e.to_string())?;
 
     let terminal_id = format!("check-{}", uuid::Uuid::new_v4());
-    let grant = super::mcp::Grant { agent_id: agent.id.clone(), agent_name: agent.name.clone(), terminal_id: terminal_id.clone(), cwd: work.clone(), project_id: None, card_id: None };
+    let grant = super::mcp::Grant { agent_id: agent.id.clone(), agent_name: agent.name.clone(), terminal_id: terminal_id.clone(), cwd: work.clone(), project_id: None, card_id: None, desk: None };
     let (token, port) = super::mcp::grant(app, grant).ok_or("Hangar's MCP server is not running")?;
     let mcp = dir.join("mcp.json");
     std::fs::write(&mcp, super::mcp::merged_config(None, port, &[])).map_err(|e| e.to_string())?;

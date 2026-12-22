@@ -26,6 +26,8 @@ pub enum Request {
     Prepare { slug: String, path: String, mode: WorkMode },
     /// Prove the agent's walls without spending quota (`super::check`).
     Check { slug: String },
+    /// Open the agent's desk for the project `path` belongs to (`super::desk`).
+    Desk { slug: String, path: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -132,6 +134,21 @@ async fn answer<R: Runtime>(app: AppHandle<R>, request: Request) -> Result<Respo
                 env: prepared.account_vars,
                 ..Default::default()
             })
+        }
+        Request::Desk { slug, path } => {
+            let agent_id = agent_id(&app, &slug)?;
+            let project_id = {
+                use tauri::Manager;
+                let db = app.state::<crate::db::DbConnection>();
+                let conn = db.0.lock().map_err(|e| e.to_string())?;
+                super::workplace::project_of(&conn, Path::new(&path))?.ok_or_else(|| format!("{path} isn't inside a project of Hangar: a desk is per project"))?
+            };
+            let app2 = app.clone();
+            let info = crate::blocking::run_blocking(move || super::desk::open(&app2, &agent_id, &project_id, 100, 30)).await??;
+            let _ = app.emit("terminal-opened", &info);
+            let _ = app.emit("tray-navigate", serde_json::json!({ "screen": "terminals", "params": { "focusTerminalId": info.id } }));
+            crate::tray::show_main(&app);
+            Ok(Response { ok: true, title: Some(info.title), ..Default::default() })
         }
         Request::Check { slug } => {
             let agent_id = agent_id(&app, &slug)?;

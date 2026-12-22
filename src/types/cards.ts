@@ -32,6 +32,11 @@ export interface AgentCard {
   lastStatus: string | null;
   queuedAt: string;
   queuePosition: number | null;
+  /** What the agent said when its last turn ended. */
+  lastMessage: string | null;
+  lastMessageAt: string | null;
+  /** It asked the user something and waits for the answer. */
+  asking: boolean;
 }
 
 export interface NewCard {
