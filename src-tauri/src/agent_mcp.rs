@@ -27,6 +27,25 @@ pub(crate) struct RemoteServer {
     pub token_env: Option<String>,
 }
 
+/// A local server the CLI starts itself (the chat MCP).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StdioServer {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+/// The chat MCP, when some chat connection is open to agents. Its arguments
+/// are where the database is — never a secret.
+pub(crate) fn chat_server(conn: &Connection, db: &Path) -> Option<StdioServer> {
+    if crate::chat::mcp::for_agents(conn).is_empty() {
+        return None;
+    }
+    let command = std::env::current_exe().ok()?.to_string_lossy().into_owned();
+    let data_dir = std::env::var(crate::app_data::DATA_DIR_ENV).ok();
+    Some(StdioServer { name: crate::chat::mcp::NAME.into(), command, args: crate::chat::mcp::args(db, data_dir.as_deref()) })
+}
+
 /// Everything an agent of this project gets.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AgentMcp {
@@ -35,6 +54,8 @@ pub(crate) struct AgentMcp {
     pub config: Option<PathBuf>,
     /// The same remote servers, for Codex's `-c mcp_servers.*` overrides.
     pub remote: Vec<RemoteServer>,
+    /// The local servers, for Codex too.
+    pub stdio: Vec<StdioServer>,
     /// Their tokens, to put in the process environment.
     pub env: Vec<(String, String)>,
 }
@@ -66,7 +87,12 @@ pub(crate) fn remote_servers(sources: &[AgentServer]) -> (Vec<RemoteServer>, Vec
 /// `http` entry whose header names its variable instead of holding the token.
 /// `None` when there is nothing in it.
 pub(crate) fn config_json(graphify: Option<(&str, &Path)>, remote: &[RemoteServer]) -> Option<String> {
-    if graphify.is_none() && remote.is_empty() {
+    config_json_with(graphify, remote, &[])
+}
+
+/// `config_json`, plus the local servers.
+pub(crate) fn config_json_with(graphify: Option<(&str, &Path)>, remote: &[RemoteServer], stdio: &[StdioServer]) -> Option<String> {
+    if graphify.is_none() && remote.is_empty() && stdio.is_empty() {
         return None;
     }
     let mut servers = serde_json::Map::new();
@@ -80,13 +106,27 @@ pub(crate) fn config_json(graphify: Option<(&str, &Path)>, remote: &[RemoteServe
         }
         servers.insert(server.name.clone(), entry);
     }
+    for server in stdio {
+        servers.insert(server.name.clone(), serde_json::json!({ "type": "stdio", "command": server.command, "args": server.args }));
+    }
     serde_json::to_string_pretty(&serde_json::json!({ "mcpServers": servers })).ok()
 }
 
 /// Codex's overrides for the remote servers. One `-c` per key, each a TOML
 /// value — strings quoted — so `~/.codex/config.toml` is left untouched.
 pub(crate) fn codex_args(remote: &[RemoteServer]) -> Vec<String> {
+    codex_args_with(remote, &[])
+}
+
+/// `codex_args`, plus the local servers (`command` and `args`).
+pub(crate) fn codex_args_with(remote: &[RemoteServer], stdio: &[StdioServer]) -> Vec<String> {
     let mut args = Vec::new();
+    for server in stdio {
+        args.push("-c".to_string());
+        args.push(format!("mcp_servers.{}.command={}", server.name, toml_string(&server.command)));
+        args.push("-c".to_string());
+        args.push(format!("mcp_servers.{}.args=[{}]", server.name, server.args.iter().map(|a| toml_string(a)).collect::<Vec<_>>().join(", ")));
+    }
     for server in remote {
         args.push("-c".to_string());
         args.push(format!("mcp_servers.{}.url={}", server.name, toml_string(&server.url)));
@@ -110,7 +150,8 @@ pub(crate) fn for_project<R: Runtime>(app: &AppHandle<R>, conn: &Connection, pro
     let graphify = crate::commands::graph::graphify_for_project(app, conn, project_id);
     let sources = crate::knowledge_sources::servers_for_project(conn, project_id);
     let (remote, env) = remote_servers(&sources);
-    let Some(json) = config_json(graphify.as_ref().map(|(b, g)| (b.as_str(), g.as_path())), &remote) else {
+    let stdio: Vec<StdioServer> = crate::app_data::root(app).ok().and_then(|root| chat_server(conn, &root.join(crate::app_data::DB_FILE))).into_iter().collect();
+    let Some(json) = config_json_with(graphify.as_ref().map(|(b, g)| (b.as_str(), g.as_path())), &remote, &stdio) else {
         return AgentMcp::default();
     };
     let config = crate::app_data::root(app).ok().and_then(|root| {
@@ -124,7 +165,7 @@ pub(crate) fn for_project<R: Runtime>(app: &AppHandle<R>, conn: &Connection, pro
             }
         }
     });
-    AgentMcp { config, remote, env }
+    AgentMcp { config, remote, env, stdio }
 }
 
 #[cfg(test)]

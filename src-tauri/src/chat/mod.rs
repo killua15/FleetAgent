@@ -12,6 +12,7 @@ pub mod discord;
 pub mod dispatch;
 pub mod google_chat;
 pub mod http;
+pub mod mcp;
 pub mod replies;
 pub mod slack;
 pub mod teams;

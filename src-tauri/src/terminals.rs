@@ -3940,7 +3940,7 @@ mod tests {
             url: "https://docs.example.com/mcp".into(),
             token: Some("ol_api_secret".into()),
         }]);
-        let mcp = crate::agent_mcp::AgentMcp { config: Some("/tmp/hangar/agent-mcp/p1.json".into()), remote, env };
+        let mcp = crate::agent_mcp::AgentMcp { config: Some("/tmp/hangar/agent-mcp/p1.json".into()), remote, env, stdio: Vec::new() };
 
         let claude = AccountForTerminal {
             provider: "claude".to_string(),

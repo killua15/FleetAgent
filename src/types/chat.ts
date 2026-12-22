@@ -29,6 +29,9 @@ export interface ChatConnection {
 /** Answering from the chat is possible for this kind and mode. */
 export const canReply = (kind: ChatKind, mode: ChatMode) => kind === 'telegram' || ((kind === 'slack' || kind === 'discord') && mode === 'bot');
 
+/** Agents can read this chat's history through the chat MCP. */
+export const agentsCanRead = (kind: ChatKind, mode: ChatMode) => (kind === 'slack' || kind === 'discord') && mode === 'bot';
+
 /** What each service needs, on top of sending, to receive answers. */
 export const REPLY_NEEDS: Partial<Record<ChatKind, string>> = {
   slack: 'Añade a tu app los scopes reactions:read, reactions:write y channels:history (groups:history si el canal es privado) y reinstálala.',

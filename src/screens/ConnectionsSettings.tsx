@@ -5,7 +5,7 @@ import { SettingsTabs } from '../components/SettingsTabs';
 import { toastError, toastSuccess } from '../components/ErrorOverlay';
 import { ConfirmDeleteDialog } from '../components/ConfirmDeleteDialog';
 import { Button } from '../components/ui/button';
-import { CHAT_META, DEFAULT_EVENTS, EVENT_LABEL, REPLY_NEEDS, canReply, type ChatConnection, type ChatEvent, type ChatKind, type ChatMode, type FoundChat } from '../types/chat';
+import { CHAT_META, DEFAULT_EVENTS, EVENT_LABEL, REPLY_NEEDS, agentsCanRead, canReply, type ChatConnection, type ChatEvent, type ChatKind, type ChatMode, type FoundChat } from '../types/chat';
 import shared from './TaskSettings.module.css';
 import styles from './DocsSettings.module.css';
 
@@ -149,6 +149,7 @@ export function ConnectionsSettings() {
               </span>
               {c.hasCredential ? <span className={shared.tokenTag}>secreto guardado</span> : <span className={shared.tokenMissing}>no se lee el secreto — vuelve a pegarlo</span>}
               <span className={styles.scope}>{c.config.events.map((e) => EVENT_LABEL[e] ?? e).join(', ') || 'ningún evento'}</span>
+              {c.config.agents === true && <span className={shared.tokenTag}>agentes</span>}
               {c.canReply && c.config.replies === true && (
                 <>
                   <span className={c.config.linkedUser ? shared.tokenTag : shared.tokenMissing}>
@@ -272,6 +273,17 @@ export function ConnectionsSettings() {
                     </span>
                   )}
                 </>
+              )}
+              <label className={styles.check}>
+                <input type="checkbox" checked={form.extra.agents === true} onChange={(e) => setForm({ ...form, extra: { ...form.extra, agents: e.target.checked } })} />
+                Los agentes pueden usar este chat: publicar en él{agentsCanRead(form.kind, form.mode) ? ' y leer sus últimos mensajes' : ''}
+              </label>
+              {form.extra.agents === true && (
+                <span className={shared.hint}>
+                  Las terminales que abras a partir de ahora tendrán el MCP «hangar-chat» con list_chats, send_chat_message
+                  {agentsCanRead(form.kind, form.mode) ? ' y read_chat_messages' : ''}. El agente nunca ve el token: Hangar lo lee del llavero al
+                  enviar. Claude Code te pide permiso antes de cada publicación, salvo que lo autorices.
+                </span>
               )}
               <span className={shared.hint}>
                 El webhook o el token van al llavero de macOS, nunca a la base de datos. Cada aviso lleva el nombre de esta máquina; el mismo aviso no

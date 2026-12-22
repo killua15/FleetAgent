@@ -95,6 +95,16 @@ fn heartbeat(name: &'static str, body: impl Fn() + Send + 'static) {
     });
 }
 
+/// `hangar --chat-mcp …`: the chat MCP for agents (`chat::mcp`), before and
+/// instead of the app.
+pub fn chat_mcp_main(argv: &[String]) -> bool {
+    if !argv.iter().any(|a| a == chat::mcp::FLAG) {
+        return false;
+    }
+    chat::mcp::main(argv);
+    true
+}
+
 pub fn run() {
     let builder = tauri::Builder::default();
     // First, as the plugin asks: a second launch hands over to this one and
