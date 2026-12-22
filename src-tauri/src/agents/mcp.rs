@@ -479,9 +479,10 @@ fn serve_connection<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) -> Re
     let mut tools = listed_tools(&grant);
     if let Some(list) = tools.as_array_mut() {
         list.extend(docs.iter().map(|d| d.def.clone()));
-        // Hangar's own features its profile gives it (spec 13).
-        if let Ok(agent) = with_conn(app, |c| super::get(c, &grant.agent_id)) {
-            list.extend(super::toolbox::tool_defs(&agent));
+        // Hangar's own features (spec 13): all listed, the profile decides
+        // on each call, so turning a block on needs no new session.
+        if grant.main.is_none() {
+            list.extend(super::toolbox::all_defs());
         }
         if let Some(link) = &grant.main {
             list.extend(link.docs.iter().cloned());

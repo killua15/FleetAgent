@@ -64,9 +64,11 @@ fn a_block_off_gives_no_tools_and_read_gives_no_proposals() {
     let none = agent(&conn, "plain", &[], None);
     assert!(tool_names(&none).is_empty());
     let told = rules(&none).unwrap();
-    assert!(told.contains("none of Hangar's tool blocks") && told.contains("HERRAMIENTAS DE HANGAR") && told.contains("reopen this terminal"), "{told}");
+    assert!(told.contains("none of Hangar's tool blocks") && told.contains("HERRAMIENTAS DE HANGAR") && told.contains("no reopening"), "{told}");
     assert!(BLOCKS.iter().all(|b| told.contains(b.label)), "every block it lacks is named");
-    assert!(allowed(&none, "mrs").unwrap_err().contains("doesn't give you"));
+    let refused = allowed(&none, "mrs").unwrap_err();
+    assert!(refused.contains("doesn't give you") && refused.contains("HERRAMIENTAS DE HANGAR") && refused.contains("next call"), "{refused}");
+    assert_eq!(all_defs().len(), BLOCKS.iter().map(|b| b.read.len() + b.propose.len()).sum::<usize>(), "every tool is listed, whatever the profile");
 
     let reader = agent(&conn, "reader", &[("mrs_tasks", "read"), ("code", "propose"), ("bogus", "read")], None);
     let names = tool_names(&reader);
@@ -196,4 +198,25 @@ fn reading_helpers_cut_and_clean() {
     let json = json!({ "changes": [{ "old_path": "a.rs", "new_path": "a.rs", "diff": "@@ -1 +1 @@\n-x\n+y\n" }] });
     assert!(crate::forges::gitlab::changes_as_diff(&json).starts_with("diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@"));
     assert!(usage_text(&conn()).unwrap().starts_with("accounts:"));
+}
+
+#[test]
+fn turning_a_block_on_works_on_the_next_call_and_the_agent_hears_it_once() {
+    let conn = conn();
+    let mut seen = std::collections::HashMap::new();
+    let off = agent(&conn, "late", &[], None);
+    assert!(levels_change(&mut seen, "t1", &off).is_none(), "nothing to say about an empty profile");
+    assert!(allowed(&off, "mr").is_err());
+
+    // The user saves the profile while the terminal stays open.
+    let on = agent(&conn, "late-on", &[("mrs_tasks", "propose")], None);
+    assert!(allowed(&on, "mr").is_ok() && allowed(&on, "propose_mr_comment").is_ok());
+    let told = levels_change(&mut seen, "t1", &on).unwrap();
+    assert!(told.contains("MRs y tareas (read and propose)") && told.contains("right away"), "{told}");
+    assert!(levels_change(&mut seen, "t1", &on).is_none(), "told once");
+
+    // A terminal first seen with blocks on hears them too.
+    assert!(levels_change(&mut seen, "t2", &on).is_some());
+    let cleared = agent(&conn, "late-off", &[], None);
+    assert!(levels_change(&mut seen, "t1", &cleared).unwrap().contains("no longer"));
 }

@@ -114,13 +114,20 @@ fn level<'a>(agent: &'a Agent, block: &str) -> Option<&'a str> {
 fn allowed(agent: &Agent, tool: &str) -> Result<&'static Block, String> {
     let block = block_of(tool).ok_or_else(|| format!("unknown tool '{tool}'"))?;
     match level(agent, block.id) {
-        None => Err(format!("`{tool}` belongs to «{}», which your profile doesn't give you: the user turns it on in Agents", block.label)),
-        Some(READ) if block.propose.contains(&tool) => Err(format!("your profile lets you read «{}» but not propose: the user can change that in Agents", block.label)),
+        None => Err(format!(
+            "`{tool}` belongs to «{}», which your profile doesn't give you. Ask the user to turn it on in Hangar › Agents › your profile › HERRAMIENTAS DE HANGAR: it works on your next call, no need to reopen anything. Don't ask the user to run commands instead.",
+            block.label
+        )),
+        Some(READ) if block.propose.contains(&tool) => Err(format!(
+            "your profile lets you read «{}» but not propose. Ask the user to set it to «leer y proponer» in Hangar › Agents › your profile: it works on your next call.",
+            block.label
+        )),
         Some(_) => Ok(block),
     }
 }
 
 /// The tools the agent's profile gives it.
+#[cfg(test)]
 pub fn tool_names(agent: &Agent) -> Vec<&'static str> {
     BLOCKS
         .iter()
@@ -133,9 +140,43 @@ pub fn tool_names(agent: &Agent) -> Vec<&'static str> {
         .collect()
 }
 
+#[cfg(test)]
 pub fn tool_defs(agent: &Agent) -> Vec<Value> {
     tool_names(agent).into_iter().map(def).collect()
 }
+
+/// Every tool of the catalog. The agent's session asks for its tools once,
+/// when it starts, so they are all listed and each call checks the profile
+/// as it is now: turning a block on works without reopening the terminal.
+pub fn all_defs() -> Vec<Value> {
+    BLOCKS.iter().flat_map(|b| b.read.iter().chain(b.propose.iter())).map(|t| def(t)).collect()
+}
+
+/// What the profile gives, in one line per block: `None` when nothing.
+fn levels_line(agent: &Agent) -> Option<String> {
+    let on: Vec<String> = BLOCKS
+        .iter()
+        .filter_map(|b| level(agent, b.id).map(|l| format!("{} ({})", b.label, if l == PROPOSE { "read and propose" } else { "read only" })))
+        .collect();
+    (!on.is_empty()).then(|| on.join(", "))
+}
+
+/// The terminal's last known levels → a line when they changed since. A first
+/// sighting with blocks on says so too: the session's instructions may predate
+/// the profile.
+pub(crate) fn levels_change(seen: &mut std::collections::HashMap<String, String>, terminal_id: &str, agent: &Agent) -> Option<String> {
+    let now = serde_json::to_string(&agent.tools).unwrap_or_default();
+    let before = seen.insert(terminal_id.to_string(), now.clone());
+    if before.as_deref() == Some(now.as_str()) || (before.is_none() && agent.tools.is_empty()) {
+        return None;
+    }
+    Some(match levels_line(agent) {
+        Some(line) => format!("Hangar — your profile now gives you: {line}. Those tools work right away."),
+        None => "Hangar — your profile no longer gives you any of Hangar's tool blocks.".to_string(),
+    })
+}
+
+static SEEN_LEVELS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::LazyLock::new(Default::default);
 
 fn s(desc: &str) -> Value {
     json!({ "type": "string", "description": desc })
@@ -201,7 +242,7 @@ pub fn rules(agent: &Agent) -> Option<String> {
     }
     if !off.is_empty() {
         text.push_str(&format!(
-            "\nOff in your profile:\n{}\n\nIf your task needs one of these (for example reading a merge request's threads), tell the user to turn that block on in Hangar › Agents › your profile › HERRAMIENTAS DE HANGAR and to reopen this terminal. Don't ask the user to run commands to get around your sandbox.\n",
+            "\nOff in your profile:\n{}\n\nTheir tools are listed but answer how to turn them on. If your task needs one (for example reading a merge request's threads), ask the user to turn that block on in Hangar › Agents › your profile › HERRAMIENTAS DE HANGAR, then call it again: it works at once, no reopening. Don't ask the user to run commands to get around your sandbox.\n",
             off.join("\n")
         ));
     }
@@ -885,8 +926,13 @@ fn proposed<R: Runtime>(app: &AppHandle<R>, agent: &Agent, tool: &str, project_i
 
 /// The line its next message carries about decided proposals.
 pub fn notice<R: Runtime>(app: &AppHandle<R>, grant: &Grant) -> Option<String> {
-    let lines = with_conn(app, |c| news(c, &grant.agent_id)).ok()?;
-    (!lines.is_empty()).then(|| format!("Hangar — your proposals:\n- {}", lines.join("\n- ")))
+    let changed = with_conn(app, |c| super::get(c, &grant.agent_id))
+        .ok()
+        .and_then(|agent| SEEN_LEVELS.lock().ok().and_then(|mut seen| levels_change(&mut seen, &grant.terminal_id, &agent)));
+    let lines = with_conn(app, |c| news(c, &grant.agent_id)).unwrap_or_default();
+    let proposals = (!lines.is_empty()).then(|| format!("Hangar — your proposals:\n- {}", lines.join("\n- ")));
+    let parts: Vec<String> = [changed, proposals].into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
 // ---------------------------------------------------------------- commands
