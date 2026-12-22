@@ -16,6 +16,7 @@ import { AgentMachinesField } from '../components/AgentMachinesField';
 import { AGENT_COLORS, CHECK_LABEL, type Agent, type AgentInput, type CheckReport } from '../types/agent';
 import { slugify } from '../lib/agentFormat';
 import { AgentsActivityPanel } from '../components/AgentsActivityPanel';
+import { ChiefPanel } from '../components/ChiefPanel';
 import styles from './Agents.module.css';
 
 interface ConsoleCommand {
@@ -44,6 +45,8 @@ function blank(accounts: Account[], used: number): AgentInput {
     domains: [],
     remoteControl: false,
     heartbeatMinutes: 10,
+    kind: 'worker',
+    sees: null,
   };
 }
 
@@ -159,6 +162,16 @@ export function Agents() {
           </Button>
         </section>
 
+        {(() => {
+          const chief = agents.find((a) => a.kind === 'chief');
+          return chief ? (
+            <section className={styles.section}>
+              <span className={styles.label}>JEFE</span>
+              <ChiefPanel chief={chief} agents={agents} />
+            </section>
+          ) : null;
+        })()}
+
         {agents.length > 0 && (
           <section className={styles.section}>
             <span className={styles.label}>AHORA</span>
@@ -175,7 +188,10 @@ export function Agents() {
                   {agent.name.slice(0, 1).toUpperCase()}
                 </span>
                 <div className={styles.cardName}>
-                  <b>{agent.name}</b>
+                  <b>
+                    {agent.name}
+                    {agent.kind === 'chief' && <span className={styles.hint}> · jefe</span>}
+                  </b>
                   <code>hangar agent {agent.slug}</code>
                 </div>
               </div>
@@ -188,6 +204,20 @@ export function Agents() {
                 <span className={styles.role}>{agent.rolePrompt.trim() || 'sin rol: solo cuenta y modelo'}</span>
               </div>
               <div className={styles.cardActions}>
+                {agent.kind === 'chief' ? (
+                  <Button
+                    size="sm"
+                    disabled={!agent.accountId}
+                    onClick={() =>
+                      invoke<TerminalInfo>('open_chief', { cols: 100, rows: 30 })
+                        .then((info) => navigate('terminals', { focusTerminalId: info.id }))
+                        .catch((e) => toastError(String(e)))
+                    }
+                  >
+                    Hablar con el jefe
+                  </Button>
+                ) : (
+                  <>
                 <Button size="sm" onClick={() => setOpening(agent.id)} disabled={!agent.accountId}>
                   Abrir…
                 </Button>
@@ -205,6 +235,8 @@ export function Agents() {
                     </option>
                   ))}
                 </select>
+                  </>
+                )}
                 <Button size="sm" variant="outline" onClick={() => edit(agent)}>
                   Editar
                 </Button>
@@ -237,8 +269,8 @@ export function Agents() {
                   </div>
                 );
               })()}
-              <AgentMachinesField agentId={agent.id} />
-              <AgentCards agentId={agent.id} />
+              {agent.kind !== 'chief' && <AgentMachinesField agentId={agent.id} />}
+              {agent.kind !== 'chief' && <AgentCards agentId={agent.id} />}
               <AgentNotes agentId={agent.id} />
             </div>
           ))}
@@ -329,6 +361,43 @@ export function Agents() {
                   ))}
                 </div>
               </div>
+              <label className={styles.field} title="El jefe te propone cómo repartir el trabajo entre los demás agentes y tú lo apruebas. Hay uno como mucho; no tiene tarjetas ni edita.">
+                <span className={styles.label}>TIPO</span>
+                <select className={styles.input} value={editing.kind ?? 'worker'} onChange={(e) => set('kind', e.target.value as AgentInput['kind'])}>
+                  <option value="worker">agente</option>
+                  <option value="chief" disabled={agents.some((a) => a.kind === 'chief' && a.id !== editing.id)}>
+                    jefe{agents.some((a) => a.kind === 'chief' && a.id !== editing.id) ? ' (ya tienes uno)' : ''}
+                  </option>
+                </select>
+              </label>
+              {editing.kind === 'chief' && (
+                <div className={styles.field}>
+                  <span className={styles.label}>VE</span>
+                  <div className={styles.skills}>
+                    <button className={editing.sees === null ? styles.skillOn : styles.skill} onClick={() => set('sees', null)}>
+                      todos
+                    </button>
+                    {agents
+                      .filter((a) => a.kind !== 'chief' && a.id !== editing.id)
+                      .map((a) => {
+                        const on = editing.sees?.includes(a.id) ?? false;
+                        return (
+                          <button
+                            key={a.id}
+                            className={on ? styles.skillOn : styles.skill}
+                            onClick={() => {
+                              const now = editing.sees ?? [];
+                              const next = on ? now.filter((id) => id !== a.id) : [...now, a.id];
+                              set('sees', next.length ? next : null);
+                            }}
+                          >
+                            {a.name}
+                          </button>
+                        );
+                      })}
+                  </div>
+                </div>
+              )}
               <label className={styles.field}>
                 <span className={styles.label}>CUENTA</span>
                 <select className={styles.input} value={editing.accountId ?? ''} onChange={(e) => set('accountId', e.target.value || null)}>
@@ -355,6 +424,8 @@ export function Agents() {
                     ))}
                   </select>
                 </label>
+                {editing.kind !== 'chief' && (
+                <>
                 <label className={styles.field}>
                   <span className={styles.label}>EN PARALELO</span>
                   <input className={styles.input} type="number" min={1} max={10} value={editing.maxParallel} onChange={(e) => set('maxParallel', Number(e.target.value) || 1)} />
@@ -368,6 +439,8 @@ export function Agents() {
                     <option value={30}>cada 30 min</option>
                   </select>
                 </label>
+                </>
+                )}
               </div>
               <label className={styles.field}>
                 <span className={styles.label}>ROL</span>

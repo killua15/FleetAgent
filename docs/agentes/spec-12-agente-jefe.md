@@ -1,6 +1,6 @@
 # Spec 12 · Agente jefe (opcional)
 
-Estado: **aprobada 22-12-2026** · pendiente de implementar · depende de las specs 5 y 6 · plan completo en `agentes-plan.html` (fase 5)
+Estado: **aprobada e implementada 22-12-2026** en la rama `feat/agents` (la prueba con tus agentes reales está pendiente) · depende de las specs 5 y 6 · plan completo en `agentes-plan.html` (fase 5)
 
 **Es opcional.** No existe hasta que lo creas, y sin él todo funciona igual que ahora: cada agente con su mesa por proyecto (spec 5). Vale para cualquier proyecto y gestor de tareas.
 
@@ -94,3 +94,32 @@ Estado: **aprobada 22-12-2026** · pendiente de implementar · depende de las sp
 4. **¿Con qué cuenta y modelo?**
    - Los de su ficha, como cualquier agente (lo que recomiendo).
    - Uno ligero por defecto, porque solo reparte y resume.
+
+## Cómo quedó (implementación, 22-12-2026)
+
+- **Ficha.**
+  - «TIPO: agente / jefe», con un jefe como mucho; la migración 61 añade `agents.kind` y `sees_json`.
+  - Con jefe, la ficha cambia: desaparecen «en paralelo» y «latido» y aparece «VE: todos / los que elijas».
+  - El jefe no tiene latido.
+  - `cards::enqueue` rechaza al jefe venga de donde venga.
+- **Sesión** (`agents/chief.rs`).
+  - Abre en una carpeta vacía propia, con los permisos de la mesa (`Edit` y `Write` denegados), y reanuda su conversación.
+  - No se guarda para reabrirla al reiniciar.
+  - Se llama «<jefe> · Jefe» en `/resume` y en Remote Control.
+  - Como abrirlo es cosa del propio agente, no se puede abrir de otra forma:
+    - la mesa y «Abrir…» se niegan;
+    - `hangar agent <jefe>` abre su sesión;
+    - `--here`, `--edit` y `--worktree` se niegan.
+- **Herramientas** (`listed_tools` en `mcp.rs` decide lo que ve cada terminal):
+  - `agents`, `backlog`, `propose_assignments`, `propose_reassign` y `status`;
+  - más las de memoria (`remember`, `forget_note`, `memory_status`, `propose_decision`);
+  - nada de tarjeta, git, forja ni mesa, y ninguna otra terminal recibe las suyas.
+- **«Dominios».** No son un campo: el jefe juzga por el rol, los directorios habituales y lo que recuerda (spec 3).
+- **Proponer y aprobar.**
+  - Las propuestas se guardan en `chief_proposals`, y una nueva sustituye a la que no habías decidido.
+  - En «Agentes › JEFE» marcas las que apruebas; el resto se rechaza.
+  - Lo aprobado entra en la cola de cada agente como lo haría su mesa, con dependencias y «en paralelo».
+  - Una tarjeta solo se mueve si sigue sin arrancar al aprobar; si no, la propuesta queda caducada con el motivo.
+  - El jefe se entera de lo que decidiste en su siguiente mensaje.
+- **El resumen** de «Agentes › JEFE» cuenta, por agente, las tarjetas por estado y las preguntas que te esperan.
+

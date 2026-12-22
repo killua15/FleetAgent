@@ -17,7 +17,8 @@ const USAGE: &str = "usage:
   hangar agent <name> [dir] [--edit|--worktree]   open it inside Hangar (read-only unless told otherwise)
   hangar agent <name> [dir] --here [--edit]       run it in this terminal
   hangar agent <name> --desk [dir]                open its desk for the project of dir
-  hangar agent <name> --check                     prove its sandbox and tools (no quota spent)";
+  hangar agent <name> --check                     prove its sandbox and tools (no quota spent)
+  hangar agent <chief>                            talk to your chief, in its own session";
 
 /// What the words on the command line ask for.
 #[derive(Debug, Clone, PartialEq)]

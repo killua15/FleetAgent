@@ -24,8 +24,30 @@ export interface Agent {
   /** Minutes between heartbeat rounds over its merge requests; 0 is off.
    * A round reads the forge without any model. */
   heartbeatMinutes: number;
+  /** `chief` (spec 12): proposes how the work is split among the others;
+   * one per user, no cards of its own. */
+  kind: 'worker' | 'chief';
+  /** The agents a chief sees; `null` is all of them. */
+  sees: string[] | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** A split the chief proposes, until the user decides it (spec 12). */
+export interface ChiefProposal {
+  id: string;
+  kind: 'assign' | 'reassign';
+  projectId: string;
+  projectName: string;
+  taskKey: string;
+  taskTitle: string;
+  cardId: string | null;
+  agentId: string;
+  agentName: string;
+  reason: string;
+  state: string;
+  note: string | null;
+  createdAt: string;
 }
 
 export type AgentInput = Omit<Agent, 'id' | 'createdAt' | 'updatedAt'> & { id: string | null };
@@ -81,6 +103,8 @@ export interface AgentBadge {
   card?: { id: string; key: string } | null;
   /** The terminal is the agent's desk for its project (spec 5). */
   desk?: boolean;
+  /** The chief's session (spec 12). */
+  chief?: boolean;
   /** A card sent here by another machine of the account (spec 11). */
   remote?: boolean;
 }
