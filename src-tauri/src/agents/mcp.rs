@@ -43,7 +43,7 @@ const MAX_BODY: usize = 1024 * 1024;
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// What one token may act on.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Grant {
     pub agent_id: String,
     pub agent_name: String,
@@ -56,6 +56,26 @@ pub struct Grant {
     /// The project whose desk this terminal is (`super::desk`): it gets the
     /// desk tools and none of the git or tracker ones.
     pub desk: Option<String>,
+    /// Spec 11, on the main machine: Hangar acts here for a card that runs on
+    /// this other machine of the account (`super::remote`).
+    pub for_machine: Option<String>,
+    /// Spec 11, on the other machine: the main machine this terminal answers
+    /// to, and the rules it sent. Only the git tools run here; everything else
+    /// is asked of the main machine.
+    pub main: Option<MainLink>,
+}
+
+/// The main machine a terminal on another machine answers to (spec 11).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MainLink {
+    pub peer: String,
+    /// The card's id on the main machine.
+    pub card_id: Option<String>,
+    /// The branches it may never push to, as the main machine knows them.
+    pub protected: Vec<String>,
+    pub default_branch: Option<String>,
+    /// Pushed by a Hangar agent before, as the main machine knows it.
+    pub owned: Vec<String>,
 }
 
 /// The running server: its port and the live tokens.
@@ -489,6 +509,24 @@ fn docs_for<R: Runtime>(app: &AppHandle<R>, server: &HangarMcp, grant: &Grant, r
     tools
 }
 
+/// Spec 11: a documentation tool called by a card on another machine, served
+/// here with this machine's tokens (they never travel). Its MCP result as is.
+pub(crate) fn call_docs_tool<R: Runtime>(app: &AppHandle<R>, grant: &Grant, exposed: &str, args: &Value) -> Result<Value, String> {
+    let server = app.try_state::<HangarMcp>().ok_or("the agents server isn't running on the main machine")?;
+    let docs = docs_for(app, &server, grant, false);
+    let doc = docs.iter().find(|d| d.exposed == exposed).ok_or_else(|| format!("unknown tool '{exposed}'"))?;
+    log::info!("agents mcp: {} reads {} through {exposed} (from another machine)", grant.agent_name, doc.url);
+    crate::knowledge_sources::mcp::call_tool(&doc.url, doc.token.as_deref(), &doc.tool, args)
+}
+
+/// Spec 11: the definitions of the documentation tools a card may use, for a
+/// card that runs on another machine (the definitions travel, the tokens
+/// don't).
+pub(crate) fn docs_defs<R: Runtime>(app: &AppHandle<R>, grant: &Grant) -> Vec<Value> {
+    let Some(server) = app.try_state::<HangarMcp>() else { return Vec::new() };
+    docs_for(app, &server, grant, true).into_iter().map(|d| d.def).collect()
+}
+
 fn arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
 }
@@ -551,7 +589,7 @@ pub fn template(cwd: &Path) -> Option<String> {
     candidates.iter().find_map(|c| std::fs::read_to_string(root.join(c)).ok()).filter(|t| !t.trim().is_empty())
 }
 
-fn call_tool<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &str, args: &Value) -> Result<String, String> {
+pub(crate) fn call_tool<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &str, args: &Value) -> Result<String, String> {
     use super::git_tools;
     let cwd = grant.cwd.as_path();
     log::info!("agents mcp: {} ({}) calls {name}", grant.agent_name, grant.terminal_id);
@@ -647,7 +685,14 @@ fn call_tool<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &str, args: &V
             let (card, policy) = with_conn(app, |c| Ok((super::cards::get(c, card_id)?, super::policy::load(c, &super::cards::get(c, card_id)?.project_id))))?;
             let number = card.mr_number.ok_or("your card has no merge request Hangar knows of yet: open it with open_merge_request")?;
             let commit = match arg(args, "commit") {
-                Some(sha) => Some(pushed_commit(cwd, sha, &card.branch)?),
+                Some(sha) => {
+                    // A card on another machine pushed from there (spec 11):
+                    // this copy of the repo learns of the commit first.
+                    if grant.for_machine.is_some() {
+                        let _ = git_tools::fetch(cwd, Some(&card.branch), &git_env(app, grant));
+                    }
+                    Some(pushed_commit(cwd, sha, &card.branch)?)
+                }
                 None => None,
             };
             let repo = crate::forges::parse_repo_from_url(&git_tools::origin_url(cwd)?).ok_or("origin is not a GitHub or GitLab repository Hangar recognises")?;
@@ -683,7 +728,12 @@ fn call_tool<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &str, args: &V
         }
         "open_merge_request" => {
             let title = arg(args, "title").ok_or("a title is required")?;
-            let head = git_tools::current_branch(cwd)?;
+            // A card on another machine (spec 11): its branch, not whatever
+            // this machine's copy of the repo has checked out.
+            let head = match (&grant.for_machine, grant.card_id.as_deref()) {
+                (Some(_), Some(card)) => with_conn(app, |c| super::cards::get(c, card))?.branch,
+                _ => git_tools::current_branch(cwd)?,
+            };
             let origin = git_tools::origin_url(cwd)?;
             let key = git_tools::repo_key(&origin);
             if !with_conn(app, |c| owned(c, &key, &head))? {
@@ -795,7 +845,7 @@ pub fn memory_changes<R: Runtime>(app: &AppHandle<R>, grant: &Grant, untold_only
 /// most, so typing fast doesn't query the wiki on each message.
 const NOTICE_EVERY_SECS: u64 = 300;
 
-fn memory_notice<R: Runtime>(app: &AppHandle<R>, server: &HangarMcp, grant: &Grant) -> String {
+pub(crate) fn memory_notice<R: Runtime>(app: &AppHandle<R>, server: &HangarMcp, grant: &Grant) -> String {
     // A desk hears about its cards on every message: it's a database read.
     let desk = super::desk::notice(app, grant);
     let rest = throttled_notice(app, server, grant);
@@ -803,7 +853,7 @@ fn memory_notice<R: Runtime>(app: &AppHandle<R>, server: &HangarMcp, grant: &Gra
 }
 
 /// `Stop`: what the agent said at the end of its turn, kept on its card.
-fn turn_ended<R: Runtime>(app: &AppHandle<R>, grant: &Grant, input: &Value) {
+pub(crate) fn turn_ended<R: Runtime>(app: &AppHandle<R>, grant: &Grant, input: &Value) {
     let (Some(card_id), Some(text)) = (grant.card_id.as_deref(), input.get("last_assistant_message").and_then(Value::as_str)) else { return };
     if text.trim().is_empty() {
         return;
@@ -948,7 +998,7 @@ mod tests {
         app.manage(crate::db::DbConnection(Mutex::new(conn)));
         let handle = app.handle().clone();
         start(&handle);
-        let g = Grant { agent_id: "a1".into(), agent_name: "Dev".into(), terminal_id: "t9".into(), cwd: std::env::temp_dir(), project_id: Some("p1".into()), card_id: Some(card.id.clone()), desk: None };
+        let g = Grant { agent_id: "a1".into(), agent_name: "Dev".into(), terminal_id: "t9".into(), cwd: std::env::temp_dir(), project_id: Some("p1".into()), card_id: Some(card.id.clone()), desk: None, ..Default::default() };
         let (token, port) = grant(&handle, g).unwrap();
         let hooks = hooks(port);
         let run = |command: &str, input: Value| {

@@ -209,14 +209,71 @@ pub fn ask<R: Runtime>(app: &AppHandle<R>, grant: &Grant, input: &Value) -> Opti
 
 pub(crate) fn ask_for<R: Runtime>(app: &AppHandle<R>, grant: &Grant, input: &Value, wait: Duration) -> Option<Value> {
     let tool_input = input.get("tool_input")?.clone();
-    let questions = tool_input.get("questions").filter(|q| q.as_array().is_some_and(|a| !a.is_empty()))?.clone();
     let id = uuid::Uuid::new_v4().to_string();
     let (tx, rx) = mpsc::channel();
     waiters().get_or_insert_with(HashMap::new).insert(id.clone(), tx);
-    if let Err(e) = with_conn(app, |c| record(c, &id, &grant.terminal_id, grant.card_id.as_deref(), &grant.agent_id, &questions)) {
-        log::warn!("questions: not recorded — {e}");
+    if !open_question(app, grant, &id, &tool_input, false) {
         waiters().get_or_insert_with(HashMap::new).remove(&id);
         return None;
+    }
+
+    let answer = rx.recv_timeout(wait);
+    waiters().get_or_insert_with(HashMap::new).remove(&id);
+    match answer {
+        Ok(answers) => Some(hook_output(&tool_input, &answers)),
+        Err(_) => {
+            // Gone to the terminal (or the terminal closed): the dialog there
+            // takes over; the notification offers to open it.
+            let _ = with_conn(app, |c| c.execute("UPDATE agent_questions SET state = 'expired' WHERE id = ?1 AND state = 'pending'", params![id]).map_err(|e| e.to_string()));
+            changed(app);
+            None
+        }
+    }
+}
+
+/// Spec 11: a question from a card on another machine. Recorded and told
+/// like any other, but nothing here waits on it: that machine asks for the
+/// answer with `ask_poll` until it comes or `WAIT` runs out. Its id, or
+/// `None` when there's nothing to ask.
+pub fn ask_start<R: Runtime>(app: &AppHandle<R>, grant: &Grant, input: &Value) -> Option<String> {
+    let tool_input = input.get("tool_input")?.clone();
+    let id = uuid::Uuid::new_v4().to_string();
+    open_question(app, grant, &id, &tool_input, true).then_some(id)
+}
+
+/// Where a question from another machine stands: `pending`, `answered` (with
+/// the answers), `expired` or `cancelled`. One still pending past `WAIT`
+/// expires here, and the terminal there asks instead.
+pub fn ask_poll<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<Value, String> {
+    let q = with_conn(app, |c| get(c, id))?;
+    if q.state == "pending" {
+        let asked = chrono::DateTime::parse_from_rfc3339(&q.asked_at).map(|t| t.with_timezone(&chrono::Utc)).unwrap_or_else(|_| chrono::Utc::now());
+        if chrono::Utc::now().signed_duration_since(asked).to_std().unwrap_or_default() >= WAIT {
+            with_conn(app, |c| c.execute("UPDATE agent_questions SET state = 'expired' WHERE id = ?1 AND state = 'pending'", params![id]).map_err(|e| e.to_string()))?;
+            changed(app);
+            return Ok(json!({ "state": "expired" }));
+        }
+    }
+    Ok(json!({ "state": q.state, "answers": q.answers }))
+}
+
+fn is_remote(conn: &Connection, id: &str) -> bool {
+    conn.query_row("SELECT remote FROM agent_questions WHERE id = ?1", params![id], |r| r.get::<_, i64>(0)).map(|r| r == 1).unwrap_or(false)
+}
+
+/// Records a question, pauses the card's task for it and tells the user.
+fn open_question<R: Runtime>(app: &AppHandle<R>, grant: &Grant, id: &str, tool_input: &Value, remote: bool) -> bool {
+    let Some(questions) = tool_input.get("questions").filter(|q| q.as_array().is_some_and(|a| !a.is_empty())).cloned() else { return false };
+    let id = id.to_string();
+    if let Err(e) = with_conn(app, |c| {
+        record(c, &id, &grant.terminal_id, grant.card_id.as_deref(), &grant.agent_id, &questions)?;
+        if remote {
+            c.execute("UPDATE agent_questions SET remote = 1 WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }) {
+        log::warn!("questions: not recorded — {e}");
+        return false;
     }
     if let Some(card_id) = grant.card_id.as_deref() {
         if move_for_question(app, card_id, Role::Paused) {
@@ -235,19 +292,7 @@ pub(crate) fn ask_for<R: Runtime>(app: &AppHandle<R>, grant: &Grant, input: &Val
         let _ = app.emit("agent-question", &question);
     }
     changed(app);
-
-    let answer = rx.recv_timeout(wait);
-    waiters().get_or_insert_with(HashMap::new).remove(&id);
-    match answer {
-        Ok(answers) => Some(hook_output(&tool_input, &answers)),
-        Err(_) => {
-            // Gone to the terminal (or the terminal closed): the dialog there
-            // takes over; the notification offers to open it.
-            let _ = with_conn(app, |c| c.execute("UPDATE agent_questions SET state = 'expired' WHERE id = ?1 AND state = 'pending'", params![id]).map_err(|e| e.to_string()));
-            changed(app);
-            None
-        }
-    }
+    true
 }
 
 /// `/asked` (`PostToolUse`): the question is over, however it was answered.
@@ -327,6 +372,15 @@ pub fn answer_agent_question<R: Runtime>(app: AppHandle<R>, id: String, answers:
         return Err("this question isn't waiting any more: answer it in the agent's terminal".to_string());
     }
     let answers = validate_answers(&question.questions, &answers)?;
+    // From another machine (spec 11): nothing waits here; that machine asks
+    // for it with `ask_poll`.
+    if with_conn(&app, |c| Ok(is_remote(c, &id)))? {
+        if !with_conn(&app, |c| mark_answered(c, &id, &answers, "hangar"))? {
+            return Err("this question was already answered".to_string());
+        }
+        changed(&app);
+        return Ok(());
+    }
     let sender = waiters().get_or_insert_with(HashMap::new).get(&id).cloned();
     let Some(sender) = sender else {
         let _ = with_conn(&app, |c| c.execute("UPDATE agent_questions SET state = 'expired' WHERE id = ?1 AND state = 'pending'", params![id]).map_err(|e| e.to_string()));

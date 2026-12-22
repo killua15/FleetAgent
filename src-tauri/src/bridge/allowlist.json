@@ -105,5 +105,8 @@
 
   "_comment_machine": "Level `machine`: the live terminal with raw PTY bytes. Only the account's own machines reach it (bridge/peers.rs); a phone pairs at `launch` at most. The `peer` argument is injected by dispatch from the authenticated sender.",
   "remote_attach_terminal": "machine",
-  "remote_detach_terminal": "machine"
+  "remote_detach_terminal": "machine",
+
+  "_comment_remote_agents": "Spec 11 of the agents: a card on another machine of the account asks its main machine (`remote_agent_call`), and the main machine starts and stops it there. `machine` level, `peer` set by dispatch from the authenticated sender; the main machine also checks the card runs on that machine.",
+  "remote_agent_call": "machine"
 }

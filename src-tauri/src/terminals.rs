@@ -1439,6 +1439,7 @@ pub(crate) fn prepare_launch<R: Runtime>(
             project_id: project_id.clone(),
             card_id: launch.card.as_ref().map(|c| c.id.clone()),
             desk: launch.desk.clone(),
+            ..Default::default()
         };
         if let Some((token, port)) = crate::agents::mcp::grant(app, grant) {
             let base = context.agent_mcp.config.as_ref().and_then(|p| std::fs::read_to_string(p).ok());

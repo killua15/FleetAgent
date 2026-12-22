@@ -682,6 +682,7 @@ mod tests {
             project_id: Some("p1".into()),
             card_id: Some(card.id.clone()),
             desk: None,
+            ..Default::default()
         };
         let q = json!([{ "question": "api or core?", "header": "Place", "options": [{ "label": "api", "description": "" }, { "label": "core", "description": "" }], "multiSelect": false }]);
         let input = json!({ "hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion", "tool_input": { "questions": q } });

@@ -440,6 +440,12 @@ const MIGRATIONS: &[Migration] = &[
         run: card_merges_table,
         transactional: true,
     },
+    Migration {
+        version: 60,
+        name: "agents_on_other_machines",
+        run: remote_agents_columns,
+        transactional: true,
+    },
 ];
 
 /// Whether `table` already has a column named `column`.
@@ -1317,7 +1323,8 @@ pub(crate) const AGENTS_DDL: &str = "CREATE TABLE IF NOT EXISTS agents (
   updated_at   TEXT NOT NULL,
   domains_json TEXT NOT NULL DEFAULT '[]',
   remote_control INTEGER NOT NULL DEFAULT 0,
-  heartbeat_minutes INTEGER NOT NULL DEFAULT 10
+  heartbeat_minutes INTEGER NOT NULL DEFAULT 10,
+  default_machine_id TEXT
 );";
 
 /// Branches an agent of Hangar pushed, so it may push them again — and only
@@ -1416,6 +1423,9 @@ CREATE TABLE IF NOT EXISTS agent_cards (
   stack_base_sha  TEXT,
   sync_state      TEXT,
   sync_note       TEXT,
+  machine_id      TEXT,
+  remote_seen_at  TEXT,
+  remote_paused   INTEGER NOT NULL DEFAULT 0,
   queued_at       TEXT NOT NULL,
   created_at      TEXT NOT NULL,
   updated_at      TEXT NOT NULL,
@@ -1453,6 +1463,7 @@ CREATE TABLE IF NOT EXISTS agent_questions (
   state          TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'answered', 'expired', 'cancelled')),
   answered_by    TEXT,
   moved_task     INTEGER NOT NULL DEFAULT 0,
+  remote         INTEGER NOT NULL DEFAULT 0,
   asked_at       TEXT NOT NULL,
   answered_at    TEXT
 );
@@ -1599,6 +1610,34 @@ CREATE TABLE IF NOT EXISTS card_merges (
 );
 CREATE INDEX IF NOT EXISTS card_merges_card ON card_merges(card_id);
 ";
+
+/// Agents on another machine of the account (spec 11): where a card runs
+/// (NULL: here), when that machine last said it's alive, whether Hangar
+/// paused it because the machine went quiet; each agent's default machine and
+/// the account it uses on each machine; questions asked from another machine.
+pub(crate) const REMOTE_AGENTS_DDL: &str = "
+CREATE TABLE IF NOT EXISTS agent_machine_accounts (
+  agent_id   TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  machine_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  PRIMARY KEY (agent_id, machine_id)
+);
+";
+
+fn remote_agents_columns(conn: &Connection) -> Result<(), String> {
+    for (table, column, ddl) in [
+        ("agent_cards", "machine_id", "ALTER TABLE agent_cards ADD COLUMN machine_id TEXT;"),
+        ("agent_cards", "remote_seen_at", "ALTER TABLE agent_cards ADD COLUMN remote_seen_at TEXT;"),
+        ("agent_cards", "remote_paused", "ALTER TABLE agent_cards ADD COLUMN remote_paused INTEGER NOT NULL DEFAULT 0;"),
+        ("agents", "default_machine_id", "ALTER TABLE agents ADD COLUMN default_machine_id TEXT;"),
+        ("agent_questions", "remote", "ALTER TABLE agent_questions ADD COLUMN remote INTEGER NOT NULL DEFAULT 0;"),
+    ] {
+        if !has_column(conn, table, column)? {
+            conn.execute_batch(ddl).map_err(|e| format!("could not add {table}.{column}: {e}"))?;
+        }
+    }
+    conn.execute_batch(REMOTE_AGENTS_DDL).map_err(|e| format!("could not create agent_machine_accounts: {e}"))
+}
 
 fn card_merges_table(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(CARD_MERGES_DDL).map_err(|e| format!("could not create card_merges: {e}"))

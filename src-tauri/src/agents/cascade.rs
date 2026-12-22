@@ -443,12 +443,19 @@ fn feature_done<R: Runtime>(app: &AppHandle<R>, below: &Card) -> Option<(String,
 /// After a card's own push: whether it now holds what it was behind on (or
 /// in conflict over), so its chip says it's current again.
 pub fn after_push(conn: &Connection, card: &Card, dir: &Path) -> Result<(), String> {
+    after_push_at(conn, card, dir, "HEAD")
+}
+
+/// `after_push` against any tip: `HEAD` in the card's worktree, or
+/// `refs/remotes/origin/<branch>` for a card pushed from another machine
+/// (spec 11), whose worktree isn't here.
+pub fn after_push_at(conn: &Connection, card: &Card, dir: &Path, tip: &str) -> Result<(), String> {
     if !matches!(card.sync_state.as_deref(), Some("behind" | "conflict" | "failed")) {
         return Ok(());
     }
     let Some(target) = cards::target_branch(conn, card) else { return Ok(()) };
     let onto = onto_ref(dir, &target);
-    if git(dir, &["merge-base", "--is-ancestor", &onto, "HEAD"], &[]).is_ok() {
+    if git(dir, &["merge-base", "--is-ancestor", &onto, tip], &[]).is_ok() {
         let tip = git(dir, &["rev-parse", &onto], &[]).ok();
         cards::set_stack_base(conn, &card.id, tip.as_deref())?;
         cards::set_sync(conn, &card.id, Some("current"), Some(&format!("up to date with {target}")))?;

@@ -204,6 +204,12 @@ pub struct Card {
     pub stack_base_sha: Option<String>,
     pub sync_state: Option<String>,
     pub sync_note: Option<String>,
+    /// Spec 11: the machine of the account it runs on (`None`: this one), when
+    /// that machine last said it's alive, and whether Hangar paused it because
+    /// the machine went quiet (it resumes by itself when it's back).
+    pub machine_id: Option<String>,
+    pub remote_seen_at: Option<String>,
+    pub remote_paused: bool,
 }
 
 impl Card {
@@ -212,7 +218,7 @@ impl Card {
     }
 }
 
-const COLUMNS: &str = "id, agent_id, project_id, source_id, source_kind, external_id, key, title, url, task_json, notes, branch, create_branch, base_branch, feature_json, session_id, terminal_id, conversation_id, state, last_status, queued_at, last_message, last_message_at, EXISTS (SELECT 1 FROM agent_questions q WHERE q.card_id = agent_cards.id AND q.state = 'pending'), stacked_on, (SELECT s.key FROM agent_cards s WHERE s.id = agent_cards.stacked_on), waiting, dep_paused, (SELECT m.number FROM card_mrs m WHERE m.card_id = agent_cards.id), (SELECT COUNT(*) FROM mr_threads t WHERE t.card_id = agent_cards.id AND t.state = 'pending'), COALESCE((SELECT m.fixing FROM card_mrs m WHERE m.card_id = agent_cards.id), 0), stack_base_sha, sync_state, sync_note";
+const COLUMNS: &str = "id, agent_id, project_id, source_id, source_kind, external_id, key, title, url, task_json, notes, branch, create_branch, base_branch, feature_json, session_id, terminal_id, conversation_id, state, last_status, queued_at, last_message, last_message_at, EXISTS (SELECT 1 FROM agent_questions q WHERE q.card_id = agent_cards.id AND q.state = 'pending'), stacked_on, (SELECT s.key FROM agent_cards s WHERE s.id = agent_cards.stacked_on), waiting, dep_paused, (SELECT m.number FROM card_mrs m WHERE m.card_id = agent_cards.id), (SELECT COUNT(*) FROM mr_threads t WHERE t.card_id = agent_cards.id AND t.state = 'pending'), COALESCE((SELECT m.fixing FROM card_mrs m WHERE m.card_id = agent_cards.id), 0), stack_base_sha, sync_state, sync_note, machine_id, remote_seen_at, remote_paused";
 
 fn row_to_card(r: &rusqlite::Row) -> rusqlite::Result<Card> {
     let feature: Option<String> = r.get(14)?;
@@ -252,6 +258,9 @@ fn row_to_card(r: &rusqlite::Row) -> rusqlite::Result<Card> {
         stack_base_sha: r.get(31)?,
         sync_state: r.get(32)?,
         sync_note: r.get(33)?,
+        machine_id: r.get(34)?,
+        remote_seen_at: r.get(35)?,
+        remote_paused: r.get::<_, i64>(36)? != 0,
     })
 }
 
