@@ -49,6 +49,8 @@ pub fn init(app: &AppHandle) -> Result<Connection, String> {
     }
     conn.execute_batch(SCHEMA).map_err(|e| format!("could not apply the schema: {e}"))?;
     run_migrations(&conn)?;
+    // Not numbered: see `chat::DDL`.
+    crate::chat::ensure_tables(&conn)?;
     Ok(conn)
 }
 

@@ -16,6 +16,7 @@ mod git_identity;
 mod graph;
 mod handoff;
 mod knowledge_sources;
+mod chat;
 mod login_manager;
 mod memory_pressure;
 mod models;
@@ -611,6 +612,12 @@ pub fn run() {
             factory::prepare::factory_prepare,
             factory::prepare::factory_brain_cleanup_order,
             knowledge_sources::list_knowledge_sources,
+            chat::list_chat_connections,
+            chat::save_chat_connection,
+            chat::set_chat_connection_enabled,
+            chat::delete_chat_connection,
+            chat::test_chat_connection,
+            chat::discover_telegram_chat,
             knowledge_sources::save_knowledge_source,
             knowledge_sources::delete_knowledge_source,
             terminals::list_terminal_states,

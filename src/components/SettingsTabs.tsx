@@ -19,6 +19,7 @@ const TABS: Array<{ screen: ScreenName; label: string }> = [
   { screen: 'rotation-settings', label: 'rotation' },
   { screen: 'task-settings', label: 'tasks' },
   { screen: 'docs-settings', label: 'docs' },
+  { screen: 'connections-settings', label: 'conexiones' },
 ];
 
 interface SettingsTabsProps {
