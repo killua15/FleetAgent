@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '../lib/invoke';
+import type { AgentCard } from '../types/cards';
 import { AppTopBar } from '../components/AppTopBar';
 import { AccountSwitcher } from '../components/AccountSwitcher';
 import { TerminalPane } from '../components/TerminalPane';
@@ -114,6 +115,19 @@ export function Terminals() {
         .catch(() => setAsking({}));
     load();
     const off = listen('agent-questions-changed', load);
+    return () => {
+      off.then((f) => f());
+    };
+  }, []);
+  // Cards fixing review comments (spec 7): a coarse chip on their panel.
+  const [fixing, setFixing] = useState<Record<string, number>>({});
+  useEffect(() => {
+    const load = () =>
+      invoke<AgentCard[]>('list_agent_cards', {})
+        .then((list) => setFixing(Object.fromEntries(list.filter((c) => c.fixing && c.pendingThreads > 0 && c.terminalId).map((c) => [c.terminalId as string, c.pendingThreads]))))
+        .catch(() => setFixing({}));
+    load();
+    const off = listen('agent-cards-changed', load);
     return () => {
       off.then((f) => f());
     };
@@ -884,6 +898,11 @@ export function Terminals() {
                       >
                         ? te pregunta
                       </button>
+                    )}
+                    {!asking[t.id] && fixing[t.id] > 0 && (
+                      <span className={styles.askingChip} style={{ cursor: 'default' }} title="Atiende comentarios de su MR. La tarea sigue en verificar.">
+                        corrigiendo · {fixing[t.id] === 1 ? '1 hilo' : `${fixing[t.id]} hilos`}
+                      </span>
                     )}
                     {!t.agent && t.accountName && t.accountId && (
                       <AccountSwitcher

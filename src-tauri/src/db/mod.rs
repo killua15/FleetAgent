@@ -422,6 +422,12 @@ const MIGRATIONS: &[Migration] = &[
         run: integration_policy_table,
         transactional: true,
     },
+    Migration {
+        version: 57,
+        name: "agent_heartbeat",
+        run: heartbeat_tables,
+        transactional: true,
+    },
 ];
 
 /// Whether `table` already has a column named `column`.
@@ -1298,7 +1304,8 @@ pub(crate) const AGENTS_DDL: &str = "CREATE TABLE IF NOT EXISTS agents (
   created_at   TEXT NOT NULL,
   updated_at   TEXT NOT NULL,
   domains_json TEXT NOT NULL DEFAULT '[]',
-  remote_control INTEGER NOT NULL DEFAULT 0
+  remote_control INTEGER NOT NULL DEFAULT 0,
+  heartbeat_minutes INTEGER NOT NULL DEFAULT 10
 );";
 
 /// Branches an agent of Hangar pushed, so it may push them again — and only
@@ -1509,6 +1516,56 @@ CREATE TABLE IF NOT EXISTS integration_policies (
   updated_at TEXT NOT NULL
 );
 ";
+
+/// The heartbeat (spec 7): each card's merge request, its threads and the
+/// notes Hangar posted for the agent — which is how its replies are told
+/// apart from the user's, though both go out with the same forge account.
+pub(crate) const HEARTBEAT_DDL: &str = "
+CREATE TABLE IF NOT EXISTS card_mrs (
+  card_id         TEXT PRIMARY KEY REFERENCES agent_cards(id) ON DELETE CASCADE,
+  number          INTEGER NOT NULL,
+  url             TEXT NOT NULL DEFAULT '',
+  target          TEXT,
+  state           TEXT NOT NULL DEFAULT 'opened',
+  fixing          INTEGER NOT NULL DEFAULT 0,
+  ready_notified  INTEGER NOT NULL DEFAULT 0,
+  closed_notified INTEGER NOT NULL DEFAULT 0,
+  checked_at      TEXT
+);
+CREATE TABLE IF NOT EXISTS mr_threads (
+  card_id           TEXT NOT NULL REFERENCES agent_cards(id) ON DELETE CASCADE,
+  thread_id         TEXT NOT NULL,
+  kind              TEXT NOT NULL CHECK (kind IN ('diff', 'general', 'review')),
+  path              TEXT,
+  line              INTEGER,
+  resolvable        INTEGER NOT NULL DEFAULT 0,
+  resolved          INTEGER NOT NULL DEFAULT 0,
+  last_other_id     TEXT,
+  last_other_at     TEXT,
+  last_other_author TEXT,
+  last_other_body   TEXT,
+  state             TEXT NOT NULL CHECK (state IN ('pending', 'answered', 'resolved')),
+  notified_note     TEXT,
+  seen_at           TEXT NOT NULL,
+  PRIMARY KEY (card_id, thread_id)
+);
+CREATE TABLE IF NOT EXISTS mr_posted_notes (
+  card_id      TEXT NOT NULL REFERENCES agent_cards(id) ON DELETE CASCADE,
+  thread_id    TEXT NOT NULL,
+  note_id      TEXT NOT NULL,
+  answers_note TEXT,
+  posted_at    TEXT NOT NULL,
+  PRIMARY KEY (card_id, note_id)
+);
+";
+
+fn heartbeat_tables(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(HEARTBEAT_DDL).map_err(|e| format!("could not create the heartbeat tables: {e}"))?;
+    if !has_column(conn, "agents", "heartbeat_minutes")? {
+        conn.execute_batch("ALTER TABLE agents ADD COLUMN heartbeat_minutes INTEGER NOT NULL DEFAULT 10;").map_err(|e| format!("could not add agents.heartbeat_minutes: {e}"))?;
+    }
+    Ok(())
+}
 
 fn integration_policy_table(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(INTEGRATION_POLICY_DDL).map_err(|e| format!("could not create the integration policy table: {e}"))

@@ -28,6 +28,10 @@ pub struct MergeFacts {
     pub pipeline: Option<String>,
     pub conflicts: Option<bool>,
     pub unresolved_threads: Option<usize>,
+    /// Threads Hangar follows that wait for the agent's answer (spec 7);
+    /// `None` outside a card.
+    #[serde(default)]
+    pub pending_threads: Option<usize>,
 }
 
 /// What the forge enforces on its own, for comparing with the policy.
@@ -86,6 +90,7 @@ pub(crate) fn parse_gitlab_facts(mr: &Value, approvals: Option<&Value>, discussi
         approvals_left: approvals.and_then(|a| a.get("approvals_left")).and_then(Value::as_i64),
         pipeline: gitlab_pipeline(mr.pointer("/head_pipeline/status").or_else(|| mr.pointer("/pipeline/status")).and_then(Value::as_str)),
         conflicts: mr.get("has_conflicts").and_then(Value::as_bool),
+        pending_threads: None,
         unresolved_threads: discussions.and_then(Value::as_array).map(|list| {
             list.iter()
                 .filter(|d| d.get("notes").and_then(Value::as_array).is_some_and(|notes| notes.iter().any(|n| n.get("resolvable").and_then(Value::as_bool) == Some(true) && n.get("resolved").and_then(Value::as_bool) != Some(true))))
@@ -188,6 +193,7 @@ pub(crate) fn parse_github_facts(pr: &Value, threads: Option<&Value>) -> MergeFa
             "MERGEABLE" => Some(false),
             _ => None,
         },
+        pending_threads: None,
         unresolved_threads: threads
             .and_then(|t| t.pointer("/data/repository/pullRequest/reviewThreads/nodes"))
             .and_then(Value::as_array)

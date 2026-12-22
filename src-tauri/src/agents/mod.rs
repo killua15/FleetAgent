@@ -17,6 +17,7 @@ pub mod board;
 pub mod cards;
 pub mod deps;
 pub mod policy;
+pub mod heartbeat;
 pub mod desk;
 pub mod questions;
 pub mod check;
@@ -69,6 +70,10 @@ pub struct Agent {
     /// from the Claude app (spec 5). Off unless the user turns it on.
     #[serde(default)]
     pub remote_control: bool,
+    /// Minutes between heartbeat rounds over its merge requests (spec 7); 0
+    /// is off. No model runs in a round.
+    #[serde(default = "default_heartbeat")]
+    pub heartbeat_minutes: i64,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -93,7 +98,16 @@ pub struct AgentInput {
     pub domains: Vec<String>,
     #[serde(default)]
     pub remote_control: bool,
+    #[serde(default = "default_heartbeat")]
+    pub heartbeat_minutes: i64,
 }
+
+pub fn default_heartbeat() -> i64 {
+    10
+}
+
+/// The heartbeat intervals offered: off, 5, 10 or 30 minutes.
+pub const HEARTBEATS: &[i64] = &[0, 5, 10, 30];
 
 /// The longest slug accepted. Long enough for `dev-tms-backend-review`, short
 /// enough to type.
@@ -141,6 +155,9 @@ pub fn validate(input: &AgentInput) -> Result<(), String> {
     if !(1..=10).contains(&input.max_parallel) {
         return Err("parallel cards must be between 1 and 10".to_string());
     }
+    if !HEARTBEATS.contains(&input.heartbeat_minutes) {
+        return Err("the heartbeat is off, 5, 10 or 30 minutes".to_string());
+    }
     // The project's own remotes are checked again at every launch; here only
     // the public code hosts are known.
     sandbox::validate_domains(&input.domains, &[])?;
@@ -166,10 +183,11 @@ fn row_to_agent(row: &rusqlite::Row) -> rusqlite::Result<Agent> {
         updated_at: row.get(12)?,
         domains: serde_json::from_str(&row.get::<_, String>(13)?).unwrap_or_default(),
         remote_control: row.get(14)?,
+        heartbeat_minutes: row.get(15)?,
     })
 }
 
-const COLUMNS: &str = "id, slug, name, color, account_id, model, effort, role_prompt, skills_json, dirs_json, max_parallel, created_at, updated_at, domains_json, remote_control";
+const COLUMNS: &str = "id, slug, name, color, account_id, model, effort, role_prompt, skills_json, dirs_json, max_parallel, created_at, updated_at, domains_json, remote_control, heartbeat_minutes";
 
 pub fn list(conn: &Connection) -> Result<Vec<Agent>, String> {
     let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM agents ORDER BY name COLLATE NOCASE")).map_err(|e| e.to_string())?;
@@ -209,8 +227,8 @@ pub fn save(conn: &Connection, input: AgentInput) -> Result<Agent, String> {
             let changed = conn
                 .execute(
                     "UPDATE agents SET slug = ?2, name = ?3, color = ?4, account_id = ?5, model = ?6, effort = ?7, role_prompt = ?8,
-                     skills_json = ?9, dirs_json = ?10, max_parallel = ?11, updated_at = ?12, domains_json = ?13, remote_control = ?14 WHERE id = ?1",
-                    params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now, domains, input.remote_control],
+                     skills_json = ?9, dirs_json = ?10, max_parallel = ?11, updated_at = ?12, domains_json = ?13, remote_control = ?14, heartbeat_minutes = ?15 WHERE id = ?1",
+                    params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now, domains, input.remote_control, input.heartbeat_minutes],
                 )
                 .map_err(|e| e.to_string())?;
             if changed == 0 {
@@ -221,8 +239,8 @@ pub fn save(conn: &Connection, input: AgentInput) -> Result<Agent, String> {
         None => {
             let id = uuid::Uuid::new_v4().to_string();
             conn.execute(
-                &format!("INSERT INTO agents ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14)"),
-                params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now, domains, input.remote_control],
+                &format!("INSERT INTO agents ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14, ?15)"),
+                params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now, domains, input.remote_control, input.heartbeat_minutes],
             )
             .map_err(|e| e.to_string())?;
             id
@@ -266,6 +284,7 @@ pub const AGENT_RULES: &str = "Your shell commands run in a sandbox: they reach 
 - `git_push` refuses protected branches (the default branch, main, dev, release/*…), branches someone else pushed, and anything that needs a force push. Work on a branch of your own.
 - Nothing lets you merge or approve: people review and merge.
 - Once your merge request is open, `merge_check` tells what it still needs by the project's policy (approvals, threads, pipeline…). It only reads.
+- When review comments arrive, Hangar tells you. Fix them, run the tests, push with `git_push`, then answer each thread with `mr_reply`, passing the commit. If a comment is a question for the user, or a decision that isn't yours, ask the user instead of guessing. Your task stays in review meanwhile: don't move it.
 ";
 
 /// What an agent working a board card is told on top (spec 4).
@@ -397,6 +416,7 @@ mod tests {
             max_parallel: 3,
             domains: vec![],
             remote_control: false,
+            heartbeat_minutes: 10,
         }
     }
 

@@ -1,5 +1,5 @@
 import { cardChip, waitingText } from '../lib/deps';
-import { MergeVerdict } from './MergeVerdict';
+import { CardReview } from './CardReview';
 import { useCallback, useEffect, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '../lib/invoke';
@@ -66,9 +66,9 @@ export function AgentCards({ agentId }: { agentId: string }) {
               >
                 ×
               </button>
-              {c.state === 'review' && (
+              {(c.state === 'review' || c.mrNumber !== null) && c.state !== 'done' && (
                 <div style={{ gridColumn: '1 / -1' }}>
-                  <MergeVerdict cardId={c.id} />
+                  <CardReview card={c} />
                 </div>
               )}
             </li>

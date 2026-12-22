@@ -42,6 +42,7 @@ function blank(accounts: Account[], used: number): AgentInput {
     maxParallel: 3,
     domains: [],
     remoteControl: false,
+    heartbeatMinutes: 10,
   };
 }
 
@@ -355,6 +356,15 @@ export function Agents() {
                 <label className={styles.field}>
                   <span className={styles.label}>EN PARALELO</span>
                   <input className={styles.input} type="number" min={1} max={10} value={editing.maxParallel} onChange={(e) => set('maxParallel', Number(e.target.value) || 1)} />
+                </label>
+                <label className={styles.field} title="Cada cuánto lee, sin modelo y sin gastar cuota, las MRs de sus tarjetas en revisión. Solo despierta a la sesión si hay comentarios sin contestar.">
+                  <span className={styles.label}>LATIDO</span>
+                  <select className={styles.input} value={editing.heartbeatMinutes ?? 10} onChange={(e) => set('heartbeatMinutes', Number(e.target.value))}>
+                    <option value={0}>apagado</option>
+                    <option value={5}>cada 5 min</option>
+                    <option value={10}>cada 10 min</option>
+                    <option value={30}>cada 30 min</option>
+                  </select>
                 </label>
               </div>
               <label className={styles.field}>

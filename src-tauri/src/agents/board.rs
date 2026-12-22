@@ -98,7 +98,10 @@ pub async fn start<R: Runtime>(app: AppHandle<R>, card_id: String, cols: u16, ro
     })
     .await??;
     with_conn(&app, |c| {
-        if matches!(card.state.as_str(), "queued" | "done") {
+        if card.fixing && card.state == "queued" {
+            // Back for review comments (spec 7): still in review, holding a slot.
+            cards::set_state(c, &card.id, "review", "hangar", None, "reopened for review comments")?;
+        } else if matches!(card.state.as_str(), "queued" | "done") {
             let note = stacked_on.as_ref().map(|b| format!("opened, stacked on {}", b.key)).unwrap_or_else(|| "opened".into());
             cards::set_state(c, &card.id, "planning", "hangar", None, &note)?;
         }

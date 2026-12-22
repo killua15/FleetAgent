@@ -131,6 +131,8 @@ pub struct Policy {
     pub delete_branch: bool,
     pub threads: Threads,
     pub tags: Tags,
+    /// Forge users whose comments wake nobody (CI bots…), spec 7.
+    pub ignored_authors: Vec<String>,
 }
 
 impl Default for Policy {
@@ -145,6 +147,7 @@ impl Default for Policy {
             delete_branch: true,
             threads: Threads::AgentResolves,
             tags: Tags::Never,
+            ignored_authors: Vec::new(),
         }
     }
 }
@@ -395,8 +398,17 @@ pub fn check(policy: &Policy, facts: &MergeFacts, forge: Option<&BranchRules>) -
                 conditions.push(cond("approvals", Some(ok), facts.approved_by.join(", "), missing));
             }
             if c.comments || forge.is_some_and(|f| f.threads_required) {
-                let ok = facts.unresolved_threads.map(|n| n == 0);
-                conditions.push(cond("comments", ok, facts.unresolved_threads.map(|n| n.to_string()).unwrap_or_default(), Vec::new()));
+                // A card's merge request is followed thread by thread (spec 7):
+                // nothing pending, and resolved on the forge when the agent is
+                // the one who resolves (or the forge demands it).
+                let forge_demands = forge.is_some_and(|f| f.threads_required);
+                let resolved = facts.unresolved_threads.map(|n| n == 0);
+                let (ok, detail) = match facts.pending_threads {
+                    Some(p) if p > 0 => (Some(false), p.to_string()),
+                    Some(_) if policy.threads == Threads::AuthorResolves && !forge_demands => (Some(true), "0".to_string()),
+                    _ => (resolved, facts.unresolved_threads.map(|n| n.to_string()).unwrap_or_default()),
+                };
+                conditions.push(cond("comments", ok, detail, Vec::new()));
             }
             if c.pipeline || forge.is_some_and(|f| forge_pipeline(f, &facts.target)) {
                 let status = facts.pipeline.clone().unwrap_or_else(|| "none".into());
@@ -458,6 +470,12 @@ use tauri::{AppHandle, Manager, Runtime};
 /// reading the forge again: `(verdict, read_at)`.
 static LAST: Mutex<Option<HashMap<String, (Verdict, String)>>> = Mutex::new(None);
 
+pub fn remember(card_id: &str, verdict: &Verdict) {
+    if let Ok(mut last) = LAST.lock() {
+        last.get_or_insert_with(HashMap::new).insert(card_id.to_string(), (verdict.clone(), chrono::Utc::now().to_rfc3339()));
+    }
+}
+
 pub fn last_verdict(card_id: &str) -> Option<(Verdict, String)> {
     LAST.lock().ok()?.as_ref()?.get(card_id).cloned()
 }
@@ -481,13 +499,18 @@ pub fn verdict_for_card<R: Runtime>(app: &AppHandle<R>, card_id: &str) -> Result
         let (_, repo) = project_repo(&conn, &card.project_id)?;
         (card, policy, repo)
     };
-    let number = crate::forges::merge::find_open(&repo, &card.branch)?.ok_or_else(|| format!("{} has no open merge request from {}", card.key, card.branch))?;
-    let facts = crate::forges::merge::merge_facts(&repo, number)?;
+    let number = match card.mr_number {
+        Some(n) => n,
+        None => crate::forges::merge::find_open(&repo, &card.branch)?.ok_or_else(|| format!("{} has no open merge request from {}", card.key, card.branch))?,
+    };
+    let mut facts = crate::forges::merge::merge_facts(&repo, number)?;
+    // The threads Hangar follows count (spec 7), once a round has read them.
+    if card.mr_number.is_some() {
+        facts.pending_threads = Some(card.pending_threads as usize);
+    }
     let rules = crate::forges::merge::branch_rules(&repo, std::slice::from_ref(&facts.target));
     let verdict = check(&policy, &facts, Some(&rules));
-    if let Ok(mut last) = LAST.lock() {
-        last.get_or_insert_with(HashMap::new).insert(card_id.to_string(), (verdict.clone(), chrono::Utc::now().to_rfc3339()));
-    }
+    remember(card_id, &verdict);
     Ok(verdict)
 }
 
@@ -693,6 +716,26 @@ mod tests {
         let mut merged = facts("dev");
         merged.state = "merged".into();
         assert!(!check(&p, &merged, None).ready);
+    }
+
+    #[test]
+    fn a_cards_threads_count_for_the_comments() {
+        let p = tms();
+        let comments = |f: &MergeFacts, p: &Policy, forge: Option<&BranchRules>| check(p, f, forge).conditions.into_iter().find(|c| c.kind == "comments").unwrap();
+        let mut f = facts("dev");
+        f.pending_threads = Some(2);
+        assert_eq!((comments(&f, &p, None).ok, comments(&f, &p, None).detail.as_str()), (Some(false), "2"));
+        // Nothing pending, but answered threads left unresolved: the agent
+        // resolves them (the default), so it isn't done yet.
+        f.pending_threads = Some(0);
+        f.unresolved_threads = Some(1);
+        assert_eq!(comments(&f, &p, None).ok, Some(false));
+        // When only the author resolves, answering is enough — unless the
+        // forge demands resolved threads.
+        let author = Policy { threads: Threads::AuthorResolves, ..tms() };
+        assert_eq!(comments(&f, &author, None).ok, Some(true));
+        let demands = BranchRules { threads_required: true, ..Default::default() };
+        assert_eq!(comments(&f, &author, Some(&demands)).ok, Some(false));
     }
 
     #[test]

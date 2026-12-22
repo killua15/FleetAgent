@@ -1,8 +1,16 @@
 # Spec 7 · Latido y comentarios de la MR
 
-Estado: **escrita 22-12-2026 · por aprobar** · depende de la spec 4 (y usa la 2 y la 5) · plan completo en `agentes-plan.html` (secciones 6 y 8, «Aprobada con comentarios: hay que resolverlos antes»)
+Estado: **implementada 22-12-2026 · por probar** (rama `feat/agents`) · depende de la spec 4 (y usa la 2 y la 5) · plan completo en `agentes-plan.html` (secciones 6 y 8, «Aprobada con comentarios: hay que resolverlos antes»)
 
 Todo es genérico: cualquier proyecto, en GitLab o GitHub. Technomar con TMS solo sirve de ejemplo.
+
+## Decisiones (22-12-2026)
+
+- **Las respuestas llevan una marca:** «🤖 *Agente de Hangar (nombre)*:».
+- **Se despierta a la sesión tras 2 minutos** sin comentarios nuevos.
+- **El latido es de 10 minutos** por defecto en cada agente.
+- **Autores que se ignoran:** una lista por proyecto, vacía por defecto.
+- **Las respuestas solo se prueban contra la forja simulada.** La prueba real en una MR la haces tú.
 
 ## Problema
 
@@ -143,3 +151,76 @@ Todo es genérico: cualquier proyecto, en GitLab o GitHub. Technomar con TMS sol
 5. **Dónde pruebo las respuestas reales** (escribir en una MR):
    - en un repo de prueba que me digas, en GitLab o GitHub (lo que recomiendo);
    - solo contra la forja simulada, y la prueba real la haces tú.
+
+## Hecho
+
+- **Datos:** la migración 57 crea:
+  - `card_mrs`: la MR de cada tarjeta, `fixing` y los avisos ya dados;
+  - `mr_threads`: cada hilo con su estado;
+  - `mr_posted_notes`: las notas que publicó Hangar y a qué nota contestan;
+  - la columna `agents.heartbeat_minutes`, que vale 10 por defecto.
+- **`forges/threads.rs`:**
+  - la lectura de hilos de GitLab (discussions) y de GitHub (review threads, comentarios generales y cuerpos de revisión), con funciones puras;
+  - la escritura, solo para contestar y resolver;
+  - el trait `ThreadForge`, para poder usar una forja simulada.
+- **`agents/heartbeat.rs`:**
+  - `judge` y `reconcile` deciden el estado de cada hilo: pendiente, contestado o resuelto, y vuelve a pendiente si alguien escribe;
+  - las respuestas propias se reconocen por id, nunca por autor;
+  - los autores ignorados no cuentan;
+  - la espera de 2 minutos sin comentarios;
+  - el mensaje de despertar, en una sola línea;
+  - `round`: avisos de «cumple la política», «se fusionó» (la tarjeta pasa a hecha y el gestor no se toca) y «se cerró», cada uno una sola vez;
+  - `wake`: escribe en el terminal si está abierto; si no, deja el mensaje y pone la tarjeta la primera de la cola;
+  - el vigilante: una vuelta por agente según su latido, y cada minuto para las tarjetas con comentarios esperando la pausa de 2 minutos;
+  - `reply`: la marca «🤖 *Agente de Hangar (nombre)*:», el enlace al commit, y resolver el hilo si lo dice la política.
+- **Tarjeta:**
+  - `mr_threads`, de solo lectura;
+  - `mr_reply`, solo en su propia MR, con el commit comprobado en `origin/<rama>`, como mucho 4000 caracteres, y nada de aprobar, fusionar, cerrar ni editar;
+  - `open_merge_request` registra la MR para el latido;
+  - las reglas de la tarjeta explican qué hacer con los comentarios.
+- **Huecos:**
+  - una tarjeta «corrigiendo» con el terminal abierto ocupa hueco;
+  - al reabrirse por comentarios vuelve a «en revisión», no a «planeando»;
+  - cuando no le queda nada pendiente, libera el hueco, y si su tarea había pasado a en marcha (tras una pregunta) vuelve a verificar.
+- **Spec 2:** la condición «comentarios contestados» usa los hilos de la tarjeta. Pide ningún hilo pendiente, y además todos resueltos en la forja si los resuelve el agente o si la forja lo exige.
+- **Bandeja de PRs:** no repite el aviso de comentarios de una MR de tarjeta.
+- **Mesa:**
+  - `check_merge_requests` da una vuelta ahora;
+  - `cards` dice cuántos hilos tiene pendientes cada tarjeta y si está corrigiendo;
+  - la mesa no tiene `mr_reply` ni `mr_threads`.
+- **Pantallas:**
+  - el latido en la ficha del agente (apagado, 5, 10 o 30 min);
+  - en Agentes, «Revisar ahora», la lista de hilos y «¿Se podría fusionar?»;
+  - el chip «corrigiendo · N hilos» en la tarjeta y en el grid;
+  - «Ignorar a» en «Ajustes del proyecto › Integración».
+
+## Comprobado
+
+- `cargo test --lib`: 1000 en verde. Tests nuevos:
+  - el estado de cada hilo: nuevo, contestado (también fuera del hilo), reabierto, resuelto que vuelve, nota propia, autores ignorados;
+  - la lectura de GitLab y de GitHub;
+  - la espera de 2 minutos;
+  - tres comentarios dan un solo mensaje;
+  - contestar, resolver (o no, si la política dice que resuelve el autor) y los límites de `mr_reply`;
+  - «se fusionó», «se cerró» y «cumple la política», una sola vez;
+  - reabrir con el terminal cerrado y los huecos;
+  - la condición «comentarios contestados» de la spec 2.
+- La prueba «nada fusiona» sigue en verde con las dos herramientas nuevas.
+- Clippy no da avisos en el código nuevo. `tsc` no da errores y `npm test` da 220 en verde.
+- **De punta a punta en Hangar dev, contra una forja simulada** (un `glab` falso en el PATH con una MR de prueba; datos de prueba, que se borraron al terminar):
+  - Se aplicó la migración 57.
+  - En la primera vuelta del latido:
+    - leyó la MR y sus hilos;
+    - dejó pendientes los dos comentarios de personas e ignoró el del bot;
+    - puso la tarjeta la primera de la cola con el mensaje, porque su único hueco estaba ocupado;
+    - marcó la tarjeta como «corrigiendo».
+  - En la vuelta siguiente vio la MR fusionada: la tarjeta pasó a hecha y llegó el aviso «CU-77: !5 was merged». El gestor no se tocó.
+  - En la forja no hubo ninguna escritura (ni POST ni PUT en el registro del `glab` falso).
+
+## Sin comprobar todavía, o fuera
+
+- **Contestar en una MR real.** Decidiste probarlo solo contra la forja simulada: la prueba real la haces tú.
+- **Una sesión real despertada por comentarios** (el mensaje en el terminal o al reabrirse), y `mr_reply` desde esa sesión. Las piezas están probadas por separado, pero no con Claude Code de verdad.
+- **Las pantallas, a mano:** el latido en la ficha, «Revisar ahora», los hilos, «Ignorar a» y el chip del grid.
+- **Ritmo:** una nota nueva se ve en la siguiente vuelta del latido (hasta 10 min por defecto), o al momento con «Revisar ahora» o `check_merge_requests`.
+- **Redirigir y actualizar en cascada las partes apiladas cuando se fusiona una:** spec 8. **Fusionar:** spec 9.

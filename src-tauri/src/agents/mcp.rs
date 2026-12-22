@@ -198,6 +198,27 @@ pub fn tools() -> Value {
             "annotations": { "title": "What the merge request still needs", "readOnlyHint": true, "openWorldHint": true }
         },
         {
+            "name": "mr_threads",
+            "description": "The threads of your card's open merge request, each with its id, where it is, who wrote last and whether it is pending (waiting for your answer), answered or resolved. Read only.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": { "title": "Merge request threads", "readOnlyHint": true, "openWorldHint": true }
+        },
+        {
+            "name": "mr_reply",
+            "description": "Answer one thread of your card's own merge request, after fixing and pushing: say what you did and pass the commit. Hangar adds a mark saying an agent wrote it and a link to the commit (it must be on your pushed branch), and resolves the thread when the project's policy says the agent does. It can't approve, merge, close or edit anything.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread": { "type": "string", "description": "The thread id, from mr_threads or the message that woke you." },
+                    "body": { "type": "string", "description": "What you did, in a few lines (up to 4000 characters)." },
+                    "commit": { "type": "string", "description": "The commit that fixes it, already pushed with git_push." }
+                },
+                "required": ["thread", "body"],
+                "additionalProperties": false
+            },
+            "annotations": { "title": "Answer a thread", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true }
+        },
+        {
             "name": "remember",
             "description": "Save a short working note you'll need again: how to run something, a gotcha, a preference the user stated. It comes back in your instructions next time. Never use it to record something that contradicts the team's documentation, or a decision: propose those with propose_decision.",
             "inputSchema": {
@@ -471,6 +492,18 @@ fn with_conn<R: Runtime, T>(app: &AppHandle<R>, f: impl FnOnce(&Connection) -> R
     f(&conn)
 }
 
+/// The full id of `sha` when it is on the pushed `branch` (its
+/// `origin/<branch>` as the last `git_push` left it).
+fn pushed_commit(cwd: &Path, sha: &str, branch: &str) -> Result<String, String> {
+    if !(4..=40).contains(&sha.len()) || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("'{sha}' is not a commit id"));
+    }
+    let full = crate::commands::pull_requests::git_capture(cwd, &["rev-parse", "--verify", "--quiet", &format!("{sha}^{{commit}}")]).map_err(|_| format!("there is no commit {sha} here"))?;
+    crate::commands::pull_requests::git_capture(cwd, &["merge-base", "--is-ancestor", &full, &format!("refs/remotes/origin/{branch}")])
+        .map_err(|_| format!("{sha} isn't on origin/{branch}: push it with git_push first"))?;
+    Ok(full)
+}
+
 /// Whether a Hangar agent pushed `branch` of the repo before.
 pub fn owned(conn: &Connection, repo_key: &str, branch: &str) -> Result<bool, String> {
     conn.query_row("SELECT 1 FROM agent_branches WHERE repo_key = ?1 AND branch = ?2", params![repo_key, branch], |_| Ok(()))
@@ -550,6 +583,65 @@ fn call_tool<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &str, args: &V
                 format!("Pushed '{branch}' to origin.")
             })
         }
+        "mr_threads" => {
+            let card_id = grant.card_id.as_deref().ok_or("this terminal works no card")?;
+            let card = with_conn(app, |c| super::cards::get(c, card_id))?;
+            let number = card.mr_number.ok_or("your card has no merge request Hangar knows of yet: open it with open_merge_request")?;
+            let repo = crate::forges::parse_repo_from_url(&git_tools::origin_url(cwd)?).ok_or("origin is not a GitHub or GitLab repository Hangar recognises")?;
+            let found = crate::forges::threads::ThreadForge::threads(&crate::forges::threads::Live(repo), number)?;
+            let stored = with_conn(app, |c| {
+                let ignored = super::policy::load(c, &card.project_id).ignored_authors;
+                super::heartbeat::reconcile(c, card_id, &found, &ignored)
+            })?;
+            if stored.is_empty() {
+                return Ok(format!("Merge request !{number} has no threads."));
+            }
+            Ok(stored
+                .iter()
+                .map(|t| {
+                    let place = match (&t.path, t.line) {
+                        (Some(p), Some(l)) => format!(" {p}:{l}"),
+                        (Some(p), None) => format!(" {p}"),
+                        _ => String::new(),
+                    };
+                    format!("[{}] {}{place} — {} · @{}: {}", t.thread_id, t.kind, t.state, t.last_other_author.as_deref().unwrap_or("?"), t.last_other_body.as_deref().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" "))
+                })
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+        "mr_reply" => {
+            let card_id = grant.card_id.as_deref().ok_or("this terminal works no card: mr_reply answers your card's merge request")?;
+            let thread = arg(args, "thread").ok_or("which thread? give its id from mr_threads")?;
+            let body = arg(args, "body").ok_or("say what you did")?;
+            let (card, policy) = with_conn(app, |c| Ok((super::cards::get(c, card_id)?, super::policy::load(c, &super::cards::get(c, card_id)?.project_id))))?;
+            let number = card.mr_number.ok_or("your card has no merge request Hangar knows of yet: open it with open_merge_request")?;
+            let commit = match arg(args, "commit") {
+                Some(sha) => Some(pushed_commit(cwd, sha, &card.branch)?),
+                None => None,
+            };
+            let repo = crate::forges::parse_repo_from_url(&git_tools::origin_url(cwd)?).ok_or("origin is not a GitHub or GitLab repository Hangar recognises")?;
+            let forge = crate::forges::threads::Live(repo);
+            let answers = with_conn(app, |c| {
+                Ok(c.query_row("SELECT last_other_id FROM mr_threads WHERE card_id = ?1 AND thread_id = ?2", params![card_id, thread], |r| r.get::<_, Option<String>>(0)).optional().map_err(|e| e.to_string())?.flatten())
+            })?;
+            let (note, resolved) = super::heartbeat::reply((&card, &policy, &grant.agent_name), &forge, number, thread, body, commit.as_deref())?;
+            let pending = with_conn(app, |c| {
+                super::heartbeat::record_posted(c, card_id, thread, &note, answers.as_deref())?;
+                c.execute("UPDATE mr_threads SET state = ?3 WHERE card_id = ?1 AND thread_id = ?2", params![card_id, thread, if resolved { "resolved" } else { "answered" }]).map_err(|e| e.to_string())?;
+                c.query_row("SELECT COUNT(*) FROM mr_threads WHERE card_id = ?1 AND state = 'pending'", params![card_id], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())
+            })?;
+            let _ = app.emit("agent-cards-changed", ());
+            if pending == 0 {
+                // Nothing left: a round frees the slot and checks the policy.
+                let (app, id) = (app.clone(), card_id.to_string());
+                std::thread::spawn(move || {
+                    if let Err(e) = super::heartbeat::check_card(&app, &id) {
+                        log::warn!("heartbeat after mr_reply: {e}");
+                    }
+                });
+            }
+            Ok(format!("Answered [{thread}]{}. {}", if resolved { " and resolved it" } else { "" }, if pending == 0 { "No thread waits for you any more.".to_string() } else { format!("{pending} thread(s) still wait for an answer.") }))
+        }
         "merge_check" => {
             let card = grant.card_id.as_deref().ok_or("this terminal works no card: merge_check reads your card's merge request")?;
             super::policy::verdict_for_card(app, card).map(|v| super::policy::describe(&v))
@@ -578,6 +670,10 @@ fn call_tool<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &str, args: &V
             let body = arg(args, "body").map(str::to_string).or_else(|| template(cwd)).unwrap_or_default();
             let body = format!("{}\n\n---\n_Opened by the Hangar agent «{}»._", body.trim_end(), grant.agent_name);
             let created = crate::forges::create_change_request(&repo, cwd, &crate::forges::NewChangeRequest { title, body: &body, base: &base, head: &head })?;
+            // The heartbeat watches it from now on (spec 7).
+            if let Some(card) = grant.card_id.as_deref() {
+                with_conn(app, |c| super::heartbeat::record_mr(c, card, created.number, &created.url, Some(&base)))?;
+            }
             let mut text = format!("Opened #{} ({head} → {base}): {}\nYou can't merge or approve it: people review it.", created.number, created.url);
             // The card's task goes to in review with it (`super::board`).
             if let Some(moved) = super::board::merge_request_opened(app, grant.card_id.as_deref(), &head) {
@@ -748,7 +844,7 @@ mod tests {
         assert!(handle_rpc(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), &tools, &mut call).is_none());
         let list = handle_rpc(&rpc("tools/list", json!({})), &tools, &mut call).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["git_fetch", "git_push", "open_merge_request", "merge_check", "remember", "forget_note", "propose_decision", "memory_status"]);
+        assert_eq!(names, vec!["git_fetch", "git_push", "open_merge_request", "merge_check", "mr_threads", "mr_reply", "remember", "forget_note", "propose_decision", "memory_status"]);
         // Nothing merges or approves: a tool named so, other than opening a
         // merge request, may only read (spec 2's `merge_check`).
         for t in list["result"]["tools"].as_array().unwrap() {

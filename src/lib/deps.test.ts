@@ -24,6 +24,9 @@ describe('cardChip', () => {
     expect(cardChip({ ...base, waiting: 'waits for CU-1 (backlog)' })).toBe('espera a CU-1 (backlog)');
     expect(cardChip({ ...base, state: 'paused', depPaused: true, waiting: 'CU-1 is pausa' })).toBe('CU-1 está en pausa');
     expect(cardChip({ ...base, state: 'working', stackedOnKey: 'CU-1' })).toMatch(/apilada sobre CU-1$/);
+    expect(cardChip({ ...base, state: 'review', fixing: true, pendingThreads: 3 })).toBe('corrigiendo · 3 hilos');
+    expect(cardChip({ ...base, state: 'review', pendingThreads: 1 })).toBe('en revisión · 1 hilo sin contestar');
+    expect(cardChip({ ...base, state: 'review', pendingThreads: 0, fixing: true })).toMatch(/revisi/);
   });
 });
 

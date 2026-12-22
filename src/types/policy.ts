@@ -28,6 +28,8 @@ export interface Policy {
   deleteBranch: boolean;
   threads: 'agent_resolves' | 'author_resolves';
   tags: 'never';
+  /** Forge users whose comments wake nobody (spec 7). */
+  ignoredAuthors: string[];
 }
 
 export interface PolicyView {

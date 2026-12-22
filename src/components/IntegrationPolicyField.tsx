@@ -84,7 +84,7 @@ export function IntegrationPolicyField({ projectId }: { projectId: string }) {
     change({ ...policy, targets: policy.targets.map((x, j) => (j === i ? fixed : x)) });
   };
   // Labels are typed as a comma list: empty pieces are dropped when sent.
-  const clean = (p: Policy): Policy => ({ ...p, targets: p.targets.map((t) => ({ ...t, conditions: { ...t.conditions, labels: t.conditions.labels.map((l) => l.trim()).filter(Boolean) } })) });
+  const clean = (p: Policy): Policy => ({ ...p, ignoredAuthors: (p.ignoredAuthors ?? []).map((a) => a.trim()).filter(Boolean), targets: p.targets.map((t) => ({ ...t, conditions: { ...t.conditions, labels: t.conditions.labels.map((l) => l.trim()).filter(Boolean) } })) });
   const users = policy.approvers.users;
   const need = policy.approvers.need;
 
@@ -314,6 +314,17 @@ export function IntegrationPolicyField({ projectId }: { projectId: string }) {
             <option value="author_resolves">solo los resuelve quien comentó</option>
           </select>
         </div>
+        <div style={row}>
+          <span className={styles.roleName}>Ignorar a</span>
+          <input
+            className={styles.input}
+            style={{ flex: 1, minWidth: 200 }}
+            placeholder="bots de CI, separados por comas (vacío: nadie)"
+            value={(policy.ignoredAuthors ?? []).join(', ')}
+            onChange={(e) => change({ ...policy, ignoredAuthors: e.target.value.split(',').map((a) => a.trim().replace(/^@/, '')).filter((a, i, all) => a !== '' || i === all.length - 1) })}
+          />
+        </div>
+        <span className={styles.note}>Sus comentarios en las MRs de las tarjetas no despiertan a nadie.</span>
         <div style={row}>
           <span className={styles.roleName}>Tags</span>
           <span className={styles.note}>🔒 nunca (un tag publica en producción)</span>

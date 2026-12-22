@@ -21,6 +21,9 @@ export interface Agent {
   /** Its sessions start with `--remote-control`, to follow and answer them
    * from the Claude app. Off by default. */
   remoteControl: boolean;
+  /** Minutes between heartbeat rounds over its merge requests; 0 is off.
+   * A round reads the forge without any model. */
+  heartbeatMinutes: number;
   createdAt: string;
   updatedAt: string;
 }

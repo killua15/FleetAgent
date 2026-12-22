@@ -1567,7 +1567,19 @@ fn poll_open_prs<R: Runtime>(app: &AppHandle<R>, host: Option<&str>, force: bool
                 }),
                 None => forges::fetch_single_pr_facts(&repo, number),
             };
+            // A card's merge request is the heartbeat's (spec 7): the card is
+            // told, so the generic notice would only repeat it.
+            let of_a_card = {
+                let conn = db.0.lock().ok();
+                conn.and_then(|c| {
+                    c.query_row("SELECT 1 FROM card_mrs m JOIN agent_cards a ON a.id = m.card_id WHERE a.project_id = ?1 AND m.number = ?2", params![project_id, number], |_| Ok(())).ok()
+                })
+                .is_some()
+            };
             match check_pr_comments_with(&db, pr, facts) {
+                Ok(comments) if !comments.is_empty() && of_a_card => {
+                    let _ = app.emit("pr-comments-found", serde_json::json!({ "sessionId": session_id, "comments": comments }));
+                }
                 Ok(comments) if !comments.is_empty() => {
                     let _ = app.emit("pr-comments-found", serde_json::json!({ "sessionId": session_id, "comments": comments }));
                     crate::notifications::record(

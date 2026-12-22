@@ -172,6 +172,7 @@ pub fn run() {
             agents::mcp::start(app.handle());
             // Reads the trackers' statuses for the cards' dependencies (spec 6).
             agents::deps::watch(app.handle().clone());
+            agents::heartbeat::watch(app.handle().clone());
             app.manage(RestoreGuard::new());
             app.manage(task_sources::cache::TaskCache::new());
             // The PID file sits with the database, so a dev instance
@@ -549,6 +550,8 @@ pub fn run() {
             agents::policy::save_integration_policy,
             agents::policy::compare_integration_policy,
             agents::policy::merge_verdict,
+            agents::heartbeat::card_threads,
+            agents::heartbeat::check_card_now,
             agents::questions::list_agent_questions,
             agents::questions::get_agent_question,
             agents::questions::answer_agent_question,

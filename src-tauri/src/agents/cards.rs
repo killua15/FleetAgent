@@ -193,6 +193,11 @@ pub struct Card {
     /// Hangar paused it because a dependency went back; it comes back by
     /// itself when the dependency allows it again.
     pub dep_paused: bool,
+    /// Its open merge request (spec 7), threads still waiting for an
+    /// answer, and whether it was woken to work on them.
+    pub mr_number: Option<i64>,
+    pub pending_threads: i64,
+    pub fixing: bool,
 }
 
 impl Card {
@@ -201,7 +206,7 @@ impl Card {
     }
 }
 
-const COLUMNS: &str = "id, agent_id, project_id, source_id, source_kind, external_id, key, title, url, task_json, notes, branch, create_branch, base_branch, feature_json, session_id, terminal_id, conversation_id, state, last_status, queued_at, last_message, last_message_at, EXISTS (SELECT 1 FROM agent_questions q WHERE q.card_id = agent_cards.id AND q.state = 'pending'), stacked_on, (SELECT s.key FROM agent_cards s WHERE s.id = agent_cards.stacked_on), waiting, dep_paused";
+const COLUMNS: &str = "id, agent_id, project_id, source_id, source_kind, external_id, key, title, url, task_json, notes, branch, create_branch, base_branch, feature_json, session_id, terminal_id, conversation_id, state, last_status, queued_at, last_message, last_message_at, EXISTS (SELECT 1 FROM agent_questions q WHERE q.card_id = agent_cards.id AND q.state = 'pending'), stacked_on, (SELECT s.key FROM agent_cards s WHERE s.id = agent_cards.stacked_on), waiting, dep_paused, (SELECT m.number FROM card_mrs m WHERE m.card_id = agent_cards.id), (SELECT COUNT(*) FROM mr_threads t WHERE t.card_id = agent_cards.id AND t.state = 'pending'), COALESCE((SELECT m.fixing FROM card_mrs m WHERE m.card_id = agent_cards.id), 0)";
 
 fn row_to_card(r: &rusqlite::Row) -> rusqlite::Result<Card> {
     let feature: Option<String> = r.get(14)?;
@@ -235,6 +240,9 @@ fn row_to_card(r: &rusqlite::Row) -> rusqlite::Result<Card> {
         stacked_on_key: r.get(25)?,
         waiting: r.get(26)?,
         dep_paused: r.get(27)?,
+        mr_number: r.get(28)?,
+        pending_threads: r.get(29)?,
+        fixing: r.get::<_, i64>(30)? != 0,
     })
 }
 
@@ -335,7 +343,8 @@ pub fn enqueue(conn: &Connection, agent_id: &str, project_id: &str, new: &NewCar
 /// How many slots the agent's cards hold: planning or working, terminal open.
 pub fn slots_used(conn: &Connection, agent_id: &str) -> Result<i64, String> {
     conn.query_row(
-        "SELECT COUNT(*) FROM agent_cards WHERE agent_id = ?1 AND state IN ('planning', 'working') AND terminal_id IS NOT NULL",
+        "SELECT COUNT(*) FROM agent_cards WHERE agent_id = ?1 AND terminal_id IS NOT NULL
+         AND (state IN ('planning', 'working') OR (state = 'review' AND EXISTS (SELECT 1 FROM card_mrs m WHERE m.card_id = agent_cards.id AND m.fixing = 1)))",
         params![agent_id],
         |r| r.get(0),
     )
@@ -545,6 +554,7 @@ pub(crate) mod tests {
         conn.execute_batch(crate::db::AGENT_CARDS_DDL).unwrap();
         conn.execute_batch(crate::db::AGENT_DESK_DDL).unwrap();
         conn.execute_batch(crate::db::AGENT_DEPS_DDL).unwrap();
+        conn.execute_batch(crate::db::HEARTBEAT_DDL).unwrap();
         conn
     }
 

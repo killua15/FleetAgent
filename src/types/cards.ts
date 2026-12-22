@@ -44,6 +44,11 @@ export interface AgentCard {
   waiting: string | null;
   /** Paused by Hangar for a dependency; it comes back by itself. */
   depPaused: boolean;
+  /** Its open merge request, threads waiting for the agent's answer, and
+   * whether it was woken to work on them (spec 7). */
+  mrNumber: number | null;
+  pendingThreads: number;
+  fixing: boolean;
 }
 
 export interface NewCard {
@@ -86,3 +91,28 @@ export const STATUS_ROLES: { key: keyof RoleMap; label: string; hint: string }[]
   { key: 'paused', label: 'Pausa', hint: 'atascado o esperando tu respuesta' },
   { key: 'inReview', label: 'En revisión', hint: 'con la MR abierta (lo mueve Hangar)' },
 ];
+
+/** A thread of a card's merge request, as the heartbeat follows it. */
+export interface MrThread {
+  threadId: string;
+  kind: 'diff' | 'general' | 'review';
+  path: string | null;
+  line: number | null;
+  resolvable: boolean;
+  resolved: boolean;
+  lastOtherId: string | null;
+  lastOtherAt: string | null;
+  lastOtherAuthor: string | null;
+  lastOtherBody: string | null;
+  state: 'pending' | 'answered' | 'resolved';
+  notifiedNote: string | null;
+}
+
+export interface RoundView {
+  woke: boolean;
+  pending: number;
+  merged: boolean;
+  closed: boolean;
+  ready: boolean;
+  none: boolean;
+}

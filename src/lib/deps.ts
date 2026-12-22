@@ -19,9 +19,13 @@ export function waitingText(reason: string): string {
 
 /** The chip's words for a card: a question first, then why it waits, then
  * its state (and what it's stacked on). */
-export function cardChip(card: Pick<AgentCard, 'asking' | 'waiting' | 'state' | 'stackedOnKey' | 'depPaused'>): string {
+export function cardChip(card: Pick<AgentCard, 'asking' | 'waiting' | 'state' | 'stackedOnKey' | 'depPaused'> & Partial<Pick<AgentCard, 'fixing' | 'pendingThreads'>>): string {
   if (card.asking) return 'te pregunta';
+  const pending = card.pendingThreads ?? 0;
+  const threads = pending === 1 ? '1 hilo' : `${pending} hilos`;
+  if (card.fixing && pending > 0 && card.state !== 'done') return `corrigiendo · ${threads}`;
   if (card.waiting && (card.state === 'queued' || card.depPaused)) return waitingText(card.waiting);
+  if (card.state === 'review' && pending > 0) return `en revisión · ${threads} sin contestar`;
   const label = CARD_STATE_LABEL[card.state];
   return card.stackedOnKey && card.state !== 'done' ? `${label} · apilada sobre ${card.stackedOnKey}` : label;
 }

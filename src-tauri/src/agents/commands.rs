@@ -17,7 +17,10 @@ pub fn list_agents(db: State<DbConnection>) -> Result<Vec<Agent>, String> {
 #[tauri::command]
 pub fn save_agent(db: State<DbConnection>, input: AgentInput) -> Result<Agent, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
-    super::save(&conn, input)
+    let saved = super::save(&conn, input)?;
+    // A new heartbeat interval counts from now (spec 7).
+    super::heartbeat::nudge();
+    Ok(saved)
 }
 
 #[tauri::command]

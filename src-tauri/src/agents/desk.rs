@@ -16,13 +16,20 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 /// The desk tools, by name.
-pub const TOOLS: [&str; 8] = ["board", "cards", "give_cards", "tell_card", "pause_card", "resume_card", "dependencies", "propose_dependency"];
+pub const TOOLS: [&str; 9] = ["board", "cards", "give_cards", "tell_card", "pause_card", "resume_card", "dependencies", "propose_dependency", "check_merge_requests"];
 
 /// Tools a desk never gets, refused even if called by name.
-pub const DENIED: [&str; 4] = ["git_fetch", "git_push", "open_merge_request", "task_status"];
+pub const DENIED: [&str; 6] = ["git_fetch", "git_push", "open_merge_request", "task_status", "mr_reply", "mr_threads"];
 
 /// A message for a card that wasn't open, typed in when it opens.
 static PENDING: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+/// Leaves a message for a card that isn't open (the heartbeat, spec 7).
+pub(crate) fn leave_message(card_id: &str, text: &str) {
+    if let Ok(mut pending) = PENDING.lock() {
+        pending.get_or_insert_with(HashMap::new).insert(card_id.to_string(), text.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+}
 
 pub(crate) fn take_pending(card_id: &str) -> Option<String> {
     PENDING.lock().ok()?.get_or_insert_with(HashMap::new).remove(card_id)
@@ -89,6 +96,9 @@ pub fn tool_defs() -> Vec<Value> {
                 "reason": { "type": "string", "description": "Why, in one sentence the user will read" } },
                 "required": ["task", "depends_on", "reason"], "additionalProperties": false },
             "annotations": { "title": "Propose a dependency", "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false } }),
+        json!({ "name": "check_merge_requests", "description": "Run a heartbeat round now over your cards' merge requests in this project: reads their threads and state (no model), wakes a card whose comments wait for an answer, and says what each one still needs. Never merges or approves.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": { "title": "Check merge requests now", "readOnlyHint": false, "destructiveHint": false, "openWorldHint": true } }),
     ]
 }
 
@@ -256,6 +266,28 @@ pub fn call<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &str, args: &Va
         "pause_card" => key().and_then(|k| pause(app, grant, project, k)),
         "resume_card" => key().and_then(|k| resume(app, grant, project, k, None)),
         "dependencies" => dependencies(app, project),
+        "check_merge_requests" => {
+            let rounds = super::heartbeat::check_agent(app, &grant.agent_id, Some(project));
+            if rounds.is_empty() {
+                return Some(Ok("None of your cards in this project has a merge request to watch.".to_string()));
+            }
+            let lines = rounds
+                .into_iter()
+                .map(|(id, r)| {
+                    let key = with_conn(app, |c| cards::get(c, &id)).map(|c| c.key).unwrap_or(id);
+                    match r {
+                        Ok(r) if r.merged => format!("{key}: merged — its card is done."),
+                        Ok(r) if r.closed => format!("{key}: closed without merging."),
+                        Ok(r) if r.woke.is_some() => format!("{key}: {} thread(s) wait for an answer — its session was told.", r.pending),
+                        Ok(r) if r.pending > 0 => format!("{key}: {} thread(s) wait for an answer (told already, or waiting two quiet minutes).", r.pending),
+                        Ok(r) if r.ready => format!("{key}: every thread answered; it meets the policy — a person merges it."),
+                        Ok(_) => format!("{key}: every thread answered."),
+                        Err(e) => format!("{key}: couldn't be read — {e}"),
+                    }
+                })
+                .collect::<Vec<_>>();
+            Ok(lines.join("\n"))
+        }
         "propose_dependency" => {
             let text = |name: &str| args.get(name).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
             match (text("task"), text("depends_on"), text("reason")) {
@@ -353,6 +385,13 @@ pub fn describe_card(card: &Card, question: Option<&str>) -> String {
         line.push_str(&format!(" · stacked on {below}"));
     }
     line.push_str(&format!(" · branch {}", card.branch));
+    if let Some(n) = card.mr_number {
+        line.push_str(&match (card.pending_threads, card.fixing) {
+            (0, _) => format!(" · MR !{n}: every thread answered"),
+            (p, true) => format!(" · MR !{n}: fixing, {p} thread(s) pending"),
+            (p, false) => format!(" · MR !{n}: {p} thread(s) pending"),
+        });
+    }
     if let Some((v, at)) = super::policy::last_verdict(&card.id) {
         let missing: Vec<&str> = v.conditions.iter().filter(|c| c.ok != Some(true)).map(|c| c.kind).collect();
         line.push_str(&if missing.is_empty() { format!(" · MR !{} meets the policy ({at})", v.number) } else { format!(" · MR !{} still needs: {} ({at})", v.number, missing.join(", ")) });
