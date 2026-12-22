@@ -12,6 +12,7 @@
 //! 7,319), throwing away every working instruction the CLI ships with, while
 //! the appended file survives with or without it.
 
+pub mod activity;
 pub mod cli;
 pub mod commands;
 pub mod ipc;

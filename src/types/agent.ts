@@ -59,3 +59,44 @@ export const MODE_LABEL: Record<WorkMode, { label: string; hint: string }> = {
 };
 
 export const AGENT_COLORS = ['#2dd4bf', '#a78bfa', '#fbbf24', '#fb7185', '#60a5fa', '#34d399', '#f97316', '#e879f9'];
+
+/** One thing an agent did, read from its transcript. */
+export interface AgentAction {
+  at: string | null;
+  kind: 'read' | 'edit' | 'run' | 'search' | 'web' | 'agent' | 'other';
+  tool: string;
+  detail: string;
+}
+
+export interface SessionActivity {
+  terminalId: string;
+  title: string;
+  cwd: string;
+  place: 'worktree' | 'project' | 'directory';
+  readOnly: boolean;
+  state: 'working' | 'waiting' | 'idle' | 'exited';
+  /** What Claude Code says it is doing — the terminal title. */
+  now: string | null;
+  startedAt: string | null;
+  tokens: number;
+  contextTokens: number;
+  contextPct: number;
+  /** Newest first. */
+  recent: AgentAction[];
+  question: string | null;
+}
+
+export interface AgentActivity {
+  agentId: string;
+  sessions: SessionActivity[];
+}
+
+export const ACTION_VERB: Record<AgentAction['kind'], string> = {
+  read: 'leyó',
+  edit: 'editó',
+  run: 'ejecutó',
+  search: 'buscó',
+  web: 'consultó',
+  agent: 'lanzó un subagente:',
+  other: 'usó',
+};

@@ -44,6 +44,13 @@ Hoy un terminal de Hangar es *cuenta + proyecto (o sesión)*. Hay tres cosas que
    - `--edit` y `--worktree` eligen dónde trabaja; sin ellos, solo lectura.
 6. **Se ve en la rejilla y se restaura**: la cabecera del panel muestra el nombre y el color del agente. Al reabrir Hangar, el terminal del agente vuelve con `--resume`, igual que los de cuenta.
 
+7. **Panel «Ahora» en acordeón** (añadido el 22-12-2026), arriba de la pantalla Agentes:
+   - **el agente:** cuántas sesiones trabajan, te esperan o están inactivas; la cuota de 5 h de su cuenta, a qué hora se acaba al ritmo actual (`quota::forecast`) y con quién la comparte; tokens de sus sesiones;
+   - **sus sesiones:** qué hace ahora (el título que pone Claude Code o su última acción), la pregunta cuando te espera, el lugar (worktree, proyecto o directorio), cuánto lleva, sus tokens y el contexto usado. Las que te esperan, arriba; el agente que tiene alguna se abre solo;
+   - **lo último que hizo:** las 8 últimas acciones (leyó, editó, ejecutó, buscó…) y un enlace al terminal.
+
+   Nada pregunta a un modelo: el estado sale del terminal y lo demás del transcript, leído por partes (solo los bytes nuevos). Mirar el panel no gasta cuota.
+
 ## No objetivos (otras specs)
 
 - Las reglas fijas y el MCP de Hangar: el agente sin `git push`, sin `glab`/`gh` y sin conectores → **spec 1**. En esta spec, un agente tiene lo mismo que un terminal de su cuenta.
@@ -112,4 +119,5 @@ Hoy un terminal de Hangar es *cuenta + proyecto (o sesión)*. Hay tres cosas que
 - **Cuenta fija en la rejilla:** un terminal de agente no tiene el selector de cuenta, y si la cuenta se queda sin cuota, el aviso dice que espera al reinicio en lugar de ofrecer otra cuenta.
 - **Worktree desde una subcarpeta:** se corta el worktree del proyecto y el agente abre en la misma subcarpeta dentro de él.
 - **Restaurar:** si la ficha cambió de cuenta desde la última vez, el terminal vuelve como terminal normal de su cuenta, para no perder la conversación.
+- **Acordeón:** probado sobre un transcript real de 2,5 M de tokens. El contexto se calcula sobre 1 M cuando el prompt ya pasa de 200 k, porque el transcript no dice qué ventana usa el modelo. En los comandos se muestra la descripción que escribe Claude Code, no el comando entero. No va en la bandeja del menú: queda para otra etapa.
 - **Probado** con Hangar dev sobre una copia de la base de datos: migraciones 48 y 49, `hangar agents`, `hangar agent <nombre> <dir>`, errores (agente inexistente, worktree sin proyecto, `--here --worktree`) y el comando de `--here`: modo plan, rol, skill, modelo y nombre de sesión.

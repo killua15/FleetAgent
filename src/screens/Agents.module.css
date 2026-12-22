@@ -39,3 +39,4 @@
 .skill, .skillOn { padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel2); color: var(--mut); font: 600 11.5px var(--font-mono); cursor: pointer; }
 .skillOn { border-color: var(--acc); background: var(--accD); color: var(--txt); }
 .formActions { display: flex; justify-content: flex-end; gap: 8px; }
+.section { display: flex; flex-direction: column; gap: 8px; }

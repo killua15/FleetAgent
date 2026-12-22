@@ -10,6 +10,8 @@ import { providerMeta, type Account } from '../types/account';
 import type { Project } from '../types/session';
 import type { Skill } from '../types/settings';
 import { AGENT_COLORS, type Agent, type AgentInput } from '../types/agent';
+import { slugify } from '../lib/agentFormat';
+import { AgentsActivityPanel } from '../components/AgentsActivityPanel';
 import styles from './Agents.module.css';
 
 interface ConsoleCommand {
@@ -20,17 +22,6 @@ interface ConsoleCommand {
 }
 
 const EFFORTS = ['', 'low', 'medium', 'high', 'xhigh', 'max'];
-
-/** A console name from a display name: "Dev TMS" → "dev-tms". */
-function slugify(name: string): string {
-  return name
-    .normalize('NFD')
-    .replace(/[̀-ͯ]/g, '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 40);
-}
 
 function blank(accounts: Account[], used: number): AgentInput {
   const claude = accounts.find((a) => providerMeta(a.provider).name.toLowerCase().includes('claude')) ?? accounts[0];
@@ -147,6 +138,13 @@ export function Agents() {
             + Nuevo agente
           </Button>
         </section>
+
+        {agents.length > 0 && (
+          <section className={styles.section}>
+            <span className={styles.label}>AHORA</span>
+            <AgentsActivityPanel agents={agents} accountName={accountName} />
+          </section>
+        )}
 
         <section className={styles.grid}>
           {agents.length === 0 && <span className={styles.hint}>Todavía no hay agentes.</span>}

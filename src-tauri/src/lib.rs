@@ -517,6 +517,7 @@ pub fn run() {
             agents::commands::describe_agent_place,
             agents::commands::open_agent_terminal,
             agents::commands::console_command_status,
+            agents::activity::agents_activity,
             agents::commands::install_console_command,
             commands::agent_nodes::list_agent_nodes,
             commands::agent_nodes::create_agent_node,

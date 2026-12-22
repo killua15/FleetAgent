@@ -2479,6 +2479,20 @@ pub fn get_terminal_tail<R: Runtime>(app: AppHandle<R>, id: String) -> Result<St
 
 /// Every open terminal's state, for the first render. After that the UI follows
 /// `terminal-state` events rather than polling.
+/// Every open terminal an agent runs in, with its live state and title —
+/// what the agents panel is built from.
+pub(crate) fn agent_terminal_snapshots<R: Runtime>(app: &AppHandle<R>) -> Vec<(TerminalInfo, TerminalState, Option<String>)> {
+    let Some(registry) = app.try_state::<TerminalRegistry>() else { return Vec::new() };
+    let Ok(map) = registry.0.lock() else { return Vec::new() };
+    map.values()
+        .filter(|handle| handle.info.agent.is_some())
+        .map(|handle| {
+            let (state, title) = handle.activity.lock().map(|a| (a.state, a.title.clone())).unwrap_or((TerminalState::Idle, None));
+            (handle.info.clone(), state, title)
+        })
+        .collect()
+}
+
 #[tauri::command]
 pub fn list_terminal_states<R: Runtime>(app: AppHandle<R>) -> Result<Vec<TerminalActivity>, String> {
     let registry = app.state::<TerminalRegistry>();
