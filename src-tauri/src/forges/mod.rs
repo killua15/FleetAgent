@@ -533,6 +533,15 @@ pub fn create_change_request(repo: &RepoRef, cwd: &Path, req: &NewChangeRequest)
     }
 }
 
+/// The repo's protected branches according to the forge — names or `*`
+/// patterns. Read-only; `None` when the forge won't say.
+pub fn protected_branches(repo: &RepoRef) -> Option<Vec<String>> {
+    match repo.forge {
+        Forge::Github => github::protected_branches(repo),
+        Forge::Gitlab => gitlab::protected_branches(repo),
+    }
+}
+
 /// The branch a change request was opened from — backfilled lazily for one
 /// Hangar didn't open itself.
 pub fn fetch_head_branch(repo: &RepoRef, number: i64) -> Result<String, String> {

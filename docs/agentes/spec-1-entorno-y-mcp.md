@@ -1,6 +1,6 @@
 # Spec 1 · Entorno bloqueado y MCP de Hangar
 
-Estado: **aprobada 22-12-2026 · en curso en la rama `feat/agents`** (parte A hecha) · depende de la spec 0 · plan completo en `agentes-plan.html`
+Estado: **aprobada 22-12-2026 · en curso en la rama `feat/agents`** (partes A y B hechas) · depende de la spec 0 · plan completo en `agentes-plan.html`
 
 Todo es genérico: cualquier gestor de tareas (hoy ClickUp y GitHub Issues), cualquier forja (GitLab y GitHub) y cualquier fuente de documentación conectada a Hangar.
 
@@ -26,6 +26,20 @@ Cada terminal de agente arranca con un bloque `sandbox` en su archivo `--setting
 - Además: `--strict-mcp-config` y `ENABLE_CLAUDEAI_MCP_SERVERS=false`; el terminal ya no recibe la credencial de push del proyecto (solo el autor de los commits). Si el archivo de ajustes no se puede escribir, el agente no se abre.
 
 **Comprobado** con Claude Code 2.1.354 contra una API simulada (sin cuota), con el JSON que genera Hangar: `git fetch`/`git push` a la forja fallan también con `env -u …`; `curl` a GitHub, `git ls-remote` y `ssh` fallan; `registry.npmjs.org` responde; `dangerouslyDisableSandbox` no sale; los tokens no están; `~/.config/gh` no se lee; un commit en un worktree funciona; un MCP de la cuenta no aparece (`mcp_servers: []`).
+
+## Parte B · El MCP de Hangar (hecho)
+
+- Servidor MCP dentro de Hangar (`src-tauri/src/agents/mcp.rs`), por HTTP en `127.0.0.1` con un puerto libre elegido al arrancar. JSON-RPC por POST: `initialize`, `tools/list`, `tools/call`, `ping`.
+- Cada terminal de agente recibe un token propio en `HANGAR_MCP_TOKEN`, y su `--mcp-config` (un archivo por terminal: lo del proyecto + `hangar`) lo pone en la cabecera con `${HANGAR_MCP_TOKEN}`. El sandbox quita la variable de los comandos y no tiene ruta a localhost: solo Claude Code puede llamar. Al cerrar el terminal, el token se revoca.
+- Herramientas:
+  - `git_fetch`: `git fetch --prune origin`, con la credencial del proyecto.
+  - `git_push`: solo ramas propias (`src-tauri/src/agents/git_tools.rs`). Rechaza la rama por defecto, una lista fija (`main`, `master`, `dev`, `develop`, `staging`, `production`, `release/*`, `hotfix/*`), las que la forja marca como protegidas (GitHub y GitLab, solo lectura), y una rama que ya existe en el remoto y no subió un agente de Hangar. Refspec sin `+` y sin `--force`: si hiciera falta reescribir, git la rechaza y la herramienta le dice que haga fetch e integre. Cada push queda en `agent_branches` (migración 51).
+  - `open_merge_request`: solo para una rama que subió un agente; usa la plantilla del repo si no hay cuerpo y firma «Abierta por el agente de Hangar». **No hay herramienta para fusionar ni aprobar.**
+- El agente recibe siempre unas reglas fijas en su archivo de instrucciones: cómo subir y qué se le rechazará.
+
+**Comprobado** de punta a punta con Hangar dev sobre datos de prueba: Hangar prepara el agente por el socket de la consola; ese comando, con el CLI real contra una API simulada, muestra `hangar: connected` con sus 3 herramientas. Un `git push` normal es rechazado por el sandbox; `git_push` sube la rama nueva y la apunta; `git_push` a `main` se rechaza; `open_merge_request` con un remoto que no es una forja da un error claro; `git_fetch` funciona. Tests con repos git reales: push propio, `main`, trucos de refspec (`+rama`, `rama:main`) y una rama tocada por un compañero, que nunca se sobrescribe.
+
+**Pendiente de probar con una forja real:** abrir de verdad una MR en un repo de prueba de GitLab y en uno de GitHub (no en uno de trabajo).
 
 ## Objetivos
 

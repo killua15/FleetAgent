@@ -15,7 +15,9 @@
 pub mod activity;
 pub mod cli;
 pub mod commands;
+pub mod git_tools;
 pub mod ipc;
+pub mod mcp;
 pub mod sandbox;
 pub mod workplace;
 
@@ -227,6 +229,14 @@ pub struct AgentLaunch {
     pub read_only: bool,
 }
 
+/// What every agent is told about the walls it runs in (spec 1).
+pub const AGENT_RULES: &str = "Your shell commands run in a sandbox: they reach package registries only, never the git remote, and no forge credential is available. So:
+
+- Fetch, push and open merge requests with the `hangar` MCP tools: `git_fetch`, `git_push`, `open_merge_request`. Plain `git push`, `glab` and `gh` won't work; don't try to get around it.
+- `git_push` refuses protected branches (the default branch, main, dev, release/*…), branches someone else pushed, and anything that needs a force push. Work on a branch of your own.
+- Nothing lets you merge or approve: people review and merge.
+";
+
 /// The chip a terminal carries: enough to draw it and to find the profile.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -266,13 +276,16 @@ impl AgentLaunch {
         args
     }
 
-    /// The agent's section of the system prompt, or `None` without a role.
+    /// The agent's section of the system prompt: how its walls work, then
+    /// its role when it has one. Always present: without the first part the
+    /// agent spends turns finding out why `git push` fails.
     pub fn role_section(&self) -> Option<String> {
+        let mut text = format!("# You are a Hangar agent: {}\n\n{AGENT_RULES}", self.agent.name);
         let role = self.agent.role_prompt.trim();
-        if role.is_empty() {
-            return None;
+        if !role.is_empty() {
+            text.push_str(&format!("\n## Your role\n\nYou are the user's agent \"{}\". {role}\n", self.agent.name));
         }
-        Some(format!("# Your role: {}\n\nYou are the user's agent \"{}\". {role}\n", self.agent.name, self.agent.name))
+        Some(text)
     }
 }
 
@@ -348,10 +361,12 @@ mod tests {
         let agent = save(&conn, input("dev-tms")).unwrap();
         let launch = AgentLaunch { agent, read_only: true };
         assert_eq!(launch.cli_args("tms-server"), vec!["--model", "opus", "--name", "Dev TMS · tms-server", "--strict-mcp-config"]);
-        assert!(launch.role_section().unwrap().contains("Implement tasks."));
+        let section = launch.role_section().unwrap();
+        assert!(section.contains("Implement tasks.") && section.contains("git_push"));
         let mut no_role = launch.clone();
         no_role.agent.role_prompt = "  ".to_string();
-        assert!(no_role.role_section().is_none());
+        let rules_only = no_role.role_section().unwrap();
+        assert!(rules_only.contains("git_push") && !rules_only.contains("Your role"));
         let mut orphan = launch;
         orphan.agent.account_id = None;
         assert!(orphan.account_id().unwrap_err().contains("no account"));

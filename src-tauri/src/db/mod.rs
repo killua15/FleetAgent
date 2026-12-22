@@ -386,6 +386,12 @@ const MIGRATIONS: &[Migration] = &[
         run: agents_domains,
         transactional: true,
     },
+    Migration {
+        version: 51,
+        name: "agent_branches",
+        run: agent_branches_table,
+        transactional: true,
+    },
 ];
 
 /// Whether `table` already has a column named `column`.
@@ -1263,6 +1269,22 @@ pub(crate) const AGENTS_DDL: &str = "CREATE TABLE IF NOT EXISTS agents (
   updated_at   TEXT NOT NULL,
   domains_json TEXT NOT NULL DEFAULT '[]'
 );";
+
+/// Branches an agent of Hangar pushed, so it may push them again — and only
+/// them (`crate::agents::git_tools`). Keyed by the remote repository, not the
+/// clone: a worktree and the main checkout are the same repo.
+pub(crate) const AGENT_BRANCHES_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_branches (
+  repo_key        TEXT NOT NULL,
+  branch          TEXT NOT NULL,
+  agent_id        TEXT NOT NULL,
+  first_pushed_at TEXT NOT NULL,
+  last_pushed_at  TEXT NOT NULL,
+  PRIMARY KEY (repo_key, branch)
+);";
+
+fn agent_branches_table(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(AGENT_BRANCHES_DDL).map_err(|e| format!("could not create agent_branches: {e}"))
+}
 
 /// The hosts an agent's sandbox lets it reach (`crate::agents::sandbox`).
 fn agents_domains(conn: &Connection) -> Result<(), String> {

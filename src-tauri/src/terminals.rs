@@ -1391,6 +1391,29 @@ pub(crate) fn prepare_launch<R: Runtime>(
     if sandbox.is_some() && context.settings_file.is_none() {
         return Err("could not prepare the agent's sandbox, so it was not opened".to_string());
     }
+    // Hangar's own tools for it (`crate::agents::mcp`), added to whatever the
+    // project serves, in a config file of this terminal's own.
+    let mut mcp_token = None;
+    if let (Some(launch), Some(root)) = (agent, status_root.as_ref()) {
+        let grant = crate::agents::mcp::Grant {
+            agent_id: launch.agent.id.clone(),
+            agent_name: launch.agent.name.clone(),
+            terminal_id: id.clone(),
+            cwd: std::path::PathBuf::from(&cwd),
+            project_id: project_id.clone(),
+        };
+        if let Some((token, port)) = crate::agents::mcp::grant(app, grant) {
+            let base = context.agent_mcp.config.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
+            let file = crate::auto_continue::terminals_dir(root).join(format!("{id}.mcp.json"));
+            match std::fs::write(&file, crate::agents::mcp::merged_config(base.as_deref(), port)) {
+                Ok(()) => {
+                    context.agent_mcp.config = Some(file);
+                    mcp_token = Some(token);
+                }
+                Err(e) => log::warn!("open_terminal: could not write the agent's MCP config — {e}"),
+            }
+        }
+    }
 
     // Resolve the command before spawning anything: a missing CLI should
     // surface as an error the user can act on, not as a terminal that opens
@@ -1455,6 +1478,9 @@ pub(crate) fn prepare_launch<R: Runtime>(
     // servers (`--strict-mcp-config`).
     if agent.is_some() {
         account_vars.push(("ENABLE_CLAUDEAI_MCP_SERVERS".to_string(), "false".to_string()));
+    }
+    if let Some(token) = mcp_token {
+        account_vars.push((crate::agents::mcp::TOKEN_ENV.to_string(), token));
     }
     // The team wiki's tokens, named by the MCP config but never written into
     // it or onto the command line (`crate::agent_mcp`).
@@ -2006,7 +2032,9 @@ pub fn close_terminal<R: Runtime>(app: AppHandle<R>, id: String) -> Result<(), S
     forget_terminal(&app, &id);
     if let Ok(root) = crate::app_data::root(&app) {
         crate::auto_continue::forget_terminal(&root, &id);
+        let _ = std::fs::remove_file(crate::auto_continue::terminals_dir(&root).join(format!("{id}.mcp.json")));
     }
+    crate::agents::mcp::revoke_terminal(&app, &id);
     #[cfg(target_os = "macos")]
     crate::voice::assistant::note(&app, crate::voice::assistant::Msg::Forget(id.clone()));
     Ok(())

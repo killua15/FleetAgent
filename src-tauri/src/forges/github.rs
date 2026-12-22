@@ -261,6 +261,17 @@ pub fn fetch_head_branch(repo: &RepoRef, number: i64) -> Result<String, String> 
     Ok(json.get("headRefName").and_then(|v| v.as_str()).ok_or_else(|| "gh did not return a headRefName".to_string())?.to_string())
 }
 
+/// Names of the repo's protected branches. `None` when they can't be read
+/// (no admin view, no login): the caller keeps its own fixed list.
+pub fn protected_branches(repo: &RepoRef) -> Option<Vec<String>> {
+    let endpoint = format!("repos/{}/branches?protected=true&per_page=100", repo.path());
+    let output = gh_output(None, &["api", "--hostname", &repo.host, &endpoint, "--jq", ".[].name"]).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+}
+
 pub fn default_branch(cwd: &Path) -> Option<String> {
     let output = gh_output(Some(cwd), &["repo", "view", "--json", "defaultBranchRef", "-q", ".defaultBranchRef.name"]).ok()?;
     if !output.status.success() {

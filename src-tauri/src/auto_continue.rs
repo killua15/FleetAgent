@@ -165,7 +165,7 @@ fn statusline_dir(root: &Path) -> PathBuf {
     root.join("statusline")
 }
 
-fn terminals_dir(root: &Path) -> PathBuf {
+pub(crate) fn terminals_dir(root: &Path) -> PathBuf {
     root.join("terminals")
 }
 

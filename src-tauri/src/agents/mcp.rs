@@ -1,0 +1,448 @@
+//! Hangar's own MCP server for agents: the few things an agent may do outside
+//! its sandbox, each with its limit inside.
+//!
+//! - `git_fetch`: fetch from `origin`.
+//! - `git_push`: push one of its branches (`git_tools`): never a protected
+//!   one, never someone else's, never force.
+//! - `open_merge_request`: open a merge or pull request for a branch it
+//!   pushed. **There is no tool to merge or approve.**
+//!
+//! It runs inside Hangar, over HTTP on `127.0.0.1` with a port picked at
+//! start. Every agent terminal gets a token of its own in `HANGAR_MCP_TOKEN`;
+//! its `--mcp-config` names the variable in the `Authorization` header (the
+//! `${VAR}` expansion `crate::agent_mcp` already relies on), and the token says
+//! which agent, terminal and directory a call belongs to. The variable is
+//! removed from the agent's commands by its sandbox, and the sandbox has no
+//! route to localhost either: only Claude Code itself can call.
+//!
+//! Plain JSON-RPC over HTTP POST (MCP's streamable HTTP transport, answering
+//! with `application/json`, never a stream): `initialize`, `tools/list`,
+//! `tools/call`, `ping`.
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use tauri::{AppHandle, Manager, Runtime};
+
+/// The name the agent sees the server under: its tools are `mcp__hangar__*`.
+pub const SERVER_NAME: &str = "hangar";
+/// The variable carrying a terminal's token.
+pub const TOKEN_ENV: &str = "HANGAR_MCP_TOKEN";
+/// The largest request accepted. Tool arguments are a title and a body.
+const MAX_BODY: usize = 1024 * 1024;
+const PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// What one token may act on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Grant {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub terminal_id: String,
+    pub cwd: PathBuf,
+    pub project_id: Option<String>,
+}
+
+/// The running server: its port and the live tokens.
+pub struct HangarMcp {
+    pub port: u16,
+    grants: Mutex<HashMap<String, Grant>>,
+}
+
+impl HangarMcp {
+    fn grant_for(&self, token: &str) -> Option<Grant> {
+        self.grants.lock().ok()?.get(token).cloned()
+    }
+}
+
+/// Starts the server and manages it. A failure to bind is a log line: agents
+/// then open without Hangar's tools (and can't push), not a broken app.
+pub fn start<R: Runtime>(app: &AppHandle<R>) {
+    let listener = match TcpListener::bind(("127.0.0.1", 0)) {
+        Ok(l) => l,
+        Err(e) => {
+            log::error!("agents mcp: could not bind a local port — {e}");
+            return;
+        }
+    };
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+    app.manage(HangarMcp { port, grants: Mutex::new(HashMap::new()) });
+    log::info!("agents mcp: listening on 127.0.0.1:{port}");
+    let app = app.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = serve_connection(&app, stream) {
+                    log::debug!("agents mcp: connection ended — {e}");
+                }
+            });
+        }
+    });
+}
+
+/// Mints a token for one terminal. `None` when the server isn't running.
+pub fn grant<R: Runtime>(app: &AppHandle<R>, grant: Grant) -> Option<(String, u16)> {
+    let server = app.try_state::<HangarMcp>()?;
+    let token = format!("hmcp_{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    server.grants.lock().ok()?.insert(token.clone(), grant);
+    Some((token, server.port))
+}
+
+/// Drops every token of a terminal that closed.
+pub fn revoke_terminal<R: Runtime>(app: &AppHandle<R>, terminal_id: &str) {
+    if let Some(server) = app.try_state::<HangarMcp>() {
+        if let Ok(mut grants) = server.grants.lock() {
+            grants.retain(|_, g| g.terminal_id != terminal_id);
+        }
+    }
+}
+
+/// The `--mcp-config` entry for the server.
+pub fn config_entry(port: u16) -> Value {
+    json!({
+        "type": "http",
+        "url": format!("http://127.0.0.1:{port}/mcp"),
+        "headers": { "Authorization": format!("Bearer ${{{TOKEN_ENV}}}") },
+    })
+}
+
+/// `base` (another `--mcp-config` file's JSON, or nothing) with Hangar's
+/// server added.
+pub fn merged_config(base: Option<&str>, port: u16) -> String {
+    let mut doc: Value = base.and_then(|b| serde_json::from_str(b).ok()).unwrap_or_else(|| json!({ "mcpServers": {} }));
+    if !doc.get("mcpServers").is_some_and(Value::is_object) {
+        doc["mcpServers"] = json!({});
+    }
+    doc["mcpServers"][SERVER_NAME] = config_entry(port);
+    serde_json::to_string_pretty(&doc).unwrap_or_default()
+}
+
+/// The tools, as `tools/list` returns them.
+pub fn tools() -> Value {
+    json!([
+        {
+            "name": "git_fetch",
+            "description": "Fetch from the repository's 'origin' remote. Your own `git fetch` can't reach the remote from your sandbox: use this instead.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "branch": { "type": "string", "description": "Only this branch. Omit to fetch everything." } },
+                "additionalProperties": false
+            },
+            "annotations": { "title": "Fetch from origin", "readOnlyHint": true, "openWorldHint": true }
+        },
+        {
+            "name": "git_push",
+            "description": "Push one of your branches to 'origin' (your own `git push` can't reach it). Commit first. Refused for protected branches (the default branch, main, dev, release/*…, and those the forge protects), for a branch that exists on the remote but wasn't pushed by a Hangar agent, and whenever it would need a force push: fetch and integrate instead.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "branch": { "type": "string", "description": "The branch to push. Omit for the current branch." } },
+                "additionalProperties": false
+            },
+            "annotations": { "title": "Push a branch", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true }
+        },
+        {
+            "name": "open_merge_request",
+            "description": "Open a merge request (GitLab) or pull request (GitHub) for the current branch, which you must have pushed with git_push. Uses the repository's template when you give no body. You cannot merge or approve: people do.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "body": { "type": "string", "description": "Markdown description. Omit to use the repository's template." },
+                    "base": { "type": "string", "description": "Target branch. Omit for the repository's default branch." }
+                },
+                "required": ["title"],
+                "additionalProperties": false
+            },
+            "annotations": { "title": "Open a merge request", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true }
+        }
+    ])
+}
+
+/// One JSON-RPC message → its answer, or `None` for a notification. The tool
+/// work is `call`, so the protocol is tested without git or a database.
+pub fn handle_rpc(req: &Value, call: &mut dyn FnMut(&str, &Value) -> Result<String, String>) -> Option<Value> {
+    let id = req.get("id").cloned();
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let id = id?; // notifications carry no id and get no answer
+    let result = match method {
+        "initialize" => {
+            let version = req.pointer("/params/protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION);
+            Ok(json!({
+                "protocolVersion": version,
+                "capabilities": { "tools": { "listChanged": false } },
+                "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
+                "instructions": "Hangar's tools for this agent. Your sandbox has no route to the remote: fetch, push and open merge requests through these tools. Nothing here merges or approves."
+            }))
+        }
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": tools() })),
+        "tools/call" => {
+            let name = req.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
+            let args = req.pointer("/params/arguments").cloned().unwrap_or_else(|| json!({}));
+            if !tools().as_array().is_some_and(|t| t.iter().any(|tool| tool["name"] == name)) {
+                Err((-32602, format!("unknown tool '{name}'")))
+            } else {
+                Ok(match call(name, &args) {
+                    Ok(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
+                    Err(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": true }),
+                })
+            }
+        }
+        _ => Err((-32601, format!("method '{method}' not found"))),
+    };
+    Some(match result {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Err((code, message)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
+    })
+}
+
+/// A parsed HTTP request: just what this server reads.
+#[derive(Debug, Default, PartialEq)]
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub bearer: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// Reads one request off a stream.
+pub fn read_request(stream: &mut impl Read) -> Result<HttpRequest, String> {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).map_err(|e| e.to_string())?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
+    let (mut length, mut bearer) = (0usize, None);
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header).map_err(|e| e.to_string())? == 0 {
+            break;
+        }
+        let header = header.trim_end();
+        if header.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':') {
+            let (name, value) = (name.trim().to_ascii_lowercase(), value.trim());
+            if name == "content-length" {
+                length = value.parse().map_err(|_| "bad content-length".to_string())?;
+            } else if name == "authorization" {
+                bearer = value.strip_prefix("Bearer ").map(|t| t.trim().to_string());
+            }
+        }
+    }
+    if length > MAX_BODY {
+        return Err("request too large".to_string());
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).map_err(|e| e.to_string())?;
+    Ok(HttpRequest { method, path, bearer, body })
+}
+
+fn respond(stream: &mut TcpStream, status: &str, body: Option<&Value>) -> Result<(), String> {
+    let payload = body.map(|b| b.to_string()).unwrap_or_default();
+    let content_type = if body.is_some() { "Content-Type: application/json\r\n" } else { "" };
+    let head = format!("HTTP/1.1 {status}\r\n{content_type}Content-Length: {}\r\nConnection: close\r\n\r\n", payload.len());
+    stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(payload.as_bytes())).map_err(|e| e.to_string())
+}
+
+fn serve_connection<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) -> Result<(), String> {
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok();
+    let request = read_request(&mut stream)?;
+    if request.path.split('?').next() != Some("/mcp") {
+        return respond(&mut stream, "404 Not Found", None);
+    }
+    if request.method != "POST" {
+        // No server-to-client stream: everything is answered in the POST.
+        return respond(&mut stream, "405 Method Not Allowed", None);
+    }
+    let server = app.try_state::<HangarMcp>().ok_or("server not managed")?;
+    let Some(grant) = request.bearer.as_deref().and_then(|t| server.grant_for(t)) else {
+        return respond(&mut stream, "401 Unauthorized", Some(&json!({ "error": "unknown or expired token: reopen the agent from Hangar" })));
+    };
+    let message: Value = match serde_json::from_slice(&request.body) {
+        Ok(v) => v,
+        Err(e) => return respond(&mut stream, "400 Bad Request", Some(&json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": e.to_string() } }))),
+    };
+    let mut call = |name: &str, args: &Value| call_tool(app, &grant, name, args);
+    let answer = match &message {
+        Value::Array(batch) => {
+            let answers: Vec<Value> = batch.iter().filter_map(|m| handle_rpc(m, &mut call)).collect();
+            (!answers.is_empty()).then_some(Value::Array(answers))
+        }
+        single => handle_rpc(single, &mut call),
+    };
+    match answer {
+        Some(answer) => respond(&mut stream, "200 OK", Some(&answer)),
+        None => respond(&mut stream, "202 Accepted", None),
+    }
+}
+
+fn arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// The project's git credential for Hangar's own git calls, or nothing (the
+/// machine's) outside a project.
+fn git_env<R: Runtime>(app: &AppHandle<R>, grant: &Grant) -> Vec<(String, String)> {
+    grant.project_id.as_deref().map(|id| crate::git_identity::git_env_for_project(app, id)).unwrap_or_default()
+}
+
+fn with_conn<R: Runtime, T>(app: &AppHandle<R>, f: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+    let db = app.state::<crate::db::DbConnection>();
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    f(&conn)
+}
+
+/// Whether a Hangar agent pushed `branch` of the repo before.
+pub fn owned(conn: &Connection, repo_key: &str, branch: &str) -> Result<bool, String> {
+    conn.query_row("SELECT 1 FROM agent_branches WHERE repo_key = ?1 AND branch = ?2", params![repo_key, branch], |_| Ok(()))
+        .optional()
+        .map(|r| r.is_some())
+        .map_err(|e| e.to_string())
+}
+
+/// Records a push.
+pub fn record_push(conn: &Connection, repo_key: &str, branch: &str, agent_id: &str) -> Result<(), String> {
+    let now = chrono::Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO agent_branches (repo_key, branch, agent_id, first_pushed_at, last_pushed_at) VALUES (?1, ?2, ?3, ?4, ?4)
+         ON CONFLICT(repo_key, branch) DO UPDATE SET last_pushed_at = excluded.last_pushed_at",
+        params![repo_key, branch, agent_id, now],
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// The repository's merge/pull request template, if it has one.
+pub fn template(cwd: &Path) -> Option<String> {
+    let root = crate::commands::pull_requests::git_capture(cwd, &["rev-parse", "--show-toplevel"]).ok().map(PathBuf::from)?;
+    let candidates = [
+        ".gitlab/merge_request_templates/Default.md",
+        ".gitlab/merge_request_templates/default.md",
+        ".github/pull_request_template.md",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        "docs/pull_request_template.md",
+        "pull_request_template.md",
+    ];
+    candidates.iter().find_map(|c| std::fs::read_to_string(root.join(c)).ok()).filter(|t| !t.trim().is_empty())
+}
+
+fn call_tool<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &str, args: &Value) -> Result<String, String> {
+    use super::git_tools;
+    let cwd = grant.cwd.as_path();
+    log::info!("agents mcp: {} ({}) calls {name}", grant.agent_name, grant.terminal_id);
+    match name {
+        "git_fetch" => {
+            let out = git_tools::fetch(cwd, arg(args, "branch"), &git_env(app, grant))?;
+            Ok(if out.trim().is_empty() { "Fetched: already up to date.".to_string() } else { format!("Fetched.\n{out}") })
+        }
+        "git_push" => {
+            let branch = match arg(args, "branch") {
+                Some(b) => b.to_string(),
+                None => git_tools::current_branch(cwd)?,
+            };
+            let origin = git_tools::origin_url(cwd)?;
+            let key = git_tools::repo_key(&origin);
+            let repo = crate::forges::parse_repo_from_url(&origin);
+            let default_branch = repo
+                .as_ref()
+                .and_then(|r| crate::forges::default_branch(r, cwd))
+                .unwrap_or_else(|| crate::commands::pull_requests::detect_default_branch(cwd));
+            let protected = repo.as_ref().and_then(crate::forges::protected_branches).unwrap_or_default();
+            let is_owned = with_conn(app, |c| owned(c, &key, &branch))?;
+            let pushed = git_tools::push(cwd, &branch, &git_env(app, grant), Some(&default_branch), &protected, is_owned)?;
+            with_conn(app, |c| record_push(c, &key, &branch, &grant.agent_id))?;
+            Ok(if pushed.created {
+                format!("Pushed new branch '{branch}' to origin. Open a merge request with open_merge_request when it's ready.")
+            } else {
+                format!("Pushed '{branch}' to origin.")
+            })
+        }
+        "open_merge_request" => {
+            let title = arg(args, "title").ok_or("a title is required")?;
+            let head = git_tools::current_branch(cwd)?;
+            let origin = git_tools::origin_url(cwd)?;
+            let key = git_tools::repo_key(&origin);
+            if !with_conn(app, |c| owned(c, &key, &head))? {
+                return Err(format!("'{head}' wasn't pushed by a Hangar agent: push it with git_push first"));
+            }
+            let repo = crate::forges::parse_repo_from_url(&origin).ok_or("origin is not a GitHub or GitLab repository Hangar recognises")?;
+            let base = match arg(args, "base") {
+                Some(b) => b.to_string(),
+                None => crate::forges::default_branch(&repo, cwd).unwrap_or_else(|| crate::commands::pull_requests::detect_default_branch(cwd)),
+            };
+            if base == head {
+                return Err(format!("the target branch is '{head}' itself: pass another base"));
+            }
+            let body = arg(args, "body").map(str::to_string).or_else(|| template(cwd)).unwrap_or_default();
+            let body = format!("{}\n\n---\n_Opened by the Hangar agent «{}»._", body.trim_end(), grant.agent_name);
+            let created = crate::forges::create_change_request(&repo, cwd, &crate::forges::NewChangeRequest { title, body: &body, base: &base, head: &head })?;
+            Ok(format!("Opened #{} ({head} → {base}): {}\nYou can't merge or approve it: people review it.", created.number, created.url))
+        }
+        other => Err(format!("unknown tool '{other}'")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rpc(method: &str, params: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "id": 7, "method": method, "params": params })
+    }
+
+    #[test]
+    fn speaks_enough_mcp() {
+        let mut calls = Vec::new();
+        let mut call = |name: &str, args: &Value| {
+            calls.push((name.to_string(), args.clone()));
+            if name == "git_push" { Err("'main' is protected".to_string()) } else { Ok("done".to_string()) }
+        };
+        let init = handle_rpc(&rpc("initialize", json!({ "protocolVersion": "2025-03-26" })), &mut call).unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+        assert!(handle_rpc(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), &mut call).is_none());
+        let list = handle_rpc(&rpc("tools/list", json!({})), &mut call).unwrap();
+        let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["git_fetch", "git_push", "open_merge_request"]);
+        assert!(!names.iter().any(|n| n.contains("merge") && *n != "open_merge_request"), "nothing merges");
+        let ok = handle_rpc(&rpc("tools/call", json!({ "name": "git_fetch", "arguments": {} })), &mut call).unwrap();
+        assert_eq!(ok["result"]["isError"], false);
+        let refused = handle_rpc(&rpc("tools/call", json!({ "name": "git_push", "arguments": { "branch": "main" } })), &mut call).unwrap();
+        assert_eq!(refused["result"]["isError"], true);
+        assert_eq!(refused["result"]["content"][0]["text"], "'main' is protected");
+        let unknown = handle_rpc(&rpc("tools/call", json!({ "name": "merge", "arguments": {} })), &mut call).unwrap();
+        assert_eq!(unknown["error"]["code"], -32602);
+        assert_eq!(handle_rpc(&rpc("resources/list", json!({})), &mut call).unwrap()["error"]["code"], -32601);
+        drop(call);
+        assert_eq!(calls.len(), 2, "an unknown tool never reaches the executor");
+    }
+
+    #[test]
+    fn reads_requests_and_writes_the_config() {
+        let raw = b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer hmcp_x\r\nContent-Length: 2\r\n\r\n{}";
+        let req = read_request(&mut &raw[..]).unwrap();
+        assert_eq!((req.method.as_str(), req.path.as_str(), req.bearer.as_deref(), req.body.as_slice()), ("POST", "/mcp", Some("hmcp_x"), &b"{}"[..]));
+        let merged: Value = serde_json::from_str(&merged_config(Some(r#"{"mcpServers":{"graphify":{"command":"g"}}}"#), 4242)).unwrap();
+        assert_eq!(merged["mcpServers"]["graphify"]["command"], "g");
+        assert_eq!(merged["mcpServers"]["hangar"]["url"], "http://127.0.0.1:4242/mcp");
+        assert_eq!(merged["mcpServers"]["hangar"]["headers"]["Authorization"], "Bearer ${HANGAR_MCP_TOKEN}");
+        assert!(serde_json::from_str::<Value>(&merged_config(None, 1)).unwrap()["mcpServers"]["hangar"].is_object());
+    }
+
+    #[test]
+    fn remembers_who_pushed_what() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::db::AGENT_BRANCHES_DDL).unwrap();
+        assert!(!owned(&conn, "h/ns/r", "feat/x").unwrap());
+        record_push(&conn, "h/ns/r", "feat/x", "a1").unwrap();
+        record_push(&conn, "h/ns/r", "feat/x", "a1").unwrap();
+        assert!(owned(&conn, "h/ns/r", "feat/x").unwrap());
+        assert!(!owned(&conn, "h/ns/other", "feat/x").unwrap());
+    }
+}

@@ -167,6 +167,9 @@ pub fn run() {
             app.manage(TerminalRegistry::new());
             // The console's way in (`hangar agent …`), once the registry exists.
             agents::ipc::serve(app.handle().clone());
+            // The agents' own tools (push, merge request), before any terminal
+            // is restored.
+            agents::mcp::start(app.handle());
             app.manage(RestoreGuard::new());
             app.manage(task_sources::cache::TaskCache::new());
             // The PID file sits with the database, so a dev instance
