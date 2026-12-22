@@ -428,6 +428,12 @@ const MIGRATIONS: &[Migration] = &[
         run: heartbeat_tables,
         transactional: true,
     },
+    Migration {
+        version: 58,
+        name: "card_stack_sync",
+        run: stack_sync_columns,
+        transactional: true,
+    },
 ];
 
 /// Whether `table` already has a column named `column`.
@@ -1401,6 +1407,9 @@ CREATE TABLE IF NOT EXISTS agent_cards (
   stacked_on      TEXT,
   waiting         TEXT,
   dep_paused      INTEGER NOT NULL DEFAULT 0,
+  stack_base_sha  TEXT,
+  sync_state      TEXT,
+  sync_note       TEXT,
   queued_at       TEXT NOT NULL,
   created_at      TEXT NOT NULL,
   updated_at      TEXT NOT NULL,
@@ -1563,6 +1572,21 @@ fn heartbeat_tables(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(HEARTBEAT_DDL).map_err(|e| format!("could not create the heartbeat tables: {e}"))?;
     if !has_column(conn, "agents", "heartbeat_minutes")? {
         conn.execute_batch("ALTER TABLE agents ADD COLUMN heartbeat_minutes INTEGER NOT NULL DEFAULT 10;").map_err(|e| format!("could not add agents.heartbeat_minutes: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Spec 8: the tip of the part below a stacked card's branch sits on, and how
+/// its last update over the base went.
+fn stack_sync_columns(conn: &Connection) -> Result<(), String> {
+    for (column, ddl) in [
+        ("stack_base_sha", "ALTER TABLE agent_cards ADD COLUMN stack_base_sha TEXT;"),
+        ("sync_state", "ALTER TABLE agent_cards ADD COLUMN sync_state TEXT;"),
+        ("sync_note", "ALTER TABLE agent_cards ADD COLUMN sync_note TEXT;"),
+    ] {
+        if !has_column(conn, "agent_cards", column)? {
+            conn.execute_batch(ddl).map_err(|e| format!("could not add agent_cards.{column}: {e}"))?;
+        }
     }
     Ok(())
 }

@@ -325,6 +325,18 @@ export function IntegrationPolicyField({ projectId }: { projectId: string }) {
           />
         </div>
         <span className={styles.note}>Sus comentarios en las MRs de las tarjetas no despiertan a nadie.</span>
+        {(view.stacks || policy.stackUpdate === 'rebase') && (
+          <>
+            <div style={row}>
+              <span className={styles.roleName}>Partes apiladas</span>
+              <select className={styles.input} value={policy.stackUpdate ?? 'merge'} onChange={(e) => change({ ...policy, stackUpdate: e.target.value as Policy['stackUpdate'] })}>
+                <option value="merge">actualizar con merge (no reescribe nada)</option>
+                <option value="rebase">actualizar con rebase (historia limpia, sube con force-with-lease)</option>
+              </select>
+            </div>
+            <span className={styles.note}>Cuando la parte de abajo cambia o se fusiona, Hangar pone al día las de arriba. Una sesión abierta integra ella, siempre con merge.</span>
+          </>
+        )}
         <div style={row}>
           <span className={styles.roleName}>Tags</span>
           <span className={styles.note}>🔒 nunca (un tag publica en producción)</span>

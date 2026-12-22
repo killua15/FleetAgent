@@ -385,6 +385,9 @@ pub fn describe_card(card: &Card, question: Option<&str>) -> String {
         line.push_str(&format!(" · stacked on {below}"));
     }
     line.push_str(&format!(" · branch {}", card.branch));
+    if let (Some(_), Some(note)) = (&card.sync_state, &card.sync_note) {
+        line.push_str(&format!(" · {note}"));
+    }
     if let Some(n) = card.mr_number {
         line.push_str(&match (card.pending_threads, card.fixing) {
             (0, _) => format!(" · MR !{n}: every thread answered"),

@@ -577,6 +577,24 @@ fn call_tool<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &str, args: &V
             let is_owned = with_conn(app, |c| owned(c, &key, &branch))?;
             let pushed = git_tools::push(cwd, &branch, &git_env(app, grant), Some(&default_branch), &protected, is_owned)?;
             with_conn(app, |c| record_push(c, &key, &branch, &grant.agent_id))?;
+            // Spec 8: the card's chip says whether it caught up, and the parts
+            // stacked on it come up to date.
+            if let Some(card_id) = grant.card_id.as_deref() {
+                let above = with_conn(app, |c| {
+                    let card = super::cards::get(c, card_id)?;
+                    if card.branch == branch {
+                        super::cascade::after_push(c, &card, cwd)?;
+                        Ok(super::cards::stacked_above(c, card_id)?.len())
+                    } else {
+                        Ok(0)
+                    }
+                })
+                .unwrap_or(0);
+                if above > 0 {
+                    super::cascade::spawn(app, card_id, super::cascade::Event::Moved);
+                }
+                let _ = app.emit("agent-cards-changed", ());
+            }
             Ok(if pushed.created {
                 format!("Pushed new branch '{branch}' to origin. Open a merge request with open_merge_request when it's ready.")
             } else {

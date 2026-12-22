@@ -30,6 +30,8 @@ export interface Policy {
   tags: 'never';
   /** Forge users whose comments wake nobody (spec 7). */
   ignoredAuthors: string[];
+  /** How stacked parts are brought up to date (spec 8). */
+  stackUpdate: 'merge' | 'rebase';
 }
 
 export interface PolicyView {
@@ -37,6 +39,8 @@ export interface PolicyView {
   fixed: string[];
   defaultBranch: string | null;
   forgeProtected: string[] | null;
+  /** The project stacks parts: only then is `stackUpdate` shown. */
+  stacks: boolean;
 }
 
 export interface Issue {

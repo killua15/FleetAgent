@@ -279,7 +279,7 @@ pub fn record_mr(conn: &Connection, card_id: &str, number: i64, url: &str, targe
     .map_err(|e| e.to_string())
 }
 
-fn set_fixing(conn: &Connection, card_id: &str, fixing: bool) -> Result<(), String> {
+pub(crate) fn set_fixing(conn: &Connection, card_id: &str, fixing: bool) -> Result<(), String> {
     conn.execute("UPDATE card_mrs SET fixing = ?2 WHERE card_id = ?1", params![card_id, fixing]).map(|_| ()).map_err(|e| e.to_string())
 }
 
@@ -326,7 +326,9 @@ pub fn round(conn: &Connection, card: &Card, forge: &dyn HeartbeatForge, now: ch
         }
         set_fixing(conn, &card.id, true)?;
     }
-    if pending == 0 && mr.fixing {
+    // A conflict over the part below (spec 8) keeps it fixing until the
+    // card pushes the fix.
+    if pending == 0 && mr.fixing && card.sync_state.as_deref() != Some("conflict") {
         set_fixing(conn, &card.id, false)?;
     }
     if pending == 0 {
@@ -380,6 +382,7 @@ pub fn check_card<R: Runtime>(app: &AppHandle<R>, card_id: &str) -> Result<Round
     }
     let forge = Live(repo);
     let was_fixing = card.fixing;
+    let was_done = card.state == "done";
     let number = card.mr_number.ok_or("the card has no merge request")?;
     // The forge is read first, without the database lock, so a slow forge
     // never holds it.
@@ -404,6 +407,11 @@ pub fn check_card<R: Runtime>(app: &AppHandle<R>, card_id: &str) -> Result<Round
     }
     if result.merged {
         super::board::kick(app, &card.agent_id);
+        // The parts stacked on it go back to its target and come up to date
+        // (spec 8). Only once, when it turns done.
+        if !was_done {
+            super::cascade::spawn(app, &card.id, super::cascade::Event::Merged);
+        }
     }
     Ok(result)
 }

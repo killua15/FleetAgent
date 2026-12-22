@@ -1,11 +1,18 @@
 # Spec 8 · Ramas apiladas y cascada
 
-Estado: **escrita 22-12-2026 · por aprobar** · depende de las specs 6 y 7 · plan completo en `agentes-plan.html` (sección «Las dependencias mandan»)
+Estado: **implementada 22-12-2026 · por probar** (rama `feat/agents`) · depende de las specs 6 y 7 · plan completo en `agentes-plan.html` (sección «Las dependencias mandan»)
 
 **Es genérico y opcional.** Solo actúa sobre tarjetas que arrancaron **apiladas** (spec 6), y eso solo pasa si un proyecto, en sus reglas de dependencias, elige «puede arrancar apilada» para algún estado. Un proyecto que nunca apila no ve nada de esta spec: ni ajustes nuevos ni cambios en su flujo.
 - Las ramas base salen de cada tarjeta (su `base_branch`, la tarjeta de abajo, la feature), nunca de un nombre fijo.
 - Funciona en GitLab y en GitHub.
 - Technomar con TMS (`feat/<feature>/base`) es solo un ejemplo.
+
+## Decisiones (22-12-2026)
+
+- **Estrategia por defecto: merge.** Rebase es una opción del proyecto.
+- **Sin tests locales** tras una actualización limpia: lo comprueba el pipeline de la MR.
+- **Si la de arriba está trabajando, se le avisa** y lo integra ella. Hangar no toca un worktree en uso.
+- **Feature completa en su base: solo un aviso.** No se abre ninguna MR.
 
 ## Problema
 
@@ -131,3 +138,60 @@ Con la spec 6, una tarjeta puede arrancar desde la punta de la de abajo, y su MR
 4. **Cuando todas las partes de una feature están en su base:**
    - solo un aviso (lo que recomiendo: llevar la base a su destino es una decisión de personas, y en algunos proyectos publica una build);
    - que Hangar abra la MR de la base a su destino. Nunca la fusionaría: eso sigue siendo cosa de la spec 9 y su política.
+
+## Hecho
+
+- **Datos (migración 58):**
+  - `agent_cards.stack_base_sha`: la punta de la parte de abajo sobre la que está la rama. Se apunta al arrancar apilada y después de cada actualización.
+  - `sync_state` y `sync_note`. Los estados son `updating`, `current`, `behind`, `conflict` y `failed`. `behind` es nuevo frente a la propuesta: la sesión estaba abierta y se le avisó. `failed` también: no se pudo actualizar por otro motivo, por ejemplo un worktree con cambios sin commit.
+- **Política (spec 2):** `stackUpdate` es `merge` (por defecto) o `rebase`. En «Integración» solo se enseña si el proyecto apila: una regla «apilar» o una tarjeta que arrancó apilada.
+- **`agents/cascade.rs`:**
+  - `plan`: qué hacer con las partes de justo encima. Al fusionarse la de abajo, vuelve a su destino, o pasa a la parte cuya rama es ese destino si aún no está fusionada. Redirige su MR si la tiene. Si su sesión está abierta, se le avisa.
+  - `update`: `merge` o `rebase --onto` sobre la punta vieja. Si hay conflicto, aborta y nombra los archivos. Un worktree sucio no se toca.
+  - `run`: la cascada de abajo arriba.
+    - Hangar trabaja en el worktree de la tarjeta, o en uno temporal que borra al acabar.
+    - Hace un `fetch` antes y sube después: sin force con merge, con `--force-with-lease` y el tip esperado con rebase.
+    - Un conflicto despierta a la tarjeta con los archivos. Vuelve a «en revisión» ocupando hueco, y las partes de más arriba esperan.
+    - Al final llega un solo aviso con las tarjetas actualizadas, uno por cada atasco, y «todas las partes de … están en …» si la feature quedó completa.
+  - Nunca corren dos cascadas sobre la misma tarjeta a la vez.
+- **`git_tools::push_rewrite`:** lo llama solo la cascada. Se rechaza en una rama protegida, en una rama que no subió un agente y en la rama de otra tarjeta. El agente sigue sin ninguna herramienta que fuerce.
+- **`forges::merge::retarget`:** cambia solo el destino (GitLab con `PUT target_branch`, GitHub con `PATCH base`). Antes se lee la MR: si la forja ya la redirigió, no se escribe nada.
+- **Disparadores:**
+  - el latido (spec 7) lanza la cascada una sola vez, cuando la MR de abajo pasa a fusionada;
+  - el `git_push` de una tarjeta con partes encima la lanza también, y además deja su chip en «al día» si ya integró lo que le faltaba.
+- **Pantallas:**
+  - en la tarjeta: «conflicto al actualizar», «actualizando sobre X», «por integrar X», «no se pudo actualizar» y «… · al día con X»;
+  - en el grid, para tarjetas con sesión abierta: «conflicto al actualizar» y «por integrar la parte de abajo»;
+  - la mesa lo dice en `cards`.
+
+### Diferencias con la propuesta
+- **Sin `--update-refs`:** cada parte vive en su propio worktree, así que la cascada va tarjeta a tarjeta. git no mueve una rama que tiene sacada otro worktree.
+- **Con la sesión abierta, el agente integra siempre con merge**, aunque el proyecto use rebase: los agentes nunca fuerzan el push. El rebase solo lo hace Hangar, con la sesión cerrada.
+
+## Comprobado
+
+- `cargo test --lib`: 1010 en verde. Tests nuevos:
+  - `update` con repos git reales: merge commit (con merge y con rebase), *squash* (el rebase deja solo los commits propios), *fast-forward* (no hace nada), commits nuevos abajo, conflicto (aborta y deja rama y worktree como estaban) y worktree sucio;
+  - `plan`: partes de justo encima, en árbol, sin las hechas, redirigir solo si tiene MR, pasar a otra parte sin fusionar y la sesión abierta, que solo se avisa;
+  - `unstack`;
+  - los rechazos de `push_rewrite`.
+- La prueba «nada fusiona» sigue en verde. Clippy no da avisos en el código nuevo. `tsc` no da errores y `npm test` da 221 en verde.
+- **De punta a punta en Hangar dev**, con un repo local detrás de un GitLab simulado (un `glab` falso y un ssh falso hacia un repo bare; datos de prueba, que se borraron al terminar):
+  - pila A ← B ← C, y un compañero fusiona A en `dev` con merge commit;
+  - en la primera vuelta del latido:
+    - A quedó hecha;
+    - la MR de B se redirigió a `dev` (un único `PUT target_branch`);
+    - B dejó de estar apilada;
+    - B se actualizó con merge sobre `origin/dev` y se subió sin force;
+    - después, C se actualizó sobre B y se subió;
+    - las dos quedaron «al día» y llegó un solo aviso, «CU-82 and CU-83 updated over dev»;
+    - no quedó ningún worktree temporal.
+
+## Sin comprobar todavía, o fuera
+
+- **En la app, el rebase con `--force-with-lease` y un conflicto real.** Una segunda pasada (A fusionada con *squash*, estrategia rebase, una parte limpia y otra en conflicto) no llegó a correr: la ventana de Hangar dev se cerró a los ~25 s de abrirse, antes del latido. Las dos cosas están cubiertas por las pruebas con repos git reales, no en la app.
+- **Una tarjeta con la sesión abierta recibiendo el aviso**, y el `git_push` de la parte de abajo lanzando la cascada desde una sesión real.
+- **Una forja real:** redirigir y el force push. Nada se escribió en una forja de verdad: la prueba la haces tú.
+- **Carrera menor:** si el latido lee la MR de arriba justo antes de que la cascada la redirija, apunta el destino viejo en Hangar hasta la vuelta siguiente. En la forja no cambia nada.
+- **Las pantallas, a mano:** el ajuste «Partes apiladas» y los chips.
+- **Fusionar:** spec 9.

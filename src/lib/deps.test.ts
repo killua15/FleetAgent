@@ -28,6 +28,14 @@ describe('cardChip', () => {
     expect(cardChip({ ...base, state: 'review', pendingThreads: 1 })).toBe('en revisión · 1 hilo sin contestar');
     expect(cardChip({ ...base, state: 'review', pendingThreads: 0, fixing: true })).toMatch(/revisi/);
   });
+  it('says how a stacked part keeps up with the part below', () => {
+    expect(cardChip({ ...base, state: 'review', syncState: 'conflict', syncNote: 'conflict updating over dev: a.rs', fixing: true, pendingThreads: 2 })).toBe('conflicto al actualizar');
+    expect(cardChip({ ...base, state: 'review', syncState: 'updating', syncNote: 'updating over feat/CU-1' })).toBe('actualizando sobre feat/CU-1');
+    expect(cardChip({ ...base, state: 'working', syncState: 'behind', syncNote: 'behind dev: its session was told' })).toBe('por integrar dev');
+    expect(cardChip({ ...base, state: 'review', syncState: 'failed', syncNote: 'x' })).toBe('no se pudo actualizar');
+    expect(cardChip({ ...base, state: 'review', syncState: 'current', syncNote: 'up to date with dev' })).toMatch(/al día con dev$/);
+    expect(cardChip({ ...base, state: 'done', syncState: 'conflict', syncNote: 'x' })).not.toMatch(/conflicto/);
+  });
 });
 
 describe('decisionsFor', () => {

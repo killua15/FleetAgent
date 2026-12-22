@@ -54,6 +54,13 @@ pub async fn start<R: Runtime>(app: AppHandle<R>, card_id: String, cols: u16, ro
         Err(e) => return Err(e),
     };
     let session = opened.session;
+    // Spec 8: the tip of the part below this branch starts from, which a
+    // later rebase over the base drops.
+    if let (Some(below), None, Some(dir)) = (stacked_on.as_ref(), card.conversation_id.as_deref(), session.worktree_path.as_deref()) {
+        if let Ok(tip) = crate::commands::pull_requests::git_capture(Path::new(dir), &["rev-parse", &format!("refs/heads/{}", below.branch)]) {
+            let _ = with_conn(&app, |c| cards::set_stack_base(c, &card.id, Some(&tip)));
+        }
+    }
     if let Some(info) = crate::terminals::terminal_for_session(&app, &session.id) {
         return Ok(info);
     }
@@ -99,8 +106,10 @@ pub async fn start<R: Runtime>(app: AppHandle<R>, card_id: String, cols: u16, ro
     .await??;
     with_conn(&app, |c| {
         if card.fixing && card.state == "queued" {
-            // Back for review comments (spec 7): still in review, holding a slot.
-            cards::set_state(c, &card.id, "review", "hangar", None, "reopened for review comments")?;
+            // Back for review comments (spec 7) or a conflict over the part
+            // below (spec 8): still in review, holding a slot.
+            let why = if card.sync_state.as_deref() == Some("conflict") { "reopened for a conflict over the part below" } else { "reopened for review comments" };
+            cards::set_state(c, &card.id, "review", "hangar", None, why)?;
         } else if matches!(card.state.as_str(), "queued" | "done") {
             let note = stacked_on.as_ref().map(|b| format!("opened, stacked on {}", b.key)).unwrap_or_else(|| "opened".into());
             cards::set_state(c, &card.id, "planning", "hangar", None, &note)?;

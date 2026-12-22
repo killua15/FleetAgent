@@ -119,12 +119,19 @@ export function Terminals() {
       off.then((f) => f());
     };
   }, []);
-  // Cards fixing review comments (spec 7): a coarse chip on their panel.
-  const [fixing, setFixing] = useState<Record<string, number>>({});
+  // Cards fixing review comments (spec 7) or behind / in conflict with the
+  // part below (spec 8): a coarse chip on their panel.
+  const [fixing, setFixing] = useState<Record<string, string>>({});
   useEffect(() => {
+    const chipOf = (c: AgentCard): string | null => {
+      if (c.syncState === 'conflict') return 'conflicto al actualizar';
+      if (c.fixing && c.pendingThreads > 0) return `corrigiendo · ${c.pendingThreads === 1 ? '1 hilo' : `${c.pendingThreads} hilos`}`;
+      if (c.syncState === 'behind') return 'por integrar la parte de abajo';
+      return null;
+    };
     const load = () =>
       invoke<AgentCard[]>('list_agent_cards', {})
-        .then((list) => setFixing(Object.fromEntries(list.filter((c) => c.fixing && c.pendingThreads > 0 && c.terminalId).map((c) => [c.terminalId as string, c.pendingThreads]))))
+        .then((list) => setFixing(Object.fromEntries(list.flatMap((c) => (c.terminalId && chipOf(c) ? [[c.terminalId, chipOf(c) as string]] : [])))))
         .catch(() => setFixing({}));
     load();
     const off = listen('agent-cards-changed', load);
@@ -899,9 +906,9 @@ export function Terminals() {
                         ? te pregunta
                       </button>
                     )}
-                    {!asking[t.id] && fixing[t.id] > 0 && (
-                      <span className={styles.askingChip} style={{ cursor: 'default' }} title="Atiende comentarios de su MR. La tarea sigue en verificar.">
-                        corrigiendo · {fixing[t.id] === 1 ? '1 hilo' : `${fixing[t.id]} hilos`}
+                    {!asking[t.id] && fixing[t.id] && (
+                      <span className={styles.askingChip} style={{ cursor: 'default' }} title="Atiende su MR o integra la parte de abajo. La tarea sigue donde estaba.">
+                        {fixing[t.id]}
                       </span>
                     )}
                     {!t.agent && t.accountName && t.accountId && (

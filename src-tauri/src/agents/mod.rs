@@ -17,6 +17,7 @@ pub mod board;
 pub mod cards;
 pub mod deps;
 pub mod policy;
+pub mod cascade;
 pub mod heartbeat;
 pub mod desk;
 pub mod questions;

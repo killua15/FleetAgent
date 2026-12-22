@@ -109,6 +109,19 @@ pub enum Threads {
     AuthorResolves,
 }
 
+/// How Hangar brings a stacked part up to date with the part below, or with
+/// the base once that one is merged (spec 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StackUpdate {
+    /// `git merge`: rewrites nothing, pushed without force.
+    #[default]
+    Merge,
+    /// `git rebase --onto`: a clean history, pushed with `--force-with-lease`
+    /// and only on the card's own branch.
+    Rebase,
+}
+
 /// Tags have one value: an agent never creates them (a tag publishes to
 /// production). Kept as a field so the saved policy says it out loud.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -133,6 +146,8 @@ pub struct Policy {
     pub tags: Tags,
     /// Forge users whose comments wake nobody (CI bots…), spec 7.
     pub ignored_authors: Vec<String>,
+    /// How stacked parts are brought up to date (spec 8).
+    pub stack_update: StackUpdate,
 }
 
 impl Default for Policy {
@@ -148,6 +163,7 @@ impl Default for Policy {
             threads: Threads::AgentResolves,
             tags: Tags::Never,
             ignored_authors: Vec::new(),
+            stack_update: StackUpdate::Merge,
         }
     }
 }
@@ -523,21 +539,36 @@ pub struct PolicyView {
     pub default_branch: Option<String>,
     /// The forge's protected branches, when they could be read.
     pub forge_protected: Option<Vec<String>>,
+    /// The project stacks parts (spec 6 rules or a stacked card): only then
+    /// is the stack update shown.
+    pub stacks: bool,
+}
+
+/// Whether the project stacks parts: a dependency rule says «stack», or a
+/// card started stacked. A project that never stacks sees nothing of spec 8.
+pub fn stacks(conn: &Connection, project_id: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM dep_rules WHERE project_id = ?1 AND action = 'stack')
+             OR EXISTS (SELECT 1 FROM agent_cards WHERE project_id = ?1 AND (stacked_on IS NOT NULL OR stack_base_sha IS NOT NULL))",
+        params![project_id],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
 }
 
 #[tauri::command]
 pub async fn get_integration_policy(app: AppHandle, project_id: String) -> Result<PolicyView, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let db = app.try_state::<DbConnection>().ok_or("no database")?;
-        let (policy, repo) = {
+        let (policy, repo, stacks) = {
             let conn = db.0.lock().map_err(|e| e.to_string())?;
-            (load(&conn, &project_id), project_repo(&conn, &project_id).ok())
+            (load(&conn, &project_id), project_repo(&conn, &project_id).ok(), stacks(&conn, &project_id))
         };
         let (default_branch, forge_protected) = match &repo {
             Some((path, r)) => (crate::forges::default_branch(r, path), crate::forges::protected_branches(r)),
             None => (None, None),
         };
-        Ok(PolicyView { policy, fixed: ALWAYS_PROTECTED.iter().map(|s| s.to_string()).collect(), default_branch, forge_protected })
+        Ok(PolicyView { policy, fixed: ALWAYS_PROTECTED.iter().map(|s| s.to_string()).collect(), default_branch, forge_protected, stacks })
     })
     .await
     .map_err(|e| e.to_string())?

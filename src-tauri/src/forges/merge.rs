@@ -226,6 +226,22 @@ fn gh_json(args: &[&str]) -> Result<Value, String> {
     serde_json::from_slice(&output.stdout).map_err(|e| format!("gh: {e}"))
 }
 
+// ---------------------------------------------------------------- writing
+
+/// Points merge request `number` at `branch` (spec 8: the part below it was
+/// merged). The only thing it changes is the target: nothing is approved,
+/// merged or closed.
+pub fn retarget(repo: &RepoRef, number: i64, branch: &str) -> Result<(), String> {
+    let output = match repo.forge {
+        Forge::Gitlab => super::gitlab::glab_output_for(&repo.host, &["api", "--method", "PUT", &format!("{}/merge_requests/{number}", gitlab_project(repo)), "-f", &format!("target_branch={branch}")])?,
+        Forge::Github => super::github::gh_output(None, &["api", "--hostname", &repo.host, "--method", "PATCH", &format!("repos/{}/pulls/{number}", repo.path()), "-f", &format!("base={branch}")])?,
+    };
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- reading
 
 /// The open merge request whose source is `branch`, if any.

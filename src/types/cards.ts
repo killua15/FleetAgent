@@ -49,6 +49,12 @@ export interface AgentCard {
   mrNumber: number | null;
   pendingThreads: number;
   fixing: boolean;
+  /** Spec 8: how its last update over the part below (or the base) went —
+   * `updating`, `current`, `behind` (its open session was told),
+   * `conflict` or `failed` — and a line saying over what. */
+  stackBaseSha: string | null;
+  syncState: 'updating' | 'current' | 'behind' | 'conflict' | 'failed' | null;
+  syncNote: string | null;
 }
 
 export interface NewCard {

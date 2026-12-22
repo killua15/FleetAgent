@@ -17,15 +17,47 @@ export function waitingText(reason: string): string {
   return reason;
 }
 
-/** The chip's words for a card: a question first, then why it waits, then
- * its state (and what it's stacked on). */
-export function cardChip(card: Pick<AgentCard, 'asking' | 'waiting' | 'state' | 'stackedOnKey' | 'depPaused'> & Partial<Pick<AgentCard, 'fixing' | 'pendingThreads'>>): string {
+/** The branch a sync note (spec 8) is about: «up to date with dev»,
+ * «updating over feat/CU-1», «behind dev: its session was told». */
+export function syncBranch(note: string | null | undefined): string {
+  const m = (note ?? '').match(/(?:with|over|behind) ([^\s:]+)/);
+  return m ? m[1] : 'la parte de abajo';
+}
+
+/** The words for a card's sync with the part below (spec 8), or null when
+ * there's nothing to say. */
+export function syncChip(card: Partial<Pick<AgentCard, 'syncState' | 'syncNote' | 'state'>>): string | null {
+  if (card.state === 'done') return null;
+  const branch = syncBranch(card.syncNote);
+  switch (card.syncState) {
+    case 'conflict':
+      return 'conflicto al actualizar';
+    case 'updating':
+      return `actualizando sobre ${branch}`;
+    case 'behind':
+      return `por integrar ${branch}`;
+    case 'failed':
+      return 'no se pudo actualizar';
+    default:
+      return null;
+  }
+}
+
+/** The chip's words for a card: a question first, then a conflict over the
+ * part below, review comments, why it waits, then its state (and what it's
+ * stacked on, or what it's up to date with). */
+export function cardChip(card: Pick<AgentCard, 'asking' | 'waiting' | 'state' | 'stackedOnKey' | 'depPaused'> & Partial<Pick<AgentCard, 'fixing' | 'pendingThreads' | 'syncState' | 'syncNote'>>): string {
   if (card.asking) return 'te pregunta';
   const pending = card.pendingThreads ?? 0;
   const threads = pending === 1 ? '1 hilo' : `${pending} hilos`;
+  if (card.syncState === 'conflict' && card.state !== 'done') return 'conflicto al actualizar';
   if (card.fixing && pending > 0 && card.state !== 'done') return `corrigiendo · ${threads}`;
+  const sync = syncChip(card);
+  if (sync) return sync;
   if (card.waiting && (card.state === 'queued' || card.depPaused)) return waitingText(card.waiting);
   if (card.state === 'review' && pending > 0) return `en revisión · ${threads} sin contestar`;
   const label = CARD_STATE_LABEL[card.state];
-  return card.stackedOnKey && card.state !== 'done' ? `${label} · apilada sobre ${card.stackedOnKey}` : label;
+  if (card.stackedOnKey && card.state !== 'done') return `${label} · apilada sobre ${card.stackedOnKey}`;
+  if (card.syncState === 'current' && card.state !== 'done') return `${label} · al día con ${syncBranch(card.syncNote)}`;
+  return label;
 }

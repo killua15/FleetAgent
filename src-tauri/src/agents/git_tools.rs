@@ -8,7 +8,9 @@
 //! - never a branch that already exists on the remote unless an agent of
 //!   Hangar pushed it first (it may be a teammate's);
 //! - never `--force`: the refspec has no `+`, so a non-fast-forward is refused
-//!   by git itself.
+//!   by git itself. The one exception is Hangar's own cascade over stacked
+//!   parts (spec 8, [`push_rewrite`]): `--force-with-lease`, only on the
+//!   card's own branch that an agent pushed, never one the agent can ask for.
 
 use crate::commands::pull_requests::git_capture_with_env;
 use std::path::Path;
@@ -112,6 +114,45 @@ pub fn push(
     Ok(Pushed { branch: branch.to_string(), created: !exists })
 }
 
+/// Rewrites `branch` on `origin` after a rebase of a stacked part (spec 8),
+/// with `--force-with-lease` against `expected`: the remote tip Hangar saw
+/// before rebasing, so a commit someone added meanwhile is never lost.
+///
+/// Only Hangar calls it, in a cascade; no agent tool reaches it. Refused on a
+/// protected branch, on a branch no Hangar agent pushed, and on any branch
+/// other than the card's own (`card_branch`).
+#[allow(clippy::too_many_arguments)]
+pub fn push_rewrite(
+    cwd: &Path,
+    branch: &str,
+    card_branch: &str,
+    expected: &str,
+    env: &[(String, String)],
+    default_branch: Option<&str>,
+    forge_protected: &[String],
+    owned: bool,
+) -> Result<(), String> {
+    check_rewrite(branch, card_branch, expected, default_branch, forge_protected, owned)?;
+    valid_branch(cwd, branch)?;
+    let lease = format!("--force-with-lease=refs/heads/{branch}:{expected}");
+    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+    git_capture_with_env(cwd, &["push", &lease, "origin", &refspec], env).map(|_| ())
+}
+
+/// Whether a stacked part's branch may be rewritten, as a pure decision.
+pub fn check_rewrite(branch: &str, card_branch: &str, expected: &str, default_branch: Option<&str>, forge_protected: &[String], owned: bool) -> Result<(), String> {
+    if branch != card_branch {
+        return Err(format!("'{branch}' isn't this card's branch ('{card_branch}'): only a card's own branch is ever rewritten"));
+    }
+    if !owned {
+        return Err(format!("'{branch}' wasn't pushed by a Hangar agent: it is never rewritten"));
+    }
+    if expected.len() < 7 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("a rewrite needs the remote tip it expects".into());
+    }
+    check_push(branch, default_branch, forge_protected, true, owned)
+}
+
 /// `git fetch origin [branch]`, returning git's summary.
 pub fn fetch(cwd: &Path, branch: Option<&str>, env: &[(String, String)]) -> Result<String, String> {
     let mut args = vec!["fetch", "--prune", "origin"];
@@ -125,6 +166,18 @@ pub fn fetch(cwd: &Path, branch: Option<&str>, env: &[(String, String)]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rewrite_is_only_for_the_cards_own_pushed_branch() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert!(check_rewrite("feat/CU-2", "feat/CU-2", sha, Some("main"), &[], true).is_ok());
+        assert!(check_rewrite("feat/CU-3", "feat/CU-2", sha, Some("main"), &[], true).unwrap_err().contains("isn't this card's branch"));
+        assert!(check_rewrite("feat/CU-2", "feat/CU-2", sha, Some("main"), &[], false).unwrap_err().contains("wasn't pushed by a Hangar agent"));
+        assert!(check_rewrite("feat/x/base", "feat/x/base", sha, Some("main"), &["feat/*/base".into()], true).unwrap_err().contains("protected"));
+        assert!(check_rewrite("dev", "dev", sha, Some("main"), &[], true).unwrap_err().contains("protected"));
+        assert!(check_rewrite("main", "main", sha, Some("main"), &[], true).unwrap_err().contains("default branch"));
+        assert!(check_rewrite("feat/CU-2", "feat/CU-2", "", Some("main"), &[], true).is_err());
+    }
 
     #[test]
     fn a_branch_the_project_protects_is_only_reached_by_merge_request() {

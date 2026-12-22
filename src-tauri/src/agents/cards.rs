@@ -198,6 +198,12 @@ pub struct Card {
     pub mr_number: Option<i64>,
     pub pending_threads: i64,
     pub fixing: bool,
+    /// Spec 8: the tip of the part below its branch sits on, and how its
+    /// last update over the part below (or the base) went: `updating`,
+    /// `conflict` or `current`, with a line saying over what.
+    pub stack_base_sha: Option<String>,
+    pub sync_state: Option<String>,
+    pub sync_note: Option<String>,
 }
 
 impl Card {
@@ -206,7 +212,7 @@ impl Card {
     }
 }
 
-const COLUMNS: &str = "id, agent_id, project_id, source_id, source_kind, external_id, key, title, url, task_json, notes, branch, create_branch, base_branch, feature_json, session_id, terminal_id, conversation_id, state, last_status, queued_at, last_message, last_message_at, EXISTS (SELECT 1 FROM agent_questions q WHERE q.card_id = agent_cards.id AND q.state = 'pending'), stacked_on, (SELECT s.key FROM agent_cards s WHERE s.id = agent_cards.stacked_on), waiting, dep_paused, (SELECT m.number FROM card_mrs m WHERE m.card_id = agent_cards.id), (SELECT COUNT(*) FROM mr_threads t WHERE t.card_id = agent_cards.id AND t.state = 'pending'), COALESCE((SELECT m.fixing FROM card_mrs m WHERE m.card_id = agent_cards.id), 0)";
+const COLUMNS: &str = "id, agent_id, project_id, source_id, source_kind, external_id, key, title, url, task_json, notes, branch, create_branch, base_branch, feature_json, session_id, terminal_id, conversation_id, state, last_status, queued_at, last_message, last_message_at, EXISTS (SELECT 1 FROM agent_questions q WHERE q.card_id = agent_cards.id AND q.state = 'pending'), stacked_on, (SELECT s.key FROM agent_cards s WHERE s.id = agent_cards.stacked_on), waiting, dep_paused, (SELECT m.number FROM card_mrs m WHERE m.card_id = agent_cards.id), (SELECT COUNT(*) FROM mr_threads t WHERE t.card_id = agent_cards.id AND t.state = 'pending'), COALESCE((SELECT m.fixing FROM card_mrs m WHERE m.card_id = agent_cards.id), 0), stack_base_sha, sync_state, sync_note";
 
 fn row_to_card(r: &rusqlite::Row) -> rusqlite::Result<Card> {
     let feature: Option<String> = r.get(14)?;
@@ -243,6 +249,9 @@ fn row_to_card(r: &rusqlite::Row) -> rusqlite::Result<Card> {
         mr_number: r.get(28)?,
         pending_threads: r.get(29)?,
         fixing: r.get::<_, i64>(30)? != 0,
+        stack_base_sha: r.get(31)?,
+        sync_state: r.get(32)?,
+        sync_note: r.get(33)?,
     })
 }
 
@@ -355,6 +364,33 @@ pub fn slots_used(conn: &Connection, agent_id: &str) -> Result<i64, String> {
 /// Cards waiting on a dependency are skipped (spec 6, `super::deps`).
 pub fn startable(conn: &Connection, agent_id: &str, max_parallel: i64) -> Result<Vec<String>, String> {
     Ok(super::deps::startable(conn, agent_id, max_parallel)?.into_iter().map(|s| s.card_id).collect())
+}
+
+/// How a card's last update over the part below went (spec 8).
+pub fn set_sync(conn: &Connection, id: &str, state: Option<&str>, note: Option<&str>) -> Result<(), String> {
+    conn.execute("UPDATE agent_cards SET sync_state = ?2, sync_note = ?3, updated_at = ?4 WHERE id = ?1", params![id, state, note, now()]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The tip of the part below a stacked card's branch now sits on (spec 8).
+pub fn set_stack_base(conn: &Connection, id: &str, sha: Option<&str>) -> Result<(), String> {
+    conn.execute("UPDATE agent_cards SET stack_base_sha = ?2 WHERE id = ?1", params![id, sha]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The part below was merged (spec 8): the card no longer stacks on it and
+/// goes back to `base` — or onto the card whose branch `base` is, if that one
+/// isn't merged yet.
+pub fn unstack(conn: &Connection, id: &str, base: &str, onto: Option<&str>) -> Result<(), String> {
+    conn.execute("UPDATE agent_cards SET stacked_on = ?2, base_branch = ?3, updated_at = ?4 WHERE id = ?1", params![id, onto, base, now()]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The cards stacked directly on `id`, not done yet, oldest first.
+pub fn stacked_above(conn: &Connection, id: &str) -> Result<Vec<Card>, String> {
+    let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM agent_cards WHERE stacked_on = ?1 AND state != 'done' ORDER BY created_at")).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(params![id], row_to_card).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
 /// Whether a fresh card starts stacked on another card (spec 6): its branch
