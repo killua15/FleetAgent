@@ -1261,4 +1261,111 @@ mod tests {
         let denied = super::super::desk::permissions();
         assert!(denied.to_string().contains("Edit") && denied.to_string().contains("Write"));
     }
+
+    fn with_then(task: &str, agent: &str, then: &[&str]) -> Ask {
+        Ask { task: task.into(), project: None, agent: agent.into(), then: then.iter().map(|t| t.to_string()).collect(), reason: "no TDD yet".into() }
+    }
+
+    #[test]
+    fn a_chain_queues_its_first_stage_and_proposes_the_next_at_review() {
+        let conn = conn();
+        let chief = agent(&conn, "boss", "chief", 3, "");
+        let prd = agent(&conn, "prd-tms", "worker", 2, "Writes the TDD from the PRD");
+        let dev = agent(&conn, "dev-tms", "worker", 2, "Implements from the TDD");
+        let tasks = vec![(p1(), vec![task("12"), task("13")])];
+
+        let said = propose_assignments(&conn, &chief, &[with_then("CU-12", "prd-tms", &["dev-tms"]), with_then("CU-13", "none", &[])], &tasks).unwrap();
+        assert!(said.contains("then dev-tms") && said.contains("left to nobody: CU-13"), "{said}");
+        let props = pending(&conn).unwrap();
+        let chain = props.iter().find(|p| p.task_key == "CU-12").unwrap();
+        assert_eq!(chain.then, vec!["dev-tms".to_string()]);
+        let skip = props.iter().find(|p| p.task_key == "CU-13").unwrap();
+        assert_eq!((skip.kind.as_str(), skip.agent_name.as_str()), ("skip", ""));
+        assert!(with_then("CU-13", "none", &["dev-tms"]).then.len() == 1 && propose_assignments(&conn, &chief, &[with_then("CU-13", "none", &["dev-tms"])], &tasks).is_err(), "«none» takes no chain");
+
+        let ids: Vec<String> = pending(&conn).unwrap().iter().map(|p| p.id.clone()).collect();
+        let decided = decide(&conn, &ids, &[]).unwrap();
+        assert!(decided.approved.contains(&"CU-13 → nobody".to_string()), "{decided:?}");
+        let all = cards::list(&conn, None, None).unwrap();
+        assert_eq!(all.len(), 1, "only the first stage queues; nobody gets CU-13");
+        let first = &all[0];
+        assert_eq!((first.agent_id.as_str(), first.branch.as_str()), (prd.id.as_str(), "feat/CU-12"));
+
+        // While the first stage works, the next one can't be proposed by hand.
+        cards::set_state(&conn, &first.id, "working", "hangar", None, "").unwrap();
+        assert!(pending(&conn).unwrap().is_empty());
+        assert!(propose_assignments(&conn, &chief, &[ask("CU-12", "dev-tms")], &tasks).unwrap_err().contains("another agent has it working"));
+
+        // At review, Hangar proposes the next stage on top of its branch.
+        cards::set_state(&conn, &first.id, "review", "hangar", None, "merge request opened").unwrap();
+        let stage = pending(&conn).unwrap();
+        assert_eq!(stage.len(), 1);
+        assert_eq!((stage[0].kind.as_str(), stage[0].agent_name.as_str(), stage[0].base_branch.as_deref()), ("stage", "dev-tms", Some("feat/CU-12")));
+        // A new proposal from the chief doesn't wipe a stage out.
+        propose_assignments(&conn, &chief, &[ask("CU-13", "dev-tms")], &tasks).unwrap();
+        assert!(pending(&conn).unwrap().iter().any(|p| p.kind == "stage"));
+        // Going back and forth doesn't propose it twice.
+        cards::set_state(&conn, &first.id, "working", "hangar", None, "").unwrap();
+        cards::set_state(&conn, &first.id, "review", "hangar", None, "").unwrap();
+        assert_eq!(pending(&conn).unwrap().iter().filter(|p| p.kind == "stage").count(), 1);
+
+        let stage_id = pending(&conn).unwrap().into_iter().find(|p| p.kind == "stage").unwrap().id;
+        decide(&conn, &[stage_id], &[]).unwrap();
+        let next = cards::list(&conn, Some(&dev.id), None).unwrap().into_iter().find(|c| c.key == "CU-12").unwrap();
+        assert_eq!(next.branch, "feat/CU-12-dev-tms", "its own branch, so two worktrees never want the same one");
+        assert_eq!(next.base_branch.as_deref(), Some("feat/CU-12"));
+        assert!(next.notes.as_deref().unwrap_or_default().contains("prd-tms worked on this before you"), "{:?}", next.notes);
+    }
+
+    fn git_repo() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("hangar-chief-evidence-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(&dir).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("api.rs"), "fn login_endpoint() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "first"]);
+        git(&["switch", "-q", "-c", "feat/CU-12"]);
+        std::fs::write(dir.join("auth.rs"), "// CU-12 login\nfn check_password() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "CU-12 login screen"]);
+        git(&["switch", "-q", "main"]);
+        git(&["merge", "-q", "--no-ff", "feat/CU-12", "-m", "Merge feat/CU-12"]);
+        dir
+    }
+
+    #[test]
+    fn evidence_finds_a_merged_branch_and_its_commits_and_says_so_when_nothing_is_there() {
+        let conn = conn();
+        let dir = git_repo();
+        conn.execute("UPDATE projects SET path = ?1 WHERE id = 'p1'", params![dir.to_string_lossy()]).unwrap();
+        let said = evidence_text(&conn, &p1(), &task("12")).unwrap();
+        assert!(said.contains("branch feat/CU-12 — already in main"), "{said}");
+        assert!(said.contains("CU-12 login screen"), "{said}");
+        assert!(said.contains("no fetch was done"), "{said}");
+        let none = evidence_text(&conn, &p1(), &task("77")).unwrap();
+        assert!(none.contains("no evidence"), "{none}");
+
+        let code = search_code_text(&conn, &p1(), "check_password").unwrap();
+        assert!(code.contains("auth.rs:2:"), "{code}");
+        assert!(search_code_text(&conn, &p1(), "nowhere_at_all").unwrap().starts_with("nothing"));
+        assert!(search_code_text(&conn, &p1(), "ab").is_err(), "too short");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_chief_reads_a_task_whole_and_sees_agents_without_a_role() {
+        let conn = conn();
+        let chief = agent(&conn, "boss", "chief", 3, "");
+        agent(&conn, "dev-tms", "worker", 2, "");
+        let mut t = task("12");
+        t.description = "As a user I want to log in.".into();
+        let text = task_text(&conn, &p1(), &t).unwrap();
+        assert!(text.contains("description:\nAs a user I want to log in."), "{text}");
+        assert!(agents_text(&conn, &chief).unwrap().contains("role: (none — ask the user"));
+        assert!(TOOLS.contains(&"evidence") && TOOLS.contains(&"search_code") && TOOLS.contains(&"task"));
+    }
 }

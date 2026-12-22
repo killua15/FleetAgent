@@ -6,7 +6,7 @@ import { Button } from "./ui/button";
 import { useNavigation } from "../nav/NavigationProvider";
 import type { Agent, ChiefProposal } from "../types/agent";
 import type { AgentCard } from "../types/cards";
-import { summarize } from "../lib/chiefSummary";
+import { proposalLine, summarize } from "../lib/chiefSummary";
 import type { TerminalInfo } from "../types/terminal";
 import styles from "./AgentNotes.module.css";
 
@@ -106,16 +106,23 @@ export function ChiefPanel({ chief, agents }: { chief: Agent; agents: Agent[] })
                   }
                 />
                 <span className={styles.text} title={p.reason}>
-                  {p.kind === "reassign" ? "mover " : ""}
-                  {p.projectName} · {p.taskKey} «{p.taskTitle}» → <b>{p.agentName}</b>
-                  {p.reason ? <span className={styles.scope}> — {p.reason}</span> : null}
+                  {(() => {
+                    const line = proposalLine(p);
+                    return (
+                      <>
+                        {line.lead} {line.who && <b>{line.who}</b>}
+                        {line.after && <span style={{ color: "var(--amber)" }}> · {line.after}</span>}
+                      </>
+                    );
+                  })()}
+                  {p.reason ? <span className={styles.scope}> — {p.kind === "skip" ? `parece hecha o no es para un agente: ${p.reason}` : p.reason}</span> : null}
                 </span>
               </li>
             ))}
           </ul>
           <div style={{ display: "flex", gap: 8 }}>
             <Button size="sm" disabled={busy || chosen.size === 0} onClick={() => decide(true)}>
-              Aprobar las marcadas (el resto se rechaza)
+              Aprobar las marcadas (el resto se rechaza; «no asignar» aprobado = entendido)
             </Button>
             <Button size="sm" variant="outline" disabled={busy} onClick={() => decide(false)}>
               Rechazar todo

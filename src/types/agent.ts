@@ -36,7 +36,8 @@ export interface Agent {
 /** A split the chief proposes, until the user decides it (spec 12). */
 export interface ChiefProposal {
   id: string;
-  kind: 'assign' | 'reassign';
+  /** `skip`: leave the task to nobody (it looks done); `stage`: the next agent of a chain. */
+  kind: 'assign' | 'reassign' | 'skip' | 'stage';
   projectId: string;
   projectName: string;
   taskKey: string;
@@ -48,6 +49,10 @@ export interface ChiefProposal {
   state: string;
   note: string | null;
   createdAt: string;
+  /** The next agents of the chain, after this one. */
+  then: string[];
+  /** The branch a stage starts on. */
+  baseBranch: string | null;
 }
 
 export type AgentInput = Omit<Agent, 'id' | 'createdAt' | 'updatedAt'> & { id: string | null };

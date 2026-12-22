@@ -1,4 +1,4 @@
-import type { Agent } from "../types/agent";
+import type { Agent, ChiefProposal } from "../types/agent";
 import type { AgentCard, CardState } from "../types/cards";
 
 const SHOWN: { state: CardState; label: string }[] = [
@@ -20,3 +20,18 @@ export function summarize(agents: Agent[], chief: Agent, cards: AgentCard[]) {
     });
 }
 
+
+/** How a proposal reads: what happens to the task, and to whom. */
+export function proposalLine(p: ChiefProposal): { lead: string; who: string; after: string } {
+  const task = `${p.projectName} · ${p.taskKey} «${p.taskTitle}»`;
+  switch (p.kind) {
+    case "skip":
+      return { lead: `no asignar ${task}`, who: "", after: "" };
+    case "reassign":
+      return { lead: `mover ${task} →`, who: p.agentName, after: "" };
+    case "stage":
+      return { lead: `siguiente etapa: ${task} →`, who: p.agentName, after: p.baseBranch ? `sobre ${p.baseBranch}` : "" };
+    default:
+      return { lead: `${task} →`, who: p.agentName, after: p.then.length ? `luego: ${p.then.join(" → ")}` : "" };
+  }
+}

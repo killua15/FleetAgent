@@ -489,6 +489,9 @@ export function Agents() {
                   placeholder="Implementas tareas del tablero. Antes de tocar código propones un plan y esperas el sí…"
                   onChange={(e) => set('rolePrompt', e.target.value)}
                 />
+                {editing.kind !== 'chief' && !editing.rolePrompt.trim() && agents.some((a) => a.kind === 'chief' && a.id !== editing.id) && (
+                  <span className={styles.warn}>Tu jefe decide a quién va cada tarea por el rol: descríbelo en una línea (p. ej. «Implementa tareas de TMS a partir del TDD»).</span>
+                )}
               </label>
               <div className={styles.field}>
                 <span className={styles.label}>SKILLS (además de las del proyecto)</span>
