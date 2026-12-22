@@ -56,6 +56,9 @@ pub struct Grant {
     /// The project whose desk this terminal is (`super::desk`): it gets the
     /// desk tools and none of the git or tracker ones.
     pub desk: Option<String>,
+    /// The chief's session (spec 12): its own tools and memory, nothing of
+    /// cards, git, the forge or the desk.
+    pub chief: bool,
     /// Spec 11, on the main machine: Hangar acts here for a card that runs on
     /// this other machine of the account (`super::remote`).
     pub for_machine: Option<String>,
@@ -473,16 +476,8 @@ fn serve_connection<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) -> Re
     // From another machine (spec 11) the docs are the main machine's: their
     // definitions came with the card, their calls go back there.
     let docs = if grant.main.is_some() { Vec::new() } else { docs_for(app, &server, &grant, wants_list) };
-    let mut tools = tools();
+    let mut tools = listed_tools(&grant);
     if let Some(list) = tools.as_array_mut() {
-        if grant.card_id.is_some() {
-            list.push(task_status_tool());
-            list.push(merge_request_merge_tool());
-        }
-        if grant.desk.is_some() {
-            list.retain(|t| !t.get("name").and_then(Value::as_str).is_some_and(|n| super::desk::DENIED.contains(&n)));
-            list.extend(super::desk::tool_defs());
-        }
         list.extend(docs.iter().map(|d| d.def.clone()));
         if let Some(link) = &grant.main {
             list.extend(link.docs.iter().cloned());
@@ -510,6 +505,27 @@ fn serve_connection<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) -> Re
         Some(answer) => respond(&mut stream, "200 OK", Some(&answer)),
         None => respond(&mut stream, "202 Accepted", None),
     }
+}
+
+/// The tools a terminal sees, by what it is: a card, a desk, the chief.
+/// The documentation servers' come on top.
+pub(crate) fn listed_tools(grant: &Grant) -> Value {
+    let mut tools = tools();
+    if let Some(list) = tools.as_array_mut() {
+        if grant.card_id.is_some() {
+            list.push(task_status_tool());
+            list.push(merge_request_merge_tool());
+        }
+        if grant.desk.is_some() {
+            list.retain(|t| !t.get("name").and_then(Value::as_str).is_some_and(|n| super::desk::DENIED.contains(&n)));
+            list.extend(super::desk::tool_defs());
+        }
+        if grant.chief {
+            list.retain(|t| t.get("name").and_then(Value::as_str).is_some_and(|n| super::chief::KEEPS.contains(&n)));
+            list.extend(super::chief::tool_defs());
+        }
+    }
+    tools
 }
 
 /// The reading tools of the project's docs servers, listed again when
@@ -618,6 +634,16 @@ pub(crate) fn call_tool<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &st
     use super::git_tools;
     let cwd = grant.cwd.as_path();
     log::info!("agents mcp: {} ({}) calls {name}", grant.agent_name, grant.terminal_id);
+    if grant.chief {
+        if let Some(result) = super::chief::call(app, grant, name, args) {
+            return result;
+        }
+        if !super::chief::KEEPS.contains(&name) {
+            return Err(format!("`{name}` isn't the chief's: the chief proposes the split and the cards do the work"));
+        }
+    } else if super::chief::TOOLS.contains(&name) {
+        return Err(format!("`{name}` is the chief's"));
+    }
     if grant.desk.is_some() {
         if super::desk::DENIED.contains(&name) {
             return Err(format!("`{name}` isn't available at the desk: the desk hands out and follows cards, and each card works in its own session"));
@@ -904,8 +930,9 @@ const NOTICE_EVERY_SECS: u64 = 300;
 pub(crate) fn memory_notice<R: Runtime>(app: &AppHandle<R>, server: &HangarMcp, grant: &Grant) -> String {
     // A desk hears about its cards on every message: it's a database read.
     let desk = super::desk::notice(app, grant);
+    let chief = super::chief::notice(app, grant);
     let rest = throttled_notice(app, server, grant);
-    [desk, (!rest.is_empty()).then_some(rest)].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
+    [desk, chief, (!rest.is_empty()).then_some(rest)].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
 }
 
 /// `Stop`: what the agent said at the end of its turn, kept on its card.

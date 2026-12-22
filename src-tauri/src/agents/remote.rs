@@ -78,6 +78,7 @@ fn grant_for<R: Runtime>(app: &AppHandle<R>, card: &Card, peer: &str) -> Result<
         project_id: Some(card.project_id.clone()),
         card_id: Some(card.id.clone()),
         desk: None,
+        chief: false,
         for_machine: Some(peer.to_string()),
         main: None,
     })

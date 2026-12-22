@@ -1395,7 +1395,8 @@ pub(crate) fn prepare_launch<R: Runtime>(
             // With the sandbox, the hooks that talk to Hangar
             // (`crate::agents::mcp::hooks`). A desk also edits nothing: no
             // editing tools, and its sandbox can't write in the project.
-            let desk = agent.is_some_and(|l| l.desk.is_some());
+            // The chief (spec 12) edits nothing either.
+            let desk = agent.is_some_and(|l| l.desk.is_some() || l.agent.is_chief());
             let agent_settings = sandbox.clone().map(|mut sandbox| {
                 if desk {
                     // Nothing inside the project stays writable, its .git included.
@@ -1439,6 +1440,7 @@ pub(crate) fn prepare_launch<R: Runtime>(
             project_id: project_id.clone(),
             card_id: launch.card.as_ref().map(|c| c.id.clone()),
             desk: launch.desk.clone(),
+            chief: launch.agent.is_chief(),
             main: launch.remote.as_ref().map(|r| r.link.clone()),
             ..Default::default()
         };
@@ -1885,7 +1887,7 @@ fn persisted_agent<R: Runtime>(app: &AppHandle<R>, agent_id: Option<&str>, read_
 fn persist_terminal<R: Runtime>(app: &AppHandle<R>, info: &TerminalInfo) {
     // Another machine's card (spec 11) is never reopened from here: its agent
     // isn't in this database, so it would come back without its walls.
-    if info.agent.as_ref().is_some_and(|a| a.remote) {
+    if info.agent.as_ref().is_some_and(|a| a.remote || a.chief) {
         return;
     }
     let Some(db) = app.try_state::<DbConnection>() else { return };
@@ -2135,6 +2137,7 @@ pub fn close_terminal<R: Runtime>(app: AppHandle<R>, id: String) -> Result<(), S
     crate::agents::questions::terminal_closed(&app, &id);
     crate::agents::remote::terminal_closed(&app, &id);
     crate::agents::desk::terminal_closed(&app, &id);
+    crate::agents::chief::terminal_closed(&app, &id);
     if let Ok(root) = crate::app_data::root(&app) {
         crate::auto_continue::forget_terminal(&root, &id);
         let _ = std::fs::remove_file(crate::auto_continue::terminals_dir(&root).join(format!("{id}.mcp.json")));

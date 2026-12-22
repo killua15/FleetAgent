@@ -177,6 +177,9 @@ async fn agent_target<R: Runtime>(
             _ => format!("{mode:?} is not available in {}", place.path),
         });
     }
+    if agent.is_chief() {
+        return Err(format!("'{}' is your chief: it opens in its own session (Agents › Jefe, or `hangar agent {}`)", agent.name, agent.slug));
+    }
     let launch = AgentLaunch { agent, read_only: mode == WorkMode::Read, card: None, desk: None, remote: None };
     let account_id = launch.account_id()?;
 

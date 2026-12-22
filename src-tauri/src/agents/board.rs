@@ -891,6 +891,8 @@ mod tests {
                 domains: vec![],
                 remote_control: false,
                 heartbeat_minutes: 10,
+                kind: super::super::default_kind(),
+                sees: None,
             },
         )
         .unwrap()

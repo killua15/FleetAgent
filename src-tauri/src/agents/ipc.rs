@@ -117,7 +117,16 @@ async fn answer<R: Runtime>(app: AppHandle<R>, request: Request) -> Result<Respo
     match request {
         Request::Open { slug, path, mode } => {
             let agent_id = agent_id(&app, &slug)?;
-            let info = super::commands::open_agent(app.clone(), agent_id, path, mode, None, 80, 24).await?;
+            // The chief (spec 12) opens its own session, wherever it was typed.
+            let info = if is_chief(&app, &agent_id)? {
+                if mode != WorkMode::Read {
+                    return Err("the chief edits nothing: it takes no --edit or --worktree".to_string());
+                }
+                let app2 = app.clone();
+                crate::blocking::run_blocking(move || super::chief::open(&app2, 100, 30)).await??
+            } else {
+                super::commands::open_agent(app.clone(), agent_id, path, mode, None, 80, 24).await?
+            };
             // The grid adds it, and the window comes forward on that panel.
             let _ = app.emit("terminal-opened", &info);
             let _ = app.emit("tray-navigate", serde_json::json!({ "screen": "terminals", "params": { "focusTerminalId": info.id } }));
@@ -126,6 +135,9 @@ async fn answer<R: Runtime>(app: AppHandle<R>, request: Request) -> Result<Respo
         }
         Request::Prepare { slug, path, mode } => {
             let agent_id = agent_id(&app, &slug)?;
+            if is_chief(&app, &agent_id)? {
+                return Err("the chief runs inside Hangar, with its tools: drop --here".to_string());
+            }
             let prepared = super::commands::prepare_agent(app, agent_id, path, mode).await?;
             Ok(Response {
                 ok: true,
@@ -156,6 +168,13 @@ async fn answer<R: Runtime>(app: AppHandle<R>, request: Request) -> Result<Respo
             Ok(Response { ok: true, report: Some(report), ..Default::default() })
         }
     }
+}
+
+fn is_chief<R: Runtime>(app: &AppHandle<R>, agent_id: &str) -> Result<bool, String> {
+    use tauri::Manager;
+    let db = app.state::<crate::db::DbConnection>();
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    Ok(super::get(&conn, agent_id)?.is_chief())
 }
 
 fn agent_id<R: Runtime>(app: &AppHandle<R>, slug: &str) -> Result<String, String> {

@@ -22,6 +22,7 @@ pub mod merging;
 pub mod remote;
 pub mod heartbeat;
 pub mod desk;
+pub mod chief;
 pub mod questions;
 pub mod check;
 pub mod cli;
@@ -79,6 +80,19 @@ pub struct Agent {
     pub heartbeat_minutes: i64,
     pub created_at: String,
     pub updated_at: String,
+    /// `worker`, or `chief` (spec 12): the one that proposes how the work is
+    /// split among the others, and has no cards of its own.
+    #[serde(default = "default_kind")]
+    pub kind: String,
+    /// The agents a chief sees; `None` is all of them.
+    #[serde(default)]
+    pub sees: Option<Vec<String>>,
+}
+
+impl Agent {
+    pub fn is_chief(&self) -> bool {
+        self.kind == KIND_CHIEF
+    }
 }
 
 /// What the editor sends: an `Agent` without the fields the store owns.
@@ -103,10 +117,21 @@ pub struct AgentInput {
     pub remote_control: bool,
     #[serde(default = "default_heartbeat")]
     pub heartbeat_minutes: i64,
+    #[serde(default = "default_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub sees: Option<Vec<String>>,
 }
 
 pub fn default_heartbeat() -> i64 {
     10
+}
+
+pub const KIND_WORKER: &str = "worker";
+pub const KIND_CHIEF: &str = "chief";
+
+pub fn default_kind() -> String {
+    KIND_WORKER.to_string()
 }
 
 /// The heartbeat intervals offered: off, 5, 10 or 30 minutes.
@@ -161,6 +186,12 @@ pub fn validate(input: &AgentInput) -> Result<(), String> {
     if !HEARTBEATS.contains(&input.heartbeat_minutes) {
         return Err("the heartbeat is off, 5, 10 or 30 minutes".to_string());
     }
+    if input.kind != KIND_WORKER && input.kind != KIND_CHIEF {
+        return Err(format!("an agent is a worker or a chief, not '{}'", input.kind));
+    }
+    if input.kind == KIND_CHIEF && input.id.is_some() && input.sees.as_ref().is_some_and(|s| s.iter().any(|a| Some(a) == input.id.as_ref())) {
+        return Err("a chief doesn't see itself".to_string());
+    }
     // The project's own remotes are checked again at every launch; here only
     // the public code hosts are known.
     sandbox::validate_domains(&input.domains, &[])?;
@@ -187,10 +218,12 @@ fn row_to_agent(row: &rusqlite::Row) -> rusqlite::Result<Agent> {
         domains: serde_json::from_str(&row.get::<_, String>(13)?).unwrap_or_default(),
         remote_control: row.get(14)?,
         heartbeat_minutes: row.get(15)?,
+        kind: row.get(16)?,
+        sees: row.get::<_, Option<String>>(17)?.and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
 
-const COLUMNS: &str = "id, slug, name, color, account_id, model, effort, role_prompt, skills_json, dirs_json, max_parallel, created_at, updated_at, domains_json, remote_control, heartbeat_minutes";
+const COLUMNS: &str = "id, slug, name, color, account_id, model, effort, role_prompt, skills_json, dirs_json, max_parallel, created_at, updated_at, domains_json, remote_control, heartbeat_minutes, kind, sees_json";
 
 pub fn list(conn: &Connection) -> Result<Vec<Agent>, String> {
     let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM agents ORDER BY name COLLATE NOCASE")).map_err(|e| e.to_string())?;
@@ -225,13 +258,28 @@ pub fn save(conn: &Connection, input: AgentInput) -> Result<Agent, String> {
     let domains = serde_json::to_string(&sandbox::validate_domains(&input.domains, &[])?).map_err(|e| e.to_string())?;
     let (model, effort) = (clean(input.model), clean(input.effort));
     let account_id = clean(input.account_id);
+    // One chief per user (spec 12). It has no cards: no heartbeat over them.
+    let chief = input.kind == KIND_CHIEF;
+    if chief {
+        if let Some(other) = list(conn)?.into_iter().find(|a| a.is_chief() && Some(&a.id) != input.id.as_ref()) {
+            return Err(format!("'{}' is already your chief: there's one", other.name));
+        }
+    } else if let Some(id) = &input.id {
+        if cards_of_chief_guard(conn, id)? {
+            // A chief becoming a worker keeps nothing of the chief: its
+            // undecided proposals go stale.
+            let _ = conn.execute("UPDATE chief_proposals SET state = 'stale', note = 'no longer a chief' WHERE chief_id = ?1 AND state = 'proposed'", params![id]);
+        }
+    }
+    let heartbeat = if chief { 0 } else { input.heartbeat_minutes };
+    let sees = if chief { input.sees.as_ref().map(|s| serde_json::to_string(s)).transpose().map_err(|e| e.to_string())? } else { None };
     let id = match input.id {
         Some(id) => {
             let changed = conn
                 .execute(
                     "UPDATE agents SET slug = ?2, name = ?3, color = ?4, account_id = ?5, model = ?6, effort = ?7, role_prompt = ?8,
-                     skills_json = ?9, dirs_json = ?10, max_parallel = ?11, updated_at = ?12, domains_json = ?13, remote_control = ?14, heartbeat_minutes = ?15 WHERE id = ?1",
-                    params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now, domains, input.remote_control, input.heartbeat_minutes],
+                     skills_json = ?9, dirs_json = ?10, max_parallel = ?11, updated_at = ?12, domains_json = ?13, remote_control = ?14, heartbeat_minutes = ?15, kind = ?16, sees_json = ?17 WHERE id = ?1",
+                    params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now, domains, input.remote_control, heartbeat, input.kind, sees],
                 )
                 .map_err(|e| e.to_string())?;
             if changed == 0 {
@@ -242,14 +290,19 @@ pub fn save(conn: &Connection, input: AgentInput) -> Result<Agent, String> {
         None => {
             let id = uuid::Uuid::new_v4().to_string();
             conn.execute(
-                &format!("INSERT INTO agents ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14, ?15)"),
-                params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now, domains, input.remote_control, input.heartbeat_minutes],
+                &format!("INSERT INTO agents ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14, ?15, ?16, ?17)"),
+                params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now, domains, input.remote_control, heartbeat, input.kind, sees],
             )
             .map_err(|e| e.to_string())?;
             id
         }
     };
     get(conn, &id)
+}
+
+/// Whether the agent `id` is a chief now (and so may have proposals).
+fn cards_of_chief_guard(conn: &Connection, id: &str) -> Result<bool, String> {
+    Ok(get(conn, id).map(|a| a.is_chief()).unwrap_or(false))
 }
 
 pub fn delete(conn: &Connection, id: &str) -> Result<(), String> {
@@ -337,6 +390,10 @@ pub struct AgentBadge {
     pub card: Option<CardTag>,
     /// A desk's terminal (spec 5).
     pub desk: bool,
+    /// The chief's session (spec 12). Not reopened on restart: its panel
+    /// reopens it with its conversation.
+    #[serde(default)]
+    pub chief: bool,
     /// Spec 11: a card of another machine's agent. Not reopened on restart
     /// (its agent isn't in this database, and it must never come back
     /// without its walls); its main machine resumes it.
@@ -353,6 +410,7 @@ impl AgentLaunch {
             read_only: self.read_only,
             card: self.card.clone(),
             desk: self.desk.is_some(),
+            chief: self.agent.is_chief(),
             remote: self.remote.is_some(),
         }
     }
@@ -379,6 +437,7 @@ impl AgentLaunch {
         let place = match (&self.card, &self.desk) {
             (Some(card), _) => card.key.clone(),
             (None, Some(_)) => "Desk".to_string(),
+            _ if self.agent.is_chief() => "Jefe".to_string(),
             _ => place.to_string(),
         };
         let name = format!("{} · {place}", self.agent.name);
@@ -396,7 +455,9 @@ impl AgentLaunch {
     /// its role when it has one. Always present: without the first part the
     /// agent spends turns finding out why `git push` fails.
     pub fn role_section(&self) -> Option<String> {
-        let mut text = format!("# You are a Hangar agent: {}\n\n{AGENT_RULES}", self.agent.name);
+        // The chief works no code: the walls of git don't concern it.
+        let walls = if self.agent.is_chief() { "Your shell commands run in a sandbox, and you can't edit files." } else { AGENT_RULES };
+        let mut text = format!("# You are a Hangar agent: {}\n\n{walls}", self.agent.name);
         let role = self.agent.role_prompt.trim();
         if !role.is_empty() {
             text.push_str(&format!("\n## Your role\n\nYou are the user's agent \"{}\". {role}\n", self.agent.name));
@@ -407,9 +468,15 @@ impl AgentLaunch {
         if self.desk.is_some() {
             text.push_str(&format!("\n{DESK_RULES}"));
         }
+        if self.agent.is_chief() {
+            text.push_str(&format!("\n{}", chief::CHIEF_RULES));
+        }
         Some(text)
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::input as tests_input;
 
 #[cfg(test)]
 mod tests {
@@ -422,7 +489,7 @@ mod tests {
         conn
     }
 
-    fn input(slug: &str) -> AgentInput {
+    pub(crate) fn input(slug: &str) -> AgentInput {
         AgentInput {
             id: None,
             slug: slug.to_string(),
@@ -438,6 +505,8 @@ mod tests {
             domains: vec![],
             remote_control: false,
             heartbeat_minutes: 10,
+            kind: default_kind(),
+            sees: None,
         }
     }
 

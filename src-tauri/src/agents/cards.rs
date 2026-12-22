@@ -309,6 +309,11 @@ pub struct NewCard {
 /// Adds a card to the agent's queue, or returns the one it already has for
 /// that task (with its notes and feature refreshed).
 pub fn enqueue(conn: &Connection, agent_id: &str, project_id: &str, new: &NewCard) -> Result<Card, String> {
+    // The chief (spec 12) has no cards of its own, whoever asks.
+    let kind: Option<String> = conn.query_row("SELECT kind FROM agents WHERE id = ?1", params![agent_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+    if kind.as_deref() == Some(super::KIND_CHIEF) {
+        return Err("the chief has no cards of its own: give the task to one of your agents".to_string());
+    }
     let existing: Option<String> = conn
         .query_row("SELECT id FROM agent_cards WHERE agent_id = ?1 AND source_id = ?2 AND external_id = ?3", params![agent_id, new.task.source_id, new.task.external_id], |r| r.get(0))
         .optional()

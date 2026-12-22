@@ -446,6 +446,12 @@ const MIGRATIONS: &[Migration] = &[
         run: remote_agents_columns,
         transactional: true,
     },
+    Migration {
+        version: 61,
+        name: "chief_agent",
+        run: chief_agent_tables,
+        transactional: true,
+    },
 ];
 
 /// Whether `table` already has a column named `column`.
@@ -1324,7 +1330,9 @@ pub(crate) const AGENTS_DDL: &str = "CREATE TABLE IF NOT EXISTS agents (
   domains_json TEXT NOT NULL DEFAULT '[]',
   remote_control INTEGER NOT NULL DEFAULT 0,
   heartbeat_minutes INTEGER NOT NULL DEFAULT 10,
-  default_machine_id TEXT
+  default_machine_id TEXT,
+  kind         TEXT NOT NULL DEFAULT 'worker',
+  sees_json    TEXT
 );";
 
 /// Branches an agent of Hangar pushed, so it may push them again — and only
@@ -1623,6 +1631,46 @@ CREATE TABLE IF NOT EXISTS agent_machine_accounts (
   PRIMARY KEY (agent_id, machine_id)
 );
 ";
+
+/// The chief agent (spec 12): its session, and the split it proposes — each
+/// task to an agent, or a card not yet started to another — until the user
+/// approves or rejects it in Hangar.
+pub(crate) const CHIEF_DDL: &str = "
+CREATE TABLE IF NOT EXISTS chief_sessions (
+  agent_id        TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+  conversation_id TEXT,
+  terminal_id     TEXT,
+  seen_at         TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS chief_proposals (
+  id          TEXT PRIMARY KEY,
+  chief_id    TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  kind        TEXT NOT NULL CHECK (kind IN ('assign', 'reassign')),
+  project_id  TEXT NOT NULL,
+  source_id   TEXT,
+  external_id TEXT,
+  task_key    TEXT NOT NULL,
+  task_title  TEXT NOT NULL DEFAULT '',
+  task_json   TEXT,
+  card_id     TEXT,
+  agent_id    TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  reason      TEXT NOT NULL DEFAULT '',
+  state       TEXT NOT NULL DEFAULT 'proposed' CHECK (state IN ('proposed', 'approved', 'rejected', 'stale')),
+  note        TEXT,
+  created_at  TEXT NOT NULL,
+  decided_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS chief_proposals_state ON chief_proposals(chief_id, state);
+";
+
+fn chief_agent_tables(conn: &Connection) -> Result<(), String> {
+    for (column, ddl) in [("kind", "ALTER TABLE agents ADD COLUMN kind TEXT NOT NULL DEFAULT 'worker';"), ("sees_json", "ALTER TABLE agents ADD COLUMN sees_json TEXT;")] {
+        if !has_column(conn, "agents", column)? {
+            conn.execute_batch(ddl).map_err(|e| format!("could not add agents.{column}: {e}"))?;
+        }
+    }
+    conn.execute_batch(CHIEF_DDL).map_err(|e| format!("could not create the chief's tables: {e}"))
+}
 
 fn remote_agents_columns(conn: &Connection) -> Result<(), String> {
     for (table, column, ddl) in [

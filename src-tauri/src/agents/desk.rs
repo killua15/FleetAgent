@@ -218,6 +218,9 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, agent_id: &str, project_id: &str, co
         };
         Ok((agent, desk, config_dir))
     })?;
+    if agent.is_chief() {
+        return Err(format!("'{}' is your chief: it has no desk, it has its own session (Agents › Jefe)", agent.name));
+    }
     let account_id = agent.account_id.clone().ok_or_else(|| format!("'{}' has no account: choose one in its profile", agent.name))?;
     if let Some(info) = desk.terminal_id.as_deref().and_then(|id| crate::terminals::terminal_by_id(app, id)) {
         return Ok(info);
