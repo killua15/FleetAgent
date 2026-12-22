@@ -368,6 +368,18 @@ const MIGRATIONS: &[Migration] = &[
         run: account_config_dir_owned_column,
         transactional: true,
     },
+    Migration {
+        version: 48,
+        name: "agents",
+        run: agents_table,
+        transactional: true,
+    },
+    Migration {
+        version: 49,
+        name: "open_terminals_agents",
+        run: open_terminals_agents,
+        transactional: true,
+    },
 ];
 
 /// Whether `table` already has a column named `column`.
@@ -1222,6 +1234,59 @@ fn factory_projects_table(conn: &Connection) -> Result<(), String> {
 /// Whether Hangar created an account's config dir (1) or adopted one the user
 /// already had (0). NULL for accounts older than this column: unknown, so
 /// deleting such an account leaves its directory alone unless asked.
+fn agents_table(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(AGENTS_DDL).map_err(|e| format!("could not create the agents table: {e}"))
+}
+
+/// The user's own agents (`crate::agents`): global profiles, not tied to a
+/// project — which is why `agent_nodes`, with its `project_id NOT NULL`, isn't
+/// reused. Losing the account keeps the profile and only stops it opening.
+pub(crate) const AGENTS_DDL: &str = "CREATE TABLE IF NOT EXISTS agents (
+  id           TEXT PRIMARY KEY,
+  slug         TEXT NOT NULL UNIQUE,
+  name         TEXT NOT NULL,
+  color        TEXT NOT NULL,
+  account_id   TEXT REFERENCES accounts(id) ON DELETE SET NULL,
+  model        TEXT,
+  effort       TEXT,
+  role_prompt  TEXT NOT NULL DEFAULT '',
+  skills_json  TEXT NOT NULL DEFAULT '[]',
+  dirs_json    TEXT NOT NULL DEFAULT '[]',
+  max_parallel INTEGER NOT NULL DEFAULT 3,
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL
+);";
+
+/// Lets a restored terminal be an agent's, opened on any directory.
+///
+/// SQLite can't loosen a `CHECK`, so the table is rebuilt: create the new
+/// shape, copy, swap. It runs the same on a fresh database (whose
+/// `schema.sql` already has the new shape) and on an old one.
+fn open_terminals_agents(conn: &Connection) -> Result<(), String> {
+    let has_agent = has_column(conn, "open_terminals", "agent_id")?;
+    let copy_agent = if has_agent { "agent_id, read_only" } else { "NULL, 0" };
+    conn.execute_batch(&format!(
+        "CREATE TABLE open_terminals_new (
+           id            TEXT PRIMARY KEY,
+           target_kind   TEXT NOT NULL CHECK (target_kind IN ('project','session','directory')),
+           source_id     TEXT NOT NULL,
+           account_id    TEXT,
+           session_uuid  TEXT,
+           display_name  TEXT,
+           minimized     INTEGER NOT NULL DEFAULT 0,
+           auto_continue INTEGER NOT NULL DEFAULT 0,
+           agent_id      TEXT,
+           read_only     INTEGER NOT NULL DEFAULT 0,
+           created_at    TEXT NOT NULL
+         );
+         INSERT INTO open_terminals_new (id, target_kind, source_id, account_id, session_uuid, display_name, minimized, auto_continue, agent_id, read_only, created_at)
+           SELECT id, target_kind, source_id, account_id, session_uuid, display_name, minimized, auto_continue, {copy_agent}, created_at FROM open_terminals;
+         DROP TABLE open_terminals;
+         ALTER TABLE open_terminals_new RENAME TO open_terminals;"
+    ))
+    .map_err(|e| format!("could not rebuild open_terminals: {e}"))
+}
+
 fn account_config_dir_owned_column(conn: &Connection) -> Result<(), String> {
     if has_column(conn, "accounts", "config_dir_owned")? {
         return Ok(());
@@ -2376,6 +2441,28 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_turn_usage_message'", [], |row| row.get(0))
             .unwrap();
         assert_eq!(indexed, 1, "the dedupe index must exist after migrating an old database");
+    }
+
+    /// An old database keeps its terminals through the rebuild, and the new
+    /// table accepts an agent's folder terminal.
+    #[test]
+    fn open_terminals_rebuild_keeps_rows_and_takes_directories() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE open_terminals (id TEXT PRIMARY KEY, target_kind TEXT NOT NULL CHECK (target_kind IN ('project','session')),
+               source_id TEXT NOT NULL, account_id TEXT, session_uuid TEXT, display_name TEXT, minimized INTEGER NOT NULL DEFAULT 0,
+               auto_continue INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+             INSERT INTO open_terminals (id, target_kind, source_id, display_name, minimized, created_at) VALUES ('t1', 'project', 'p1', 'mine', 1, 'now');",
+        )
+        .unwrap();
+        open_terminals_agents(&conn).unwrap();
+        let kept: (String, i64, i64) = conn.query_row("SELECT display_name, minimized, read_only FROM open_terminals WHERE id = 't1'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(kept, ("mine".to_string(), 1, 0));
+        conn.execute("INSERT INTO open_terminals (id, target_kind, source_id, agent_id, read_only, created_at) VALUES ('t2', 'directory', '/x', 'a1', 1, 'now')", []).unwrap();
+        // Running it again (a fresh database already has the new shape) changes nothing.
+        open_terminals_agents(&conn).unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM open_terminals WHERE agent_id = 'a1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]

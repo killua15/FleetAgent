@@ -48,6 +48,7 @@ import { TreeOutline } from './screens/TreeOutline';
 import { ExecRun } from './screens/ExecRun';
 import { Terminals } from './screens/Terminals';
 import { Machines } from './screens/Machines';
+import { Agents } from './screens/Agents';
 import { Factory } from './screens/Factory';
 import { CommandPalette } from './screens/CommandPalette';
 import { Placeholder } from './components/Placeholder';
@@ -163,6 +164,8 @@ function Screens() {
       return <ExecRun />;
     case 'terminals':
       return <Terminals />;
+    case 'agents':
+      return <Agents />;
     case 'machines':
       return <Machines />;
     case 'factory':

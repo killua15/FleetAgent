@@ -1,0 +1,358 @@
+import { useEffect, useState } from 'react';
+import { invoke } from '../lib/invoke';
+import { AppTopBar } from '../components/AppTopBar';
+import { AgentOpenPanel } from '../components/AgentOpenPanel';
+import { Button } from '../components/ui/button';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../components/ui/dialog';
+import { toastError } from '../components/ErrorOverlay';
+import { useNavigation } from '../nav/NavigationProvider';
+import { providerMeta, type Account } from '../types/account';
+import type { Project } from '../types/session';
+import type { Skill } from '../types/settings';
+import { AGENT_COLORS, type Agent, type AgentInput } from '../types/agent';
+import styles from './Agents.module.css';
+
+interface ConsoleCommand {
+  installed: boolean;
+  linkPath: string;
+  target: string | null;
+  onPath: boolean;
+}
+
+const EFFORTS = ['', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+/** A console name from a display name: "Dev TMS" → "dev-tms". */
+function slugify(name: string): string {
+  return name
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+}
+
+function blank(accounts: Account[], used: number): AgentInput {
+  const claude = accounts.find((a) => providerMeta(a.provider).name.toLowerCase().includes('claude')) ?? accounts[0];
+  return {
+    id: null,
+    slug: '',
+    name: '',
+    color: AGENT_COLORS[used % AGENT_COLORS.length],
+    accountId: claude?.id ?? null,
+    model: null,
+    effort: null,
+    rolePrompt: '',
+    skills: [],
+    dirs: [],
+    maxParallel: 3,
+  };
+}
+
+/**
+ * Your agents: a profile with a fixed account, a model and a role, that opens
+ * in any directory — from here, from New terminal, or with `hangar agent`.
+ */
+export function Agents() {
+  const { current, navigate } = useNavigation();
+  const [agents, setAgents] = useState<Agent[]>([]);
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [skills, setSkills] = useState<Skill[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [editing, setEditing] = useState<AgentInput | null>(null);
+  const [slugTouched, setSlugTouched] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [opening, setOpening] = useState<string | null>(null);
+  const [console_, setConsole] = useState<ConsoleCommand | null>(null);
+
+  const load = () =>
+    Promise.all([invoke<Agent[]>('list_agents'), invoke<Account[]>('list_accounts'), invoke<Skill[]>('list_skills'), invoke<Project[]>('list_projects')])
+      .then(([a, acc, sk, pr]) => {
+        setAgents(a);
+        setAccounts(acc);
+        setSkills(sk);
+        setProjects(pr);
+      })
+      .catch((e) => toastError(String(e)));
+
+  useEffect(() => {
+    load();
+    invoke<ConsoleCommand>('console_command_status').then(setConsole).catch(() => {});
+  }, []);
+
+  // The palette's "open agent" lands here with the agent already chosen.
+  const openAgentId = current.params?.openAgentId as string | undefined;
+  useEffect(() => {
+    if (openAgentId) setOpening(openAgentId);
+  }, [openAgentId]);
+
+  const accountName = (id: string | null) => accounts.find((a) => a.id === id)?.name ?? null;
+
+  const save = async () => {
+    if (!editing) return;
+    setSaving(true);
+    try {
+      await invoke<Agent>('save_agent', { input: editing });
+      setEditing(null);
+      await load();
+    } catch (e) {
+      toastError(String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const remove = async (agent: Agent) => {
+    try {
+      await invoke('delete_agent', { id: agent.id });
+      await load();
+    } catch (e) {
+      toastError(String(e));
+    }
+  };
+
+  const edit = (agent: Agent) => {
+    setSlugTouched(true);
+    setEditing({ ...agent });
+  };
+
+  const duplicate = (agent: Agent) => {
+    setSlugTouched(true);
+    setEditing({ ...agent, id: null, name: `${agent.name} (copia)`, slug: `${agent.slug}-2`.slice(0, 40) });
+  };
+
+  const toggleConsole = async () => {
+    try {
+      setConsole(await invoke<ConsoleCommand>('install_console_command', { install: !console_?.installed }));
+    } catch (e) {
+      toastError(String(e));
+    }
+  };
+
+  const set = <K extends keyof AgentInput>(key: K, value: AgentInput[K]) => setEditing((prev) => (prev ? { ...prev, [key]: value } : prev));
+
+  return (
+    <div className={styles.screen}>
+      <AppTopBar />
+      <div className={styles.body}>
+        <section className={styles.head}>
+          <div className={styles.headText}>
+            <h1 className={styles.title}>Agentes</h1>
+            <span className={styles.hint}>
+              Cada agente tiene su cuenta fija, su modelo y su rol. Se abre en cualquier directorio: aquí, en «+ New terminal» o con <code>hangar agent</code>.
+              Sin decir nada, abre en solo lectura (modo plan).
+            </span>
+          </div>
+          <Button size="sm" onClick={() => { setSlugTouched(false); setEditing(blank(accounts, agents.length)); }}>
+            + Nuevo agente
+          </Button>
+        </section>
+
+        <section className={styles.grid}>
+          {agents.length === 0 && <span className={styles.hint}>Todavía no hay agentes.</span>}
+          {agents.map((agent) => (
+            <div key={agent.id} className={styles.card}>
+              <div className={styles.cardTop}>
+                <span className={styles.avatar} style={{ background: agent.color }}>
+                  {agent.name.slice(0, 1).toUpperCase()}
+                </span>
+                <div className={styles.cardName}>
+                  <b>{agent.name}</b>
+                  <code>hangar agent {agent.slug}</code>
+                </div>
+              </div>
+              <div className={styles.facts}>
+                <span>
+                  Cuenta: {accountName(agent.accountId) ?? <span className={styles.warn}>sin cuenta</span>}
+                </span>
+                <span>Modelo: {agent.model ?? 'el de la cuenta'}{agent.effort ? ` · esfuerzo ${agent.effort}` : ''}</span>
+                {agent.skills.length > 0 && <span>Skills: {agent.skills.join(', ')}</span>}
+                <span className={styles.role}>{agent.rolePrompt.trim() || 'sin rol: solo cuenta y modelo'}</span>
+              </div>
+              <div className={styles.cardActions}>
+                <Button size="sm" onClick={() => setOpening(agent.id)} disabled={!agent.accountId}>
+                  Abrir…
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => edit(agent)}>
+                  Editar
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => duplicate(agent)}>
+                  Duplicar
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => remove(agent)}>
+                  Borrar
+                </Button>
+              </div>
+            </div>
+          ))}
+        </section>
+
+        <section className={styles.consoleBox}>
+          <span className={styles.label}>COMANDO DE CONSOLA</span>
+          <span className={styles.hint}>
+            <code>hangar agents</code> los lista; <code>hangar agent &lt;nombre&gt; [dir]</code> lo abre en Hangar, y con <code>--here</code> en tu terminal. Añade{' '}
+            <code>--edit</code> o <code>--worktree</code> para que edite.
+          </span>
+          {console_ && (
+            <div className={styles.consoleRow}>
+              <span className={styles.hint}>
+                {console_.installed ? (
+                  <>
+                    Instalado en <code>{console_.linkPath}</code>.
+                    {!console_.onPath && <span className={styles.warn}> Esa carpeta no está en tu PATH: añádela a tu perfil de shell.</span>}
+                  </>
+                ) : (
+                  <>Crea un enlace en <code>{console_.linkPath}</code> a este Hangar.</>
+                )}
+              </span>
+              <Button size="sm" variant="outline" onClick={toggleConsole}>
+                {console_.installed ? 'Quitar' : 'Instalar comando'}
+              </Button>
+            </div>
+          )}
+        </section>
+      </div>
+
+      <Dialog open={opening !== null} onOpenChange={(o) => !o && setOpening(null)}>
+        <DialogContent className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>Abrir agente</DialogTitle>
+            <DialogDescription>Elige dónde y cómo trabaja. Se abre como un terminal más en la rejilla.</DialogDescription>
+          </DialogHeader>
+          {opening && (
+            <AgentOpenPanel
+              projects={projects}
+              initialAgentId={opening}
+              onOpened={(info) => {
+                setOpening(null);
+                navigate('terminals', { focusTerminalId: info.id });
+              }}
+            />
+          )}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={editing !== null} onOpenChange={(o) => !o && setEditing(null)}>
+        <DialogContent className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{editing?.id ? 'Editar agente' : 'Nuevo agente'}</DialogTitle>
+            <DialogDescription>La cuenta es fija: si se queda sin cuota, espera; no salta a otra.</DialogDescription>
+          </DialogHeader>
+          {editing && (
+            <div className={styles.form}>
+              <label className={styles.field}>
+                <span className={styles.label}>NOMBRE</span>
+                <input
+                  className={styles.input}
+                  value={editing.name}
+                  placeholder="Dev TMS"
+                  onChange={(e) => {
+                    const name = e.target.value;
+                    setEditing((prev) => (prev ? { ...prev, name, slug: slugTouched ? prev.slug : slugify(name) } : prev));
+                  }}
+                />
+              </label>
+              <label className={styles.field}>
+                <span className={styles.label}>EN LA CONSOLA</span>
+                <input
+                  className={styles.input}
+                  value={editing.slug}
+                  placeholder="dev-tms"
+                  onChange={(e) => {
+                    setSlugTouched(true);
+                    set('slug', e.target.value);
+                  }}
+                />
+              </label>
+              <div className={styles.field}>
+                <span className={styles.label}>COLOR</span>
+                <div className={styles.colors}>
+                  {AGENT_COLORS.map((c) => (
+                    <button key={c} className={c === editing.color ? styles.colorOn : styles.color} style={{ background: c }} onClick={() => set('color', c)} aria-label={c} />
+                  ))}
+                </div>
+              </div>
+              <label className={styles.field}>
+                <span className={styles.label}>CUENTA</span>
+                <select className={styles.input} value={editing.accountId ?? ''} onChange={(e) => set('accountId', e.target.value || null)}>
+                  <option value="">elige una cuenta…</option>
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name} · {providerMeta(a.provider).name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <div className={styles.row2}>
+                <label className={styles.field}>
+                  <span className={styles.label}>MODELO</span>
+                  <input className={styles.input} value={editing.model ?? ''} placeholder="el de la cuenta (opus, sonnet…)" onChange={(e) => set('model', e.target.value || null)} />
+                </label>
+                <label className={styles.field}>
+                  <span className={styles.label}>ESFUERZO</span>
+                  <select className={styles.input} value={editing.effort ?? ''} onChange={(e) => set('effort', e.target.value || null)}>
+                    {EFFORTS.map((e) => (
+                      <option key={e} value={e}>
+                        {e || 'el de la cuenta'}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className={styles.field}>
+                  <span className={styles.label}>EN PARALELO</span>
+                  <input className={styles.input} type="number" min={1} max={10} value={editing.maxParallel} onChange={(e) => set('maxParallel', Number(e.target.value) || 1)} />
+                </label>
+              </div>
+              <label className={styles.field}>
+                <span className={styles.label}>ROL</span>
+                <textarea
+                  className={styles.textarea}
+                  rows={5}
+                  value={editing.rolePrompt}
+                  placeholder="Implementas tareas del tablero. Antes de tocar código propones un plan y esperas el sí…"
+                  onChange={(e) => set('rolePrompt', e.target.value)}
+                />
+              </label>
+              <div className={styles.field}>
+                <span className={styles.label}>SKILLS (además de las del proyecto)</span>
+                <div className={styles.skills}>
+                  {skills.length === 0 && <span className={styles.hint}>No hay skills en la biblioteca de Hangar.</span>}
+                  {skills.map((s) => {
+                    const on = editing.skills.includes(s.name);
+                    return (
+                      <button
+                        key={s.name}
+                        className={on ? styles.skillOn : styles.skill}
+                        title={s.description}
+                        onClick={() => set('skills', on ? editing.skills.filter((n) => n !== s.name) : [...editing.skills, s.name])}
+                      >
+                        {s.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <label className={styles.field}>
+                <span className={styles.label}>DIRECTORIOS HABITUALES (uno por línea; solo un atajo)</span>
+                <textarea
+                  className={styles.textarea}
+                  rows={2}
+                  value={editing.dirs.join('\n')}
+                  onChange={(e) => set('dirs', e.target.value.split('\n').map((d) => d.trim()).filter(Boolean))}
+                />
+              </label>
+              <div className={styles.formActions}>
+                <Button size="sm" variant="outline" onClick={() => setEditing(null)}>
+                  Cancelar
+                </Button>
+                <Button size="sm" disabled={saving || !editing.name.trim() || !editing.slug.trim()} onClick={save}>
+                  {saving ? 'guardando…' : 'Guardar'}
+                </Button>
+              </div>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

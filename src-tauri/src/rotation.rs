@@ -399,6 +399,10 @@ pub(crate) fn project_of_terminal(conn: &Connection, kind: &str, source_id: &str
         "session" => conn
             .query_row("SELECT project_id FROM sessions WHERE id = ?1", params![source_id], |r| r.get(0))
             .map_err(|e| format!("terminal's session lookup failed: {e}")),
+        "directory" => crate::agents::workplace::describe(conn, source_id)
+            .ok()
+            .and_then(|place| place.project_id)
+            .ok_or_else(|| format!("{source_id} belongs to no project")),
         other => Err(format!("unknown terminal target kind '{other}'")),
     }
 }

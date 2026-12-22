@@ -1,4 +1,5 @@
 mod agent_mcp;
+mod agents;
 mod ai_oneshot;
 mod app_data;
 mod auto_continue;
@@ -95,6 +96,12 @@ fn heartbeat(name: &'static str, body: impl Fn() + Send + 'static) {
 }
 
 pub fn run() {
+    // `hangar agent …` / `hangar agents` answer on the console and exit before
+    // any window exists.
+    #[cfg(unix)]
+    if let Some(code) = agents::cli::run_from_args() {
+        std::process::exit(code);
+    }
     let builder = tauri::Builder::default();
     // First, as the plugin asks: a second launch hands over to this one and
     // exits before anything else starts. See Cargo.toml for why not on macOS.
@@ -158,6 +165,8 @@ pub fn run() {
             app.manage(UsageCache::new());
             app.manage(PendingApprovals::new());
             app.manage(TerminalRegistry::new());
+            // The console's way in (`hangar agent …`), once the registry exists.
+            agents::ipc::serve(app.handle().clone());
             app.manage(RestoreGuard::new());
             app.manage(task_sources::cache::TaskCache::new());
             // The PID file sits with the database, so a dev instance
@@ -502,6 +511,13 @@ pub fn run() {
             commands::git_panel::checkout_branch,
             commands::git_panel::get_worktree_changes,
             commands::git_panel::get_worktree_file_diff,
+            agents::commands::list_agents,
+            agents::commands::save_agent,
+            agents::commands::delete_agent,
+            agents::commands::describe_agent_place,
+            agents::commands::open_agent_terminal,
+            agents::commands::console_command_status,
+            agents::commands::install_console_command,
             commands::agent_nodes::list_agent_nodes,
             commands::agent_nodes::create_agent_node,
             commands::agent_nodes::update_agent_node,

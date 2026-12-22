@@ -32,6 +32,17 @@ export function HomeIcon() {
 
 /** A prompt in a window — the thing terminals actually look like. */
 /** Two screens side by side: this machine and another one of yours. */
+/** A badge with a spark — one of your agents. */
+export function AgentsIcon() {
+  return (
+    <svg {...base} aria-hidden="true">
+      <circle cx="8" cy="6" r="2.6" />
+      <path d="M3 14c.6-2.6 2.6-4 5-4s4.4 1.4 5 4" />
+      <path d="M13 1.5v2.5M11.75 2.75h2.5" />
+    </svg>
+  );
+}
+
 export function MachinesIcon() {
   return (
     <svg {...base} aria-hidden="true">

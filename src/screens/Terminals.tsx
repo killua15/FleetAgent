@@ -5,6 +5,7 @@ import { invoke } from '../lib/invoke';
 import { AppTopBar } from '../components/AppTopBar';
 import { AccountSwitcher } from '../components/AccountSwitcher';
 import { TerminalPane } from '../components/TerminalPane';
+import { AgentOpenPanel } from '../components/AgentOpenPanel';
 import { ReviewSidebar } from '../components/ReviewSidebar';
 import { TasksSidebar } from '../components/TasksSidebar';
 import { toastError } from '../components/ErrorOverlay';
@@ -82,6 +83,9 @@ export function Terminals() {
   };
   const [gridColumns, setGridColumns] = useState<number | 'auto'>('auto');
   const [pickerOpen, setPickerOpen] = useState(false);
+  // New terminal opens as an account (the classic two steps) or as one of your
+  // agents, whose account is fixed.
+  const [pickerKind, setPickerKind] = useState<'account' | 'agent'>('account');
   const [multiOpen, setMultiOpen] = useState(false);
   const [fanOpen, setFanOpen] = useState(false);
   const [opening, setOpening] = useState(false);
@@ -202,12 +206,18 @@ export function Terminals() {
     const unlistenStatus = listen<AutoContinueStatus>('terminal-auto-continue', (event) => {
       setAutoContinue((prev) => ({ ...prev, [event.payload.id]: event.payload }));
     });
+    // A terminal opened from somewhere else — `hangar agent` in a console.
+    const unlistenOpened = listen<TerminalInfo>('terminal-opened', (event) => {
+      const info = event.payload;
+      setTerminals((prev) => (prev.some((t) => t.id === info.id) ? prev : [...prev, info]));
+    });
     const unlistenReplaced = listen<{ oldId: string; info: TerminalInfo }>('terminal-replaced', (event) => {
       const { oldId, info } = event.payload;
       setTerminals((prev) => prev.map((t) => (t.id === oldId ? info : t)));
     });
     return () => {
       unlistenStatus.then((f) => f());
+      unlistenOpened.then((f) => f());
       unlistenReplaced.then((f) => f());
     };
   }, []);
@@ -586,8 +596,41 @@ export function Terminals() {
         }
       />
 
-      {pickerOpen && pickedAccountId === null && (
+      {pickerOpen && pickerKind === 'agent' && (
         <div className={styles.picker}>
+          <SegmentedControl
+            size="sm"
+            value={pickerKind}
+            onChange={setPickerKind}
+            aria-label="Abrir como"
+            options={[
+              { value: 'account', label: 'Cuenta' },
+              { value: 'agent', label: 'Agente' },
+            ]}
+          />
+          <AgentOpenPanel
+            projects={projects}
+            onManage={() => navigate('agents')}
+            onOpened={(info) => {
+              setTerminals((prev) => [...prev, info]);
+              setPickerOpen(false);
+            }}
+          />
+        </div>
+      )}
+
+      {pickerOpen && pickerKind === 'account' && pickedAccountId === null && (
+        <div className={styles.picker}>
+          <SegmentedControl
+            size="sm"
+            value={pickerKind}
+            onChange={setPickerKind}
+            aria-label="Abrir como"
+            options={[
+              { value: 'account', label: 'Cuenta' },
+              { value: 'agent', label: 'Agente' },
+            ]}
+          />
           <span className={styles.pickerLabel}>
             WHICH ACCOUNT{authLoading && <span className={styles.pickerChecking}> · checking logins…</span>}
           </span>
@@ -642,7 +685,7 @@ export function Terminals() {
         </div>
       )}
 
-      {pickerOpen && pickedAccountId !== null && (
+      {pickerOpen && pickerKind === 'account' && pickedAccountId !== null && (
         <div className={styles.picker}>
           <div className={styles.envRow}>
             <button className={styles.backLink} onClick={() => setPickedAccountId(null)}>
@@ -798,7 +841,21 @@ export function Terminals() {
                     {/* An account-scoped panel's chip is the account switcher:
                         the project's rotation pool, one click, conversation
                         carried over. A plain shell has no account to switch. */}
-                    {t.accountName && t.accountId && (
+                    {/* An agent's chip: its name and color, and its account —
+                        fixed, so no switcher. */}
+                    {t.agent && (
+                      <span
+                        className={styles.agentChip}
+                        style={{ borderColor: t.agent.color }}
+                        title={`Agente ${t.agent.name} · cuenta ${t.accountName ?? '—'}${t.agent.readOnly ? ' · solo lectura (modo plan)' : ''}`}
+                      >
+                        <span className={styles.agentChipDot} style={{ background: t.agent.color }} />
+                        {t.agent.name}
+                        <span className={styles.agentChipAccount}>· {t.accountName}</span>
+                        {t.agent.readOnly && <span className={styles.agentChipMode}>plan</span>}
+                      </span>
+                    )}
+                    {!t.agent && t.accountName && t.accountId && (
                       <AccountSwitcher
                         terminal={t}
                         auth={auth}
@@ -877,7 +934,15 @@ export function Terminals() {
                       ×
                     </Button>
                   </div>
-                  {t.accountId && exhaustedAccountIds.has(t.accountId) && (
+                  {t.agent && t.accountId && exhaustedAccountIds.has(t.accountId) && (
+                    <div className={styles.quotaBanner}>
+                      <span className={styles.quotaDot} />
+                      <span className={styles.quotaText}>
+                        {t.accountName ?? 'Su cuenta'} está sin cuota. {t.agent.name} tiene la cuenta fija: espera al reinicio y no salta a otra.
+                      </span>
+                    </div>
+                  )}
+                  {!t.agent && t.accountId && exhaustedAccountIds.has(t.accountId) && (
                     <OutOfQuotaBanner terminal={t} busy={switchingId === t.id} onReopen={(accountId) => reopenWithAccount(t, accountId)} />
                   )}
                   {/* Out of quota and signed out look identical from here — the

@@ -1,0 +1,342 @@
+//! The user's own agents: a named profile — fixed account, model, role,
+//! skills — that opens a Claude Code terminal in any directory.
+//!
+//! An agent is *global*, unlike the tree-canvas `agent_nodes` (which belong to
+//! one project): the same "Reviewer" is meant to open in TMS today and in some
+//! random folder tomorrow. That is why it gets its own table rather than a
+//! nullable `project_id` on the old one.
+//!
+//! **The role rides `--append-system-prompt-file`, never `--agent`.** Checked on
+//! Claude Code 2.1.354 against a local mock of the API (spec 0, 22-12-2026):
+//! `--agent` *replaces* Claude Code's system prompt (225 characters instead of
+//! 7,319), throwing away every working instruction the CLI ships with, while
+//! the appended file survives with or without it.
+
+pub mod cli;
+pub mod commands;
+pub mod ipc;
+pub mod workplace;
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+/// One agent profile, as the UI and the CLI see it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Agent {
+    pub id: String,
+    /// What the console types: `hangar agent <slug>`. Lowercase, digits and
+    /// hyphens, unique.
+    pub slug: String,
+    pub name: String,
+    /// A CSS color, used for the chip on every terminal the agent opens.
+    pub color: String,
+    /// `None` once the account it used was deleted: the profile stays, but it
+    /// refuses to open until it gets another one.
+    pub account_id: Option<String>,
+    /// Passed as `--model` when set; the account's default otherwise.
+    pub model: Option<String>,
+    /// Passed as `--effort` when set.
+    pub effort: Option<String>,
+    /// The text that defines it. Empty is allowed: then it is only a shortcut
+    /// for "this account, this model".
+    pub role_prompt: String,
+    /// Skill names from Hangar's library, added to the project's own.
+    pub skills: Vec<String>,
+    /// Usual directories — only a shortcut in the pickers, never a limit.
+    pub dirs: Vec<String>,
+    /// How many cards it may run at once. Stored now, used by the board.
+    pub max_parallel: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// What the editor sends: an `Agent` without the fields the store owns.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInput {
+    /// `None` creates, `Some` updates that row.
+    pub id: Option<String>,
+    pub slug: String,
+    pub name: String,
+    pub color: String,
+    pub account_id: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub role_prompt: String,
+    pub skills: Vec<String>,
+    pub dirs: Vec<String>,
+    pub max_parallel: i64,
+}
+
+/// The longest slug accepted. Long enough for `dev-tms-backend-review`, short
+/// enough to type.
+const SLUG_MAX: usize = 40;
+
+/// Whether `slug` is something a console can take as one bare word.
+pub fn valid_slug(slug: &str) -> bool {
+    let mut chars = slug.chars();
+    let Some(first) = chars.next() else { return false };
+    slug.len() <= SLUG_MAX
+        && (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && slug.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !slug.ends_with('-')
+}
+
+/// Model and effort values are typed into a shell command line; anything but
+/// a plain token is refused rather than quoted, so the command the user sees
+/// stays readable.
+fn plain_token(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 64 && value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '[' | ']'))
+}
+
+fn clean(value: Option<String>) -> Option<String> {
+    value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// Checks and normalises an input before it is written.
+pub fn validate(input: &AgentInput) -> Result<(), String> {
+    if input.name.trim().is_empty() {
+        return Err("the agent needs a name".to_string());
+    }
+    if !valid_slug(&input.slug) {
+        return Err(format!(
+            "'{}' can't be typed as a console name: use lowercase letters, digits and hyphens (up to {SLUG_MAX})",
+            input.slug
+        ));
+    }
+    for (label, value) in [("model", &input.model), ("effort", &input.effort)] {
+        if let Some(v) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            if !plain_token(v) {
+                return Err(format!("the {label} '{v}' is not a plain value"));
+            }
+        }
+    }
+    if !(1..=10).contains(&input.max_parallel) {
+        return Err("parallel cards must be between 1 and 10".to_string());
+    }
+    Ok(())
+}
+
+fn row_to_agent(row: &rusqlite::Row) -> rusqlite::Result<Agent> {
+    let skills: String = row.get(8)?;
+    let dirs: String = row.get(9)?;
+    Ok(Agent {
+        id: row.get(0)?,
+        slug: row.get(1)?,
+        name: row.get(2)?,
+        color: row.get(3)?,
+        account_id: row.get(4)?,
+        model: row.get(5)?,
+        effort: row.get(6)?,
+        role_prompt: row.get(7)?,
+        skills: serde_json::from_str(&skills).unwrap_or_default(),
+        dirs: serde_json::from_str(&dirs).unwrap_or_default(),
+        max_parallel: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+    })
+}
+
+const COLUMNS: &str = "id, slug, name, color, account_id, model, effort, role_prompt, skills_json, dirs_json, max_parallel, created_at, updated_at";
+
+pub fn list(conn: &Connection) -> Result<Vec<Agent>, String> {
+    let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM agents ORDER BY name COLLATE NOCASE")).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], row_to_agent).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub fn get(conn: &Connection, id: &str) -> Result<Agent, String> {
+    conn.query_row(&format!("SELECT {COLUMNS} FROM agents WHERE id = ?1"), params![id], row_to_agent)
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no agent with id {id}"))
+}
+
+pub fn by_slug(conn: &Connection, slug: &str) -> Result<Option<Agent>, String> {
+    conn.query_row(&format!("SELECT {COLUMNS} FROM agents WHERE slug = ?1"), params![slug], row_to_agent)
+        .optional()
+        .map_err(|e| e.to_string())
+}
+
+/// Creates or updates one agent.
+pub fn save(conn: &Connection, input: AgentInput) -> Result<Agent, String> {
+    validate(&input)?;
+    if let Some(other) = by_slug(conn, &input.slug)? {
+        if Some(&other.id) != input.id.as_ref() {
+            return Err(format!("another agent ('{}') is already called '{}' in the console", other.name, input.slug));
+        }
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let skills = serde_json::to_string(&input.skills).map_err(|e| e.to_string())?;
+    let dirs = serde_json::to_string(&input.dirs).map_err(|e| e.to_string())?;
+    let (model, effort) = (clean(input.model), clean(input.effort));
+    let account_id = clean(input.account_id);
+    let id = match input.id {
+        Some(id) => {
+            let changed = conn
+                .execute(
+                    "UPDATE agents SET slug = ?2, name = ?3, color = ?4, account_id = ?5, model = ?6, effort = ?7, role_prompt = ?8,
+                     skills_json = ?9, dirs_json = ?10, max_parallel = ?11, updated_at = ?12 WHERE id = ?1",
+                    params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now],
+                )
+                .map_err(|e| e.to_string())?;
+            if changed == 0 {
+                return Err(format!("no agent with id {id}"));
+            }
+            id
+        }
+        None => {
+            let id = uuid::Uuid::new_v4().to_string();
+            conn.execute(
+                &format!("INSERT INTO agents ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)"),
+                params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now],
+            )
+            .map_err(|e| e.to_string())?;
+            id
+        }
+    };
+    get(conn, &id)
+}
+
+pub fn delete(conn: &Connection, id: &str) -> Result<(), String> {
+    conn.execute("DELETE FROM agents WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// What a terminal needs to know about the agent it runs, resolved once at
+/// open time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentLaunch {
+    pub agent: Agent,
+    /// Plan mode: the agent reads and proposes, and edits nothing. The default
+    /// whenever the caller doesn't say otherwise.
+    pub read_only: bool,
+}
+
+/// The chip a terminal carries: enough to draw it and to find the profile.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentBadge {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub read_only: bool,
+}
+
+impl AgentLaunch {
+    pub fn badge(&self) -> AgentBadge {
+        AgentBadge { id: self.agent.id.clone(), name: self.agent.name.clone(), color: self.agent.color.clone(), read_only: self.read_only }
+    }
+
+    /// The account it runs under, or why it can't open.
+    pub fn account_id(&self) -> Result<String, String> {
+        self.agent
+            .account_id
+            .clone()
+            .ok_or_else(|| format!("'{}' has no account any more — choose one in its profile before opening it", self.agent.name))
+    }
+
+    /// The extra Claude Code flags: model, effort and the session's name.
+    pub fn cli_args(&self, place: &str) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(model) = &self.agent.model {
+            args.extend(["--model".to_string(), model.clone()]);
+        }
+        if let Some(effort) = &self.agent.effort {
+            args.extend(["--effort".to_string(), effort.clone()]);
+        }
+        args.extend(["--name".to_string(), format!("{} · {place}", self.agent.name)]);
+        args
+    }
+
+    /// The agent's section of the system prompt, or `None` without a role.
+    pub fn role_section(&self) -> Option<String> {
+        let role = self.agent.role_prompt.trim();
+        if role.is_empty() {
+            return None;
+        }
+        Some(format!("# Your role: {}\n\nYou are the user's agent \"{}\". {role}\n", self.agent.name, self.agent.name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE accounts (id TEXT PRIMARY KEY); INSERT INTO accounts VALUES ('acc1');").unwrap();
+        conn.execute_batch(crate::db::AGENTS_DDL).unwrap();
+        conn
+    }
+
+    fn input(slug: &str) -> AgentInput {
+        AgentInput {
+            id: None,
+            slug: slug.to_string(),
+            name: "Dev TMS".to_string(),
+            color: "#2dd4bf".to_string(),
+            account_id: Some("acc1".to_string()),
+            model: Some("opus".to_string()),
+            effort: None,
+            role_prompt: "Implement tasks.".to_string(),
+            skills: vec!["archify".to_string()],
+            dirs: vec![],
+            max_parallel: 3,
+        }
+    }
+
+    #[test]
+    fn slugs_are_console_words() {
+        assert!(valid_slug("dev-tms"));
+        assert!(valid_slug("r2"));
+        assert!(!valid_slug(""));
+        assert!(!valid_slug("-dev"));
+        assert!(!valid_slug("dev-"));
+        assert!(!valid_slug("Dev"));
+        assert!(!valid_slug("dev tms"));
+        assert!(!valid_slug(&"a".repeat(41)));
+    }
+
+    #[test]
+    fn saves_updates_and_keeps_slugs_unique() {
+        let conn = conn();
+        let a = save(&conn, input("dev-tms")).unwrap();
+        assert_eq!(a.skills, vec!["archify"]);
+        assert!(save(&conn, input("dev-tms")).unwrap_err().contains("already called"));
+        let mut edit = input("dev-tms");
+        edit.id = Some(a.id.clone());
+        edit.name = "Dev".to_string();
+        assert_eq!(save(&conn, edit).unwrap().name, "Dev");
+        assert_eq!(by_slug(&conn, "dev-tms").unwrap().unwrap().id, a.id);
+        delete(&conn, &a.id).unwrap();
+        assert!(list(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn refuses_values_that_would_break_the_command_line() {
+        let conn = conn();
+        let mut bad = input("x");
+        bad.model = Some("opus; rm -rf ~".to_string());
+        assert!(save(&conn, bad).is_err());
+        let mut parallel = input("y");
+        parallel.max_parallel = 0;
+        assert!(save(&conn, parallel).is_err());
+    }
+
+    #[test]
+    fn launch_flags_and_role() {
+        let conn = conn();
+        let agent = save(&conn, input("dev-tms")).unwrap();
+        let launch = AgentLaunch { agent, read_only: true };
+        assert_eq!(launch.cli_args("tms-server"), vec!["--model", "opus", "--name", "Dev TMS · tms-server"]);
+        assert!(launch.role_section().unwrap().contains("Implement tasks."));
+        let mut no_role = launch.clone();
+        no_role.agent.role_prompt = "  ".to_string();
+        assert!(no_role.role_section().is_none());
+        let mut orphan = launch;
+        orphan.agent.account_id = None;
+        assert!(orphan.account_id().unwrap_err().contains("no account"));
+    }
+}

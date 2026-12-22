@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboa
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '../lib/invoke';
 import { TERMINAL_STATE_META, type TerminalActivity, type TerminalInfo } from '../types/terminal';
+import { useNavigation } from '../nav/NavigationProvider';
+import type { Agent } from '../types/agent';
 import styles from './JumpPalette.module.css';
 
 /** ⌘J — go to a terminal by typing.
@@ -16,7 +18,11 @@ import styles from './JumpPalette.module.css';
  * home first and then hunt.
  */
 export function JumpPalette({ open, onClose, onJump }: { open: boolean; onClose: () => void; onJump: (id: string) => void }) {
+  const { navigate } = useNavigation();
   const [terminals, setTerminals] = useState<TerminalInfo[]>([]);
+  // Your agents ride along as "open …" rows after the terminals: the palette
+  // is where you go to get to work, and opening an agent is getting to work.
+  const [agents, setAgents] = useState<Agent[]>([]);
   const [activity, setActivity] = useState<Record<string, TerminalActivity>>({});
   const [query, setQuery] = useState('');
   const [highlighted, setHighlighted] = useState(0);
@@ -27,6 +33,7 @@ export function JumpPalette({ open, onClose, onJump }: { open: boolean; onClose:
     setQuery('');
     setHighlighted(0);
     invoke<TerminalInfo[]>('list_terminals').then(setTerminals).catch(() => setTerminals([]));
+    invoke<Agent[]>('list_agents').then(setAgents).catch(() => setAgents([]));
     invoke<TerminalActivity[]>('list_terminal_states')
       .then((list) => setActivity(Object.fromEntries(list.map((a) => [a.id, a]))))
       .catch(() => {});
@@ -48,6 +55,7 @@ export function JumpPalette({ open, onClose, onJump }: { open: boolean; onClose:
         label(t).toLowerCase().includes(q) ||
         t.cwd.toLowerCase().includes(q) ||
         (t.accountName ?? '').toLowerCase().includes(q) ||
+        (t.agent?.name ?? '').toLowerCase().includes(q) ||
         (activity[t.id]?.title ?? '').toLowerCase().includes(q),
     );
     // Same order as the sidebar: whoever is waiting comes first, because the
@@ -56,9 +64,19 @@ export function JumpPalette({ open, onClose, onJump }: { open: boolean; onClose:
     return matched.sort((a, b) => rank(a) - rank(b));
   }, [terminals, activity, q]);
 
+  const agentRows = agents.filter((a) => !q || a.name.toLowerCase().includes(q) || a.slug.includes(q) || 'agente'.includes(q));
+  const total = results.length + agentRows.length;
+
   if (!open) return null;
 
   const choose = (index: number) => {
+    if (index >= results.length) {
+      const agent = agentRows[index - results.length];
+      if (!agent) return;
+      navigate('agents', { openAgentId: agent.id });
+      onClose();
+      return;
+    }
     const target = results[index];
     if (!target) return;
     onJump(target.id);
@@ -68,7 +86,7 @@ export function JumpPalette({ open, onClose, onJump }: { open: boolean; onClose:
   const onKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setHighlighted((h) => Math.min(h + 1, results.length - 1));
+      setHighlighted((h) => Math.min(h + 1, total - 1));
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       setHighlighted((h) => Math.max(h - 1, 0));
@@ -109,11 +127,23 @@ export function JumpPalette({ open, onClose, onJump }: { open: boolean; onClose:
                 <span className={state === 'waiting' ? styles.nameAttention : styles.name}>{t.displayName ?? t.title}</span>
                 {activity[t.id]?.title && <span className={styles.agentTitle}>{activity[t.id].title}</span>}
                 <span className={styles.spacer} />
+                {t.agent && <span className={styles.account} style={{ color: t.agent.color }}>{t.agent.name}</span>}
                 {t.accountName && <span className={styles.account}>{t.accountName}</span>}
               </button>
             );
           })}
-          {results.length === 0 && <span className={styles.empty}>{terminals.length === 0 ? 'no terminals open' : `nothing matches “${query}”`}</span>}
+          {agentRows.map((a, j) => {
+            const i = results.length + j;
+            return (
+              <button key={a.id} className={i === highlighted ? styles.rowActive : styles.row} onMouseEnter={() => setHighlighted(i)} onClick={() => choose(i)}>
+                <span className={styles.dot} style={{ background: a.color }} />
+                <span className={styles.name}>Abrir agente: {a.name}</span>
+                <span className={styles.spacer} />
+                <span className={styles.account}>hangar agent {a.slug}</span>
+              </button>
+            );
+          })}
+          {total === 0 && <span className={styles.empty}>{terminals.length === 0 ? 'no terminals open' : `nothing matches “${query}”`}</span>}
         </div>
       </div>
     </div>

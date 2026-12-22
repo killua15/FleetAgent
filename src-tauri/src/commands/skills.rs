@@ -342,13 +342,19 @@ pub fn set_project_skill(db: State<DbConnection>, project_id: String, skill_name
 /// none of those questions exist.
 pub fn skills_dir(root: &Path, conn: &rusqlite::Connection, project_id: &str) -> Result<Option<PathBuf>, String> {
     let selected = selected_for_project(conn, project_id)?;
+    skills_dir_for(root, &root.join("projects").join(project_id), &selected)
+}
+
+/// The same directory for any list of skill names, rooted at `base` — an
+/// agent's skills go in one of its own, next to the project's.
+pub(crate) fn skills_dir_for(root: &Path, base: &Path, selected: &[String]) -> Result<Option<PathBuf>, String> {
     let library = library_dir(root);
     // A selection naming a skill whose folder is gone contributes nothing —
     // better a working terminal with fewer skills than a dangling symlink the
     // CLI trips over.
-    let usable: Vec<String> = selected.into_iter().filter(|name| library.join(name).join("SKILL.md").is_file()).collect();
+    let usable: Vec<String> = selected.iter().filter(|name| library.join(name).join("SKILL.md").is_file()).cloned().collect();
 
-    let base = root.join("projects").join(project_id);
+    let base = base.to_path_buf();
     let dir = base.join(".claude").join("skills");
     if usable.is_empty() {
         // Leaving yesterday's symlinks behind would keep serving skills the
