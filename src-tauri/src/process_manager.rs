@@ -96,7 +96,7 @@ pub(crate) fn mark_session_status<R: Runtime>(app: &AppHandle<R>, session_id: &s
         // OS only: the in-app list is for PRs, tasks and approvals, plus the
         // half-hourly agent summary — one row per finished turn buried them.
         crate::notifications::notify_if_enabled(app, |s| s.notify_session_waiting, "Session finished", &format!("{name} is waiting for you"));
-        crate::chat::dispatch::announce(app, "agent", "Session finished", &format!("{name} is waiting for you"), Some(&format!("session-finished:{name}")));
+        crate::chat::dispatch::announce_reply(app, "agent", "Session finished", &format!("{name} is waiting for you"), Some(&format!("session-finished:{session_id}")), Some(crate::chat::replies::ReplyRef::Session(session_id.to_string())));
     }
 }
 

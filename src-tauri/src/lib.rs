@@ -192,6 +192,11 @@ pub fn run() {
             // Agents waiting on you, summed up every half hour — instead of a
             // notification per finished turn, which with twenty panels was a
             // stream nobody could read.
+            // Answers from the chat connections (approve, deny, answer an
+            // agent): only while a message waits for one.
+            let replies_handle = app.handle().clone();
+            heartbeat("chat-replies", move || chat::replies::pass(&replies_handle));
+
             let digest_handle = app.handle().clone();
             heartbeat("agent-digest", move || {
                 std::thread::sleep(terminals::AGENT_DIGEST_EVERY);
@@ -618,6 +623,8 @@ pub fn run() {
             chat::delete_chat_connection,
             chat::test_chat_connection,
             chat::discover_telegram_chat,
+            chat::link_chat_connection,
+            chat::unlink_chat_connection,
             knowledge_sources::save_knowledge_source,
             knowledge_sources::delete_knowledge_source,
             terminals::list_terminal_states,

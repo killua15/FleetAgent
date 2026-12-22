@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CHAT_META, DEFAULT_EVENTS, EVENT_LABEL } from './chat';
+import { CHAT_META, DEFAULT_EVENTS, EVENT_LABEL, canReply } from './chat';
 
 describe('CHAT_META', () => {
   it('explains every mode each service offers', () => {
@@ -17,5 +17,16 @@ describe('CHAT_META', () => {
   });
   it('defaults to events it can name', () => {
     for (const e of DEFAULT_EVENTS) expect(EVENT_LABEL[e]).toBeTruthy();
+  });
+});
+
+describe('canReply', () => {
+  it('is Telegram, and Slack and Discord as bots — never a webhook', () => {
+    expect(canReply('telegram', 'bot')).toBe(true);
+    expect(canReply('slack', 'bot')).toBe(true);
+    expect(canReply('discord', 'bot')).toBe(true);
+    expect(canReply('slack', 'webhook')).toBe(false);
+    expect(canReply('teams', 'webhook')).toBe(false);
+    expect(canReply('google_chat', 'webhook')).toBe(false);
   });
 });

@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import { invoke } from '../lib/invoke';
 import { SettingsTabs } from '../components/SettingsTabs';
-import { toastError } from '../components/ErrorOverlay';
+import { toastError, toastSuccess } from '../components/ErrorOverlay';
 import { ConfirmDeleteDialog } from '../components/ConfirmDeleteDialog';
 import { Button } from '../components/ui/button';
-import { CHAT_META, DEFAULT_EVENTS, EVENT_LABEL, type ChatConnection, type ChatEvent, type ChatKind, type ChatMode, type FoundChat } from '../types/chat';
+import { CHAT_META, DEFAULT_EVENTS, EVENT_LABEL, REPLY_NEEDS, canReply, type ChatConnection, type ChatEvent, type ChatKind, type ChatMode, type FoundChat } from '../types/chat';
 import shared from './TaskSettings.module.css';
 import styles from './DocsSettings.module.css';
 
@@ -40,7 +41,25 @@ export function ConnectionsSettings() {
 
   useEffect(() => {
     void load();
+    // A user linked from the chat.
+    const off = listen('chat-connections-changed', () => void load());
+    return () => {
+      void off.then((f) => f());
+    };
   }, []);
+
+  const link = async (c: ChatConnection) => {
+    try {
+      await invoke('link_chat_connection', { id: c.id });
+      toastSuccess(`Mensaje enviado a ${c.label}: responde «hangar» allí en los próximos 10 minutos.`);
+    } catch (e) {
+      toastError(String(e));
+    }
+  };
+  const unlink = (c: ChatConnection) =>
+    invoke('unlink_chat_connection', { id: c.id })
+      .then(load)
+      .catch((e) => toastError(String(e)));
 
   const startAdd = (kind: ChatKind) => {
     setFound(null);
@@ -130,6 +149,23 @@ export function ConnectionsSettings() {
               </span>
               {c.hasCredential ? <span className={shared.tokenTag}>secreto guardado</span> : <span className={shared.tokenMissing}>no se lee el secreto — vuelve a pegarlo</span>}
               <span className={styles.scope}>{c.config.events.map((e) => EVENT_LABEL[e] ?? e).join(', ') || 'ningún evento'}</span>
+              {c.canReply && c.config.replies === true && (
+                <>
+                  <span className={c.config.linkedUser ? shared.tokenTag : shared.tokenMissing}>
+                    {c.config.linkedUser ? `responde ${String(c.config.linkedName ?? c.config.linkedUser)}` : 'nadie vinculado: no responde'}
+                  </span>
+                  {c.replyTrouble && <span className={shared.tokenMissing}>{c.replyTrouble}</span>}
+                  {c.config.linkedUser ? (
+                    <button className={shared.removeLink} onClick={() => void unlink(c)}>
+                      desvincular
+                    </button>
+                  ) : (
+                    <button className={shared.removeLink} onClick={() => void link(c)}>
+                      vincular
+                    </button>
+                  )}
+                </>
+              )}
               <span className={shared.spacer} />
               <button className={shared.removeLink} disabled={testing === c.id} onClick={() => void test(c)}>
                 {testing === c.id ? 'enviando…' : 'enviar prueba'}
@@ -219,6 +255,24 @@ export function ConnectionsSettings() {
                   </label>
                 ))}
               </div>
+              {canReply(form.kind, form.mode) && (
+                <>
+                  <label className={styles.check}>
+                    <input
+                      type="checkbox"
+                      checked={form.extra.replies === true}
+                      onChange={(e) => setForm({ ...form, extra: { ...form.extra, replies: e.target.checked } })}
+                    />
+                    Permitir responder desde este chat: aprobar o denegar herramientas y contestar a un agente que espera
+                  </label>
+                  {form.extra.replies === true && (
+                    <span className={shared.hint}>
+                      Al guardar, pulsa «vincular»: Hangar escribe en el chat y solo quien responda «hangar» podrá decidir desde allí; los demás se
+                      ignoran. {REPLY_NEEDS[form.kind]}
+                    </span>
+                  )}
+                </>
+              )}
               <span className={shared.hint}>
                 El webhook o el token van al llavero de macOS, nunca a la base de datos. Cada aviso lleva el nombre de esta máquina; el mismo aviso no
                 se repite antes de 2 minutos. La conexión es de esta máquina: en otra, se configura allí.

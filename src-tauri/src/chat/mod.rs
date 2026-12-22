@@ -12,6 +12,7 @@ pub mod discord;
 pub mod dispatch;
 pub mod google_chat;
 pub mod http;
+pub mod replies;
 pub mod slack;
 pub mod teams;
 pub mod telegram;
@@ -35,7 +36,8 @@ pub const DDL: &str = "CREATE TABLE IF NOT EXISTS chat_connections (
 );";
 
 pub fn ensure_tables(conn: &Connection) -> Result<(), String> {
-    conn.execute_batch(DDL).map_err(|e| format!("could not create chat_connections: {e}"))
+    conn.execute_batch(DDL).map_err(|e| format!("could not create chat_connections: {e}"))?;
+    conn.execute_batch(replies::DDL).map_err(|e| format!("could not create chat_threads: {e}"))
 }
 
 /// What can be announced. `factory` and `account` come from targets and the
@@ -74,12 +76,15 @@ impl ChatConfig {
 }
 
 /// One message, the same for every service.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Message {
     pub title: String,
     pub body: String,
     /// «Hangar · <machine>».
     pub footer: String,
+    /// Approve / deny buttons, as their callback data (Telegram only; the
+    /// others answer with a reaction).
+    pub buttons: Option<(String, String)>,
 }
 
 /// Checks a connection before it's stored.
@@ -121,7 +126,25 @@ pub fn service_name(kind: &str) -> &'static str {
 }
 
 pub fn send(kind: &str, config: &ChatConfig, secret: &str, msg: &Message) -> Result<(), String> {
-    http::post(service_name(kind), &request(kind, config, secret, msg)?).map(|_| ())
+    post(kind, config, secret, msg).map(|_| ())
+}
+
+/// Sends, and returns the id the service gave the message, when it gives one
+/// (Telegram, and Slack and Discord bots): what a reply is matched against.
+pub fn post(kind: &str, config: &ChatConfig, secret: &str, msg: &Message) -> Result<Option<String>, String> {
+    let answer = http::post(service_name(kind), &request(kind, config, secret, msg)?)?;
+    Ok(external_id(kind, &answer))
+}
+
+/// The id of a sent message in the service's answer.
+pub fn external_id(kind: &str, answer: &Value) -> Option<String> {
+    let v = match kind {
+        "telegram" => answer.get("result").and_then(|r| r.get("message_id")),
+        "slack" => answer.get("ts"),
+        "discord" => answer.get("id"),
+        _ => None,
+    }?;
+    Some(v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))
 }
 
 // ---------------------------------------------------------------- store
@@ -137,6 +160,10 @@ pub struct ChatConnectionView {
     pub enabled: bool,
     pub has_credential: bool,
     pub created_at: String,
+    /// It can answer (Telegram, Slack and Discord bots).
+    pub can_reply: bool,
+    /// Why it can't receive answers now (another reader of the bot…).
+    pub reply_trouble: Option<String>,
 }
 
 /// A stored connection, with where its secret is.
@@ -171,7 +198,17 @@ pub fn stored(conn: &Connection) -> Result<Vec<Stored>, String> {
 }
 
 pub fn view(s: &Stored, has_credential: bool) -> ChatConnectionView {
-    ChatConnectionView { id: s.id.clone(), kind: s.kind.clone(), label: s.label.clone(), config: s.config.clone(), enabled: s.enabled, has_credential, created_at: s.created_at.clone() }
+    ChatConnectionView {
+        id: s.id.clone(),
+        kind: s.kind.clone(),
+        label: s.label.clone(),
+        config: s.config.clone(),
+        enabled: s.enabled,
+        has_credential,
+        created_at: s.created_at.clone(),
+        can_reply: replies::can_reply(&s.kind, &s.config),
+        reply_trouble: replies::trouble(&s.id),
+    }
 }
 
 fn by_id(conn: &Connection, id: &str) -> Result<Option<Stored>, String> {
@@ -271,7 +308,7 @@ pub async fn test_chat_connection<R: tauri::Runtime>(app: tauri::AppHandle<R>, i
             by_id(&conn, &id)?.ok_or("no such connection")?
         };
         let secret = crate::credential_vault::get(&s.credential_ref).map_err(|_| "its secret isn't in the keychain any more: paste it again".to_string())?;
-        let msg = Message { title: "Hangar conectado ✓".into(), body: format!("Los avisos de Hangar llegarán aquí ({}).", s.label), footer: dispatch::footer(&crate::bridge::session::machine_name(&db)) };
+        let msg = Message { title: "Hangar conectado ✓".into(), body: format!("Los avisos de Hangar llegarán aquí ({}).", s.label), footer: dispatch::footer(&crate::bridge::session::machine_name(&db)), buttons: None };
         send(&s.kind, &s.config, &secret, &msg)
     })
     .await?
@@ -299,6 +336,34 @@ pub async fn discover_telegram_chat<R: tauri::Runtime>(app: tauri::AppHandle<R>,
         Ok(chats)
     })
     .await?
+}
+
+/// Posts «reply hangar to link» in the connection's chat.
+#[tauri::command]
+pub async fn link_chat_connection<R: tauri::Runtime>(app: tauri::AppHandle<R>, id: String) -> Result<(), String> {
+    crate::blocking::run_blocking(move || {
+        use tauri::Manager;
+        let db = app.state::<DbConnection>();
+        let (s, secret) = {
+            let conn = db.0.lock().map_err(|e| e.to_string())?;
+            replies::connection_and_secret(&conn, &id)?
+        };
+        if !replies::can_reply(&s.kind, &s.config) {
+            return Err(format!("{} can't answer from the chat in this mode", service_name(&s.kind)));
+        }
+        if !replies::replies_on(&s.config) {
+            return Err("turn on «Permitir responder desde este chat» first".into());
+        }
+        replies::ask_link(&db, &s, &secret)
+    })
+    .await?
+}
+
+/// Forgets the linked user: nobody answers from the chat until linked again.
+#[tauri::command]
+pub fn unlink_chat_connection(db: tauri::State<DbConnection>, id: String) -> Result<(), String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    replies::unlink(&conn, &id)
 }
 
 #[cfg(test)]
