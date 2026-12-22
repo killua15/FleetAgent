@@ -51,6 +51,8 @@ export function AgentOpenPanel({
   }, [initialAgentId]);
 
   const agent = agents?.find((a) => a.id === agentId) ?? null;
+  // The chief (spec 12) works in no folder: it has its own session.
+  const isChief = agent?.kind === 'chief';
   const account = accounts.find((a) => a.id === agent?.accountId) ?? null;
 
   // Every time the folder changes, ask the backend what it is: the modes on
@@ -98,6 +100,17 @@ export function AgentOpenPanel({
   const needsConfirm = mode === 'edit' && !!place?.editNeedsConfirmation;
   const canOpen = !!agent && !!agent.accountId && !!place && place.modes.includes(mode) && (!needsConfirm || confirmEdit) && !opening;
 
+  const openChief = async () => {
+    setOpening(true);
+    try {
+      onOpened(await invoke<TerminalInfo>('open_chief', { cols: 100, rows: 30 }));
+    } catch (e) {
+      toastError(String(e));
+    } finally {
+      setOpening(false);
+    }
+  };
+
   const openIt = async () => {
     if (!agent || !place) return;
     setOpening(true);
@@ -141,7 +154,10 @@ export function AgentOpenPanel({
             <span className={styles.avatar} style={{ background: a.color }}>
               {a.name.slice(0, 1).toUpperCase()}
             </span>
-            <span className={styles.agentName}>{a.name}</span>
+            <span className={styles.agentName}>
+              {a.name}
+              {a.kind === 'chief' && <span className={styles.dim}> · jefe</span>}
+            </span>
           </button>
         ))}
       </div>
@@ -157,7 +173,19 @@ export function AgentOpenPanel({
         </span>
       )}
 
-      {agent && (
+      {agent && isChief && (
+        <div className={styles.actions}>
+          <span className={styles.dim}>
+            Es tu jefe: no trabaja en una carpeta. Reparte el backlog entre tus agentes —lee cada tarea, mira si ya está hecha y propone a quién va— y tú
+            lo apruebas en Agentes › JEFE.
+          </span>
+          <Button size="sm" disabled={!agent.accountId || opening} onClick={() => void openChief()}>
+            {opening ? 'abriendo…' : 'Hablar con el jefe'}
+          </Button>
+        </div>
+      )}
+
+      {agent && !isChief && (
         <>
           <span className={styles.label}>DIRECTORIO</span>
           <div className={styles.placeList}>
@@ -175,8 +203,8 @@ export function AgentOpenPanel({
         </>
       )}
 
-      {placeError && <span className={styles.error}>{placeError}</span>}
-      {place && (
+      {!isChief && placeError && <span className={styles.error}>{placeError}</span>}
+      {!isChief && place && (
         <>
           <span className={styles.where}>
             <code>{place.path}</code> · {PLACE_LABEL[place.kind]}
