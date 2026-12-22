@@ -1,6 +1,6 @@
 # Spec 10 · Móvil
 
-Estado: **escrita 22-12-2026 · por aprobar** · depende de la spec 5 · plan completo en `agentes-plan.html` (fase 4)
+Estado: **aprobada 22-12-2026** · pendiente de implementar · depende de la spec 5 · plan completo en `agentes-plan.html` (fase 4)
 
 **Es opcional y por agente.** Nada de esto se enciende solo: cada agente tiene sus casillas en su ficha, apagadas por defecto. Sirve igual para cualquier proyecto, cuenta o gestor de tareas.
 
@@ -12,6 +12,12 @@ Estado: **escrita 22-12-2026 · por aprobar** · depende de la spec 5 · plan co
   - Es el mecanismo propio de Claude Code. Requiere el CLI 2.1.51 o posterior y la sesión iniciada con claude.ai.
 - **Las preguntas** (spec 5) se contestan en el aviso de Hangar, en el escritorio. Pasados 30 minutos aparece el diálogo normal de Claude Code, que también se ve en la app de Claude.
 - **El puente móvil de Hangar** (`src-tauri/src/bridge`, `docs/mobile/`): protocolo cifrado, emparejamiento y una lista de comandos permitidos por nivel (`allowlist.json`). Lo usan las otras máquinas (0.10) y lo usará la app móvil de Hangar, que va en un repositorio aparte.
+
+## Decisiones (22-12-2026)
+
+- **Entran:** las preguntas y el tablero por el puente de Hangar, y la comprobación de Remote Control junto al hook.
+- **Telegram queda fuera** hasta que Channels salga de la vista previa.
+- **No se acorta la espera de 30 minutos.**
 
 ## Problema
 

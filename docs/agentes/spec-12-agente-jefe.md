@@ -1,8 +1,15 @@
 # Spec 12 · Agente jefe (opcional)
 
-Estado: **escrita 22-12-2026 · por aprobar** · depende de las specs 5 y 6 · plan completo en `agentes-plan.html` (fase 5)
+Estado: **aprobada 22-12-2026** · pendiente de implementar · depende de las specs 5 y 6 · plan completo en `agentes-plan.html` (fase 5)
 
 **Es opcional.** No existe hasta que lo creas, y sin él todo funciona igual que ahora: cada agente con su mesa por proyecto (spec 5). Vale para cualquier proyecto y gestor de tareas.
+
+## Decisiones (22-12-2026)
+
+- **Te propone el reparto** y lo apruebas de una vez.
+- **Un jefe por usuario.**
+- **Solo reparte cuando se lo pides.**
+- **Cuenta y modelo de su ficha.**
 
 ## Problema
 

@@ -1,5 +1,7 @@
-//! What a merge would need, read from the forge (spec 2). Read only: nothing
-//! here writes to GitLab or GitHub — no merge, no approval, no settings.
+//! What a merge would need, read from the forge (spec 2), and the few writes
+//! the agents' flow allows: pointing a merge request at another branch (spec
+//! 8) and merging one (spec 9) — the latter only ever through
+//! `agents::merging::attempt`. Nothing here approves or changes settings.
 //!
 //! Each forge answer is parsed by a pure function, so the shapes are tested
 //! without a network; the `fetch_*` functions only run `glab api` / `gh`.
@@ -32,6 +34,12 @@ pub struct MergeFacts {
     /// `None` outside a card.
     #[serde(default)]
     pub pending_threads: Option<usize>,
+    /// The source branch and its head commit, as read: a merge (spec 9)
+    /// carries the head so nothing pushed after the check gets merged.
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub head_sha: Option<String>,
 }
 
 /// What the forge enforces on its own, for comparing with the policy.
@@ -91,6 +99,8 @@ pub(crate) fn parse_gitlab_facts(mr: &Value, approvals: Option<&Value>, discussi
         pipeline: gitlab_pipeline(mr.pointer("/head_pipeline/status").or_else(|| mr.pointer("/pipeline/status")).and_then(Value::as_str)),
         conflicts: mr.get("has_conflicts").and_then(Value::as_bool),
         pending_threads: None,
+        source: s(mr, "source_branch"),
+        head_sha: mr.get("sha").and_then(Value::as_str).map(str::to_string),
         unresolved_threads: discussions.and_then(Value::as_array).map(|list| {
             list.iter()
                 .filter(|d| d.get("notes").and_then(Value::as_array).is_some_and(|notes| notes.iter().any(|n| n.get("resolvable").and_then(Value::as_bool) == Some(true) && n.get("resolved").and_then(Value::as_bool) != Some(true))))
@@ -194,6 +204,8 @@ pub(crate) fn parse_github_facts(pr: &Value, threads: Option<&Value>) -> MergeFa
             _ => None,
         },
         pending_threads: None,
+        source: s(pr, "headRefName"),
+        head_sha: pr.get("headRefOid").and_then(Value::as_str).map(str::to_string),
         unresolved_threads: threads
             .and_then(|t| t.pointer("/data/repository/pullRequest/reviewThreads/nodes"))
             .and_then(Value::as_array)
@@ -242,6 +254,48 @@ pub fn retarget(repo: &RepoRef, number: i64, branch: &str) -> Result<(), String>
     Ok(())
 }
 
+/// Merges merge request `number` with the head the check read (spec 9): the
+/// forge refuses if anything was pushed since. Called only by
+/// `agents::merging::attempt`, after the policy was checked on fresh facts.
+pub fn merge_now(repo: &RepoRef, number: i64, head_sha: &str, method: &str, delete_branch: bool, source: &str) -> Result<(), String> {
+    let output = match repo.forge {
+        Forge::Gitlab => {
+            let squash = if method == "squash" { "squash=true" } else { "squash=false" };
+            let remove = if delete_branch { "should_remove_source_branch=true" } else { "should_remove_source_branch=false" };
+            super::gitlab::glab_output_for(&repo.host, &["api", "--method", "PUT", &format!("{}/merge_requests/{number}/merge", gitlab_project(repo)), "-f", &format!("sha={head_sha}"), "-f", squash, "-f", remove])?
+        }
+        Forge::Github => {
+            let method = match method {
+                "squash" => "squash",
+                "ff" => "rebase",
+                _ => "merge",
+            };
+            super::github::gh_output(None, &["api", "--hostname", &repo.host, "--method", "PUT", &format!("repos/{}/pulls/{number}/merge", repo.path()), "-f", &format!("sha={head_sha}"), "-f", &format!("merge_method={method}")])?
+        }
+    };
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    // GitLab removes the source branch itself; GitHub needs a second call.
+    if delete_branch && repo.forge == Forge::Github && !source.is_empty() {
+        let _ = super::github::gh_output(None, &["api", "--hostname", &repo.host, "--method", "DELETE", &format!("repos/{}/git/refs/heads/{source}", repo.path())]);
+    }
+    Ok(())
+}
+
+/// A comment on the merge request's conversation (spec 9: who merged it and
+/// why).
+pub fn comment(repo: &RepoRef, number: i64, body: &str) -> Result<(), String> {
+    let output = match repo.forge {
+        Forge::Gitlab => super::gitlab::glab_output_for(&repo.host, &["api", "--method", "POST", &format!("{}/merge_requests/{number}/notes", gitlab_project(repo)), "-f", &format!("body={body}")])?,
+        Forge::Github => super::github::gh_output(None, &["api", "--hostname", &repo.host, &format!("repos/{}/issues/{number}/comments", repo.path()), "-f", &format!("body={body}")])?,
+    };
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- reading
 
 /// The open merge request whose source is `branch`, if any.
@@ -277,7 +331,7 @@ pub fn merge_facts(repo: &RepoRef, number: i64) -> Result<MergeFacts, String> {
             Ok(parse_gitlab_facts(&mr, approvals.as_ref(), discussions.as_ref()))
         }
         Forge::Github => {
-            let pr = gh_json(&["pr", "view", &number.to_string(), "--repo", &repo.path(), "--json", "number,url,state,baseRefName,isDraft,labels,reviews,statusCheckRollup,mergeable"],
+            let pr = gh_json(&["pr", "view", &number.to_string(), "--repo", &repo.path(), "--json", "number,url,state,baseRefName,headRefName,headRefOid,isDraft,labels,reviews,statusCheckRollup,mergeable"],
             )?;
             let (owner, name) = repo.path().split_once('/').map(|(o, n)| (o.to_string(), n.to_string())).unwrap_or_default();
             let query = format!("query{{repository(owner:\"{owner}\",name:\"{name}\"){{pullRequest(number:{number}){{reviewThreads(first:100){{nodes{{isResolved}}}}}}}}}}");
@@ -380,6 +434,18 @@ mod tests {
         assert_eq!(f.unresolved_threads, Some(1));
         let bare = parse_gitlab_facts(&json!({"iid": 1, "state": "merged"}), None, None);
         assert_eq!((bare.state.as_str(), bare.pipeline, bare.unresolved_threads, bare.conflicts), ("merged", None, None, None));
+    }
+
+    /// A merge carries the head it was checked against (spec 9), so both
+    /// forges must give it back, and the source branch with it.
+    #[test]
+    fn the_head_and_source_are_read_for_a_safe_merge() {
+        let gl = parse_gitlab_facts(&json!({"iid": 3, "state": "opened", "source_branch": "feat/CU-1/a", "sha": "abc123"}), None, None);
+        assert_eq!((gl.source.as_str(), gl.head_sha.as_deref()), ("feat/CU-1/a", Some("abc123")));
+        let gh = parse_github_facts(&json!({"number": 4, "state": "OPEN", "headRefName": "feat/x", "headRefOid": "def456"}), None);
+        assert_eq!((gh.source.as_str(), gh.head_sha.as_deref()), ("feat/x", Some("def456")));
+        let unknown = parse_gitlab_facts(&json!({"iid": 5, "state": "opened"}), None, None);
+        assert_eq!(unknown.head_sha, None, "no head, nothing to pin a merge to");
     }
 
     #[test]

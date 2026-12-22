@@ -1,10 +1,17 @@
 # Spec 9 · Fusionar con condiciones
 
-Estado: **escrita 22-12-2026 · por aprobar** · depende de las specs 2, 7 y 8 · plan completo en `agentes-plan.html` (sección 8, «Fusionar, tags y ramas protegidas»)
+Estado: **aprobada 22-12-2026** · en curso en la rama `feat/agents` · depende de las specs 2, 7 y 8 · plan completo en `agentes-plan.html` (sección 8, «Fusionar, tags y ramas protegidas»)
 
 **Por defecto no cambia nada.** Todo proyecto tiene hoy la política «nunca fusionar» (spec 2), y con esta spec la sigue teniendo. Solo se fusiona una MR cuyo destino tiene una regla «con condiciones» que **tú** guardaste en «Ajustes del proyecto › Integración», y solo cuando Hangar vuelve a leer la MR en la forja y se cumplen todas sus condiciones.
 - Es genérica: vale para cualquier proyecto, GitLab o GitHub.
 - Las reglas de Technomar (las MRs a `dev`/`main` publican una build) son solo un ejemplo de por qué una rama puede ser delicada.
+
+## Decisiones (22-12-2026)
+
+- **Lo pide el agente** con `merge_request_merge`. Hangar no fusiona solo desde el latido.
+- **En las ramas que publican build, nunca:** Hangar solo avisa, aunque la regla diga «con condiciones».
+- **Sin margen de espera:** si todo se cumple, se fusiona.
+- **Deja un comentario en la MR** con la marca «🤖 Agente de Hangar (nombre)», la regla y las condiciones cumplidas.
 
 ## Problema
 

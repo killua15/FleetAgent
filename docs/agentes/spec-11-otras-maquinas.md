@@ -1,6 +1,6 @@
 # Spec 11 · Agentes en otras máquinas
 
-Estado: **escrita 22-12-2026 · por aprobar** · depende de las specs 0, 1, 3 y 4 · plan completo en `agentes-plan.html` (sección 11)
+Estado: **aprobada 22-12-2026** · pendiente de implementar · depende de las specs 0, 1, 3 y 4 · plan completo en `agentes-plan.html` (sección 11)
 
 **Es opcional.** Solo aparece si tienes más de una máquina con Hangar en tu cuenta y el acceso remoto encendido en ellas (0.10: «Máquinas», apagado por defecto en cada una). Con una sola máquina nada cambia. Vale para cualquier proyecto, forja o gestor de tareas.
 
@@ -13,6 +13,13 @@ Estado: **escrita 22-12-2026 · por aprobar** · depende de las specs 0, 1, 3 y 
 - **Agentes** (specs 0 a 8):
   - la ficha, la memoria por capas, el MCP con las reglas fijas, el tablero, la mesa, el latido y la cascada;
   - todo vive en la base de datos de **una** máquina.
+
+## Decisiones (22-12-2026)
+
+- **La máquina la eliges tú,** por tarjeta o con un valor por defecto en la ficha.
+- **Cuenta:** la que elijas en la ficha para cada máquina, y se recuerda.
+- **Sin conexión:** pausa a los 10 minutos.
+- **Repo sin clonar:** se dice y no arranca.
 
 ## Problema
 
