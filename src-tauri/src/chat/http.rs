@@ -51,8 +51,20 @@ pub fn post(service: &str, request: &Request) -> Result<Value, String> {
 
 /// A GET, for the few reads (Telegram's `getUpdates`).
 pub fn get(service: &str, url: &str) -> Result<Value, String> {
+    get_with(service, url, &[])
+}
+
+/// A GET with headers (Slack's and Discord's reads take the bot token).
+pub fn get_with(service: &str, url: &str, headers: &[(String, String)]) -> Result<Value, String> {
     let client = reqwest::blocking::Client::builder().timeout(TIMEOUT).build().map_err(|e| format!("could not start an HTTP client: {e}"))?;
-    let response = client.get(url).send().map_err(|e| format!("the request to {service} failed: {}", e.without_url()))?;
+    let mut builder = client.get(url);
+    for (name, value) in headers {
+        builder = builder.header(name, value);
+    }
+    let response = builder.send().map_err(|e| format!("the request to {service} failed: {}", e.without_url()))?;
+    if response.status().as_u16() == 409 {
+        return Err("409".to_string());
+    }
     let status = response.status();
     let text = response.text().unwrap_or_default();
     if !status.is_success() {
@@ -63,6 +75,20 @@ pub fn get(service: &str, url: &str) -> Result<Value, String> {
         return Err(format!("{service}: {}", json.get("description").and_then(Value::as_str).unwrap_or("refused")));
     }
     Ok(json)
+}
+
+/// A PATCH (Discord edits a message with it).
+pub fn patch(service: &str, request: &Request) -> Result<(), String> {
+    let client = reqwest::blocking::Client::builder().timeout(TIMEOUT).build().map_err(|e| format!("could not start an HTTP client: {e}"))?;
+    let mut builder = client.patch(&request.url).json(&request.body);
+    for (name, value) in &request.headers {
+        builder = builder.header(name, value);
+    }
+    let response = builder.send().map_err(|e| format!("the request to {service} failed: {}", e.without_url()))?;
+    if !response.status().is_success() {
+        return Err(format!("{service} answered {}", response.status().as_u16()));
+    }
+    Ok(())
 }
 
 fn clip(text: &str) -> String {

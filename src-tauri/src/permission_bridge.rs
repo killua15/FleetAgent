@@ -116,13 +116,14 @@ pub fn await_decision<R: Runtime>(app: &AppHandle<R>, session_id: &str, req: &Co
             tool_input: req.tool_input.clone(),
         },
     );
-    crate::notifications::record(
+    crate::notifications::record_with_reply(
         app,
         crate::notifications::kind::APPROVAL,
         |s| s.notify_needs_approval,
         "Hangar needs your approval",
         &format!("{} wants to run {} — click to review", session_id, req.tool_name),
         crate::notifications::Target::new("session", session_id),
+        Some(crate::chat::replies::ReplyRef::Approval(req.request_id.clone())),
     );
 
     let allow = rx.recv_timeout(APPROVAL_TIMEOUT).unwrap_or(false);
@@ -139,13 +140,16 @@ pub fn await_decision<R: Runtime>(app: &AppHandle<R>, session_id: &str, req: &Co
 /// Called by the Approve/Deny buttons in AgentPanel's permission banner.
 #[tauri::command]
 pub fn respond_to_permission_request(app: AppHandle, request_id: String, allow: bool) -> Result<(), String> {
-    respond_to_permission_request_impl(&app, &request_id, allow)
+    let done = respond_to_permission_request_impl(&app, &request_id, allow);
+    // Decided here: the chats that asked it stop waiting.
+    crate::chat::replies::settled(&app, &request_id, allow);
+    done
 }
 
 /// Generic over `Runtime` so tests can drive it with `tauri::test::mock_app()`
 /// instead of only the real Wry-backed app (same pattern used elsewhere in
 /// this codebase, e.g. `turn_runner::kill_turn`).
-fn respond_to_permission_request_impl<R: Runtime>(app: &AppHandle<R>, request_id: &str, allow: bool) -> Result<(), String> {
+pub(crate) fn respond_to_permission_request_impl<R: Runtime>(app: &AppHandle<R>, request_id: &str, allow: bool) -> Result<(), String> {
     let state = app.state::<PendingApprovals>();
     let mut map = state.0.lock().map_err(|e| e.to_string())?;
     match map.remove(request_id) {

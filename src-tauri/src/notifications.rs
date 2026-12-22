@@ -138,6 +138,20 @@ pub(crate) fn record<R: Runtime>(
     body: &str,
     target: Option<Target>,
 ) {
+    record_with_reply(app, kind, is_enabled, title, body, target, None);
+}
+
+/// `record`, for a notification that can be answered from a chat connection
+/// (an approval, by its request id).
+pub(crate) fn record_with_reply<R: Runtime>(
+    app: &AppHandle<R>,
+    kind: &str,
+    is_enabled: impl FnOnce(&AppSettings) -> bool,
+    title: &str,
+    body: &str,
+    target: Option<Target>,
+    reply: Option<crate::chat::replies::ReplyRef>,
+) {
     if let Some(db) = app.try_state::<DbConnection>() {
         let stored = db.0.lock().map_err(|e| e.to_string()).and_then(|conn| {
             let id = persist(&conn, kind, title, body, target.as_ref(), chrono::Utc::now())?;
@@ -153,7 +167,7 @@ pub(crate) fn record<R: Runtime>(
     }
     // The chat connections, always: they don't depend on the OS
     // notifications, which come off by default.
-    crate::chat::dispatch::announce_notification(app, kind, title, body, target.as_ref());
+    crate::chat::dispatch::announce_notification(app, kind, title, body, target.as_ref(), reply);
     notify_if_enabled(app, is_enabled, title, body);
 }
 

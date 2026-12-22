@@ -48,6 +48,12 @@ pub fn recipients(all: Vec<Stored>, category: &str) -> Vec<Stored> {
 /// Announces one event. `key` tells targets apart for the debounce (the
 /// title when there is no target).
 pub fn announce<R: Runtime>(app: &AppHandle<R>, category: &str, title: &str, body: &str, key: Option<&str>) {
+    announce_reply(app, category, title, body, key, None);
+}
+
+/// Announces one event that can be answered from the chat (phase 2): where a
+/// connection answers, the message waits for its linked user.
+pub fn announce_reply<R: Runtime>(app: &AppHandle<R>, category: &str, title: &str, body: &str, key: Option<&str>, reply: Option<super::replies::ReplyRef>) {
     let Some(db) = app.try_state::<DbConnection>() else { return };
     let targets = match db.0.lock().map_err(|e| e.to_string()).and_then(|conn| super::stored(&conn)) {
         Ok(all) => recipients(all, category),
@@ -65,7 +71,8 @@ pub fn announce<R: Runtime>(app: &AppHandle<R>, category: &str, title: &str, bod
     if !fresh {
         return;
     }
-    let msg = Message { title: title.to_string(), body: body.to_string(), footer: footer(&crate::bridge::session::machine_name(&db)) };
+    let msg = Message { title: title.to_string(), body: body.to_string(), footer: footer(&crate::bridge::session::machine_name(&db)), buttons: None };
+    let app = app.clone();
     std::thread::spawn(move || {
         for s in targets {
             let secret = match crate::credential_vault::get(&s.credential_ref) {
@@ -75,16 +82,26 @@ pub fn announce<R: Runtime>(app: &AppHandle<R>, category: &str, title: &str, bod
                     continue;
                 }
             };
-            if let Err(e) = super::send(&s.kind, &s.config, &secret, &msg) {
+            let sent = match (&reply, app.try_state::<DbConnection>()) {
+                (Some(r), Some(db)) if super::replies::answers(&s) => super::replies::send_waiting(&db, &s, &secret, msg.clone(), r),
+                _ => super::send(&s.kind, &s.config, &secret, &msg),
+            };
+            if let Err(e) = sent {
                 log::warn!("chat: couldn't announce on {} — {e}", s.label);
             }
         }
     });
 }
 
-/// From `notifications::record`.
-pub fn announce_notification<R: Runtime>(app: &AppHandle<R>, kind: &str, title: &str, body: &str, target: Option<&Target>) {
+/// From `notifications::record`. A notification about one waiting terminal
+/// can be answered by typing into it.
+pub fn announce_notification<R: Runtime>(app: &AppHandle<R>, kind: &str, title: &str, body: &str, target: Option<&Target>, reply: Option<super::replies::ReplyRef>) {
     let Some(category) = category(kind, target) else { return };
-    let key = target.map(|t| format!("{}:{}", t.kind, t.id.clone().unwrap_or_default()));
-    announce(app, category, title, body, key.as_deref());
+    let reply = reply.or_else(|| target.filter(|t| t.kind == "terminal").and_then(|t| t.id.clone()).map(super::replies::ReplyRef::Terminal));
+    // Each approval is its own: never held back behind another of the session.
+    let key = match &reply {
+        Some(super::replies::ReplyRef::Approval(id)) => Some(format!("approval:{id}")),
+        _ => target.map(|t| format!("{}:{}", t.kind, t.id.clone().unwrap_or_default())),
+    };
+    announce_reply(app, category, title, body, key.as_deref(), reply);
 }

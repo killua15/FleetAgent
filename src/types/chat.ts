@@ -20,7 +20,21 @@ export interface ChatConnection {
   /** The secret is in the keychain; it never comes back here. */
   hasCredential: boolean;
   createdAt: string;
+  /** It can answer from the chat (Telegram, Slack and Discord bots). */
+  canReply: boolean;
+  /** Why it can't receive answers right now. */
+  replyTrouble?: string | null;
 }
+
+/** Answering from the chat is possible for this kind and mode. */
+export const canReply = (kind: ChatKind, mode: ChatMode) => kind === 'telegram' || ((kind === 'slack' || kind === 'discord') && mode === 'bot');
+
+/** What each service needs, on top of sending, to receive answers. */
+export const REPLY_NEEDS: Partial<Record<ChatKind, string>> = {
+  slack: 'Añade a tu app los scopes reactions:read, reactions:write y channels:history (groups:history si el canal es privado) y reinstálala.',
+  discord: 'En discord.com/developers → Bot, activa «Message Content Intent», y dale al bot permiso de leer el historial y añadir reacciones.',
+  telegram: 'Solo una máquina puede leer cada bot: si lo usas desde otra, crea otro bot para esta.',
+};
 
 export interface FoundChat {
   chatId: string;
