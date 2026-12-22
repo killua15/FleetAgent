@@ -151,6 +151,9 @@ pub(crate) fn record<R: Runtime>(
             Err(e) => log::warn!("notification not recorded ({title}): {e}"),
         }
     }
+    // The chat connections, always: they don't depend on the OS
+    // notifications, which come off by default.
+    crate::chat::dispatch::announce_notification(app, kind, title, body, target.as_ref());
     notify_if_enabled(app, is_enabled, title, body);
 }
 

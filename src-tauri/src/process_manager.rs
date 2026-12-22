@@ -96,6 +96,7 @@ pub(crate) fn mark_session_status<R: Runtime>(app: &AppHandle<R>, session_id: &s
         // OS only: the in-app list is for PRs, tasks and approvals, plus the
         // half-hourly agent summary — one row per finished turn buried them.
         crate::notifications::notify_if_enabled(app, |s| s.notify_session_waiting, "Session finished", &format!("{name} is waiting for you"));
+        crate::chat::dispatch::announce(app, "agent", "Session finished", &format!("{name} is waiting for you"), Some(&format!("session-finished:{name}")));
     }
 }
 
@@ -138,6 +139,7 @@ pub(crate) fn emit_account_exhausted<R: Runtime>(app: &AppHandle<R>, account_id:
         "Account rate-limited",
         &format!("{account_name} hit a rate limit and can't run turns until it clears"),
     );
+    crate::chat::dispatch::announce(app, "account", "Account rate-limited", &format!("{account_name} hit a rate limit and can't run turns until it clears"), Some(&format!("rate-limit:{account_id}")));
 }
 
 /// Generic interactive-PTY spawner. Not used by the headless turn-based

@@ -976,6 +976,7 @@ fn check_spend_cap<R: Runtime>(app: &AppHandle<R>, session_id: &str) {
         "Spend cap exceeded",
         &format!("{account_name} passed its estimated weekly budget (${trailing_cost:.2} spent)"),
     );
+    crate::chat::dispatch::announce(app, "account", "Spend cap exceeded", &format!("{account_name} passed its estimated weekly budget (${trailing_cost:.2} spent)"), Some(&format!("spend-cap:{account_id}")));
 }
 
 fn store_provider_session_id<R: Runtime>(app: &AppHandle<R>, session_id: &str, provider_session_id: &str) {

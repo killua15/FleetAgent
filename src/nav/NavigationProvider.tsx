@@ -18,6 +18,7 @@ export type ScreenName =
   | 'skill-settings'
   | 'task-settings'
   | 'docs-settings'
+  | 'connections-settings'
   | 'task-board'
   | 'shared-memory'
   | 'graph-groups'
