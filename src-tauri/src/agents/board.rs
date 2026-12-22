@@ -24,6 +24,7 @@ fn with_conn<R: Runtime, T>(app: &AppHandle<R>, f: impl FnOnce(&Connection) -> R
 
 fn changed<R: Runtime>(app: &AppHandle<R>) {
     let _ = app.emit("agent-cards-changed", ());
+    super::chief::tell_stages(app);
 }
 
 /// Opens a card: its worktree on its branch, then the agent's terminal —
