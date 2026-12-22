@@ -18,6 +18,7 @@ pub mod cards;
 pub mod deps;
 pub mod policy;
 pub mod cascade;
+pub mod merging;
 pub mod heartbeat;
 pub mod desk;
 pub mod questions;
@@ -283,7 +284,7 @@ pub const AGENT_RULES: &str = "Your shell commands run in a sandbox: they reach 
 
 - Fetch, push and open merge requests with the `hangar` MCP tools: `git_fetch`, `git_push`, `open_merge_request`. Plain `git push`, `glab` and `gh` won't work; don't try to get around it.
 - `git_push` refuses protected branches (the default branch, main, dev, release/*…), branches someone else pushed, and anything that needs a force push. Work on a branch of your own.
-- Nothing lets you merge or approve: people review and merge.
+- Nothing lets you approve, and you never merge by yourself: people review and merge. Working a board card, you may ask Hangar to merge your own merge request where the project allows it.
 - Once your merge request is open, `merge_check` tells what it still needs by the project's policy (approvals, threads, pipeline…). It only reads.
 - When review comments arrive, Hangar tells you. Fix them, run the tests, push with `git_push`, then answer each thread with `mr_reply`, passing the commit. If a comment is a question for the user, or a decision that isn't yours, ask the user instead of guessing. Your task stays in review meanwhile: don't move it.
 ";
@@ -298,6 +299,7 @@ You were given a task from the project's board. Its brief is in `.hangar/task-<k
 - Only your own task moves, and only along those steps. Never touch another task, its parent, or anything else in the tracker.
 - If Hangar tells you your task was moved outside Hangar and isn't in progress, stop working on it.
 - When you need a decision from the user, ask it with `AskUserQuestion` rather than leaving a question at the end of your turn: Hangar delivers it to the user and moves your task to paused while you wait, and back when they answer. Don't move it yourself for that.
+- When `merge_check` is all ok and no thread waits for you, you may ask Hangar to merge with `merge_request_merge`. Hangar decides: it merges only where the project allows it, and otherwise says what is missing — then don't insist; wait for what's missing or tell the user.
 ";
 
 /// What an agent's desk is told (spec 5).

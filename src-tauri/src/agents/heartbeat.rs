@@ -297,8 +297,11 @@ pub fn round(conn: &Connection, card: &Card, forge: &dyn HeartbeatForge, now: ch
             out.merged = true;
             set_fixing(conn, &card.id, false)?;
             if card.state != "done" {
-                cards::set_state(conn, &card.id, "done", "hangar", None, &format!("merge request !{} merged", mr.number))?;
-                out.notices.push((format!("{}: !{} was merged", card.key, mr.number), "Its card is done in Hangar. The task tracker wasn't touched.".into()));
+                let by_hangar = super::merging::merged_by_hangar(conn, &card.id);
+                let note = if by_hangar { format!("merge request !{} merged by Hangar", mr.number) } else { format!("merge request !{} merged", mr.number) };
+                cards::set_state(conn, &card.id, "done", "hangar", None, &note)?;
+                let title = if by_hangar { format!("{}: !{} merged by Hangar", card.key, mr.number) } else { format!("{}: !{} was merged", card.key, mr.number) };
+                out.notices.push((title, "Its card is done in Hangar. The task tracker wasn't touched.".into()));
             }
             return Ok(out);
         }

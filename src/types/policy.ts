@@ -32,6 +32,8 @@ export interface Policy {
   ignoredAuthors: string[];
   /** How stacked parts are brought up to date (spec 8). */
   stackUpdate: 'merge' | 'rebase';
+  /** «Hangar puede fusionar en este proyecto» (spec 9): off by default. */
+  mergingEnabled: boolean;
 }
 
 export interface PolicyView {
@@ -74,6 +76,13 @@ export interface Verdict {
   rule: string | null;
   conditions: Condition[];
   ready: boolean;
+}
+
+/** What the card's «¿Se podría fusionar?» reads (spec 9 adds `hangar`). */
+export interface CardVerdict extends Verdict {
+  /** Whether Hangar would merge it now; null with the switch off. */
+  hangar: { merges: boolean; reason: string | null } | null;
+  mergedByHangar: boolean;
 }
 
 export const NO_CONDITIONS: Conditions = { approvals: false, comments: false, pipeline: false, noConflicts: false, notDraft: false, labels: [] };

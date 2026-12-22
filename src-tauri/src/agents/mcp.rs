@@ -281,6 +281,18 @@ pub fn task_status_tool() -> Value {
     })
 }
 
+/// Card terminals only (spec 9): asks Hangar to merge the card's own merge
+/// request. Hangar checks everything again and merges only when the project
+/// allows it; the agent never merges by itself.
+pub fn merge_request_merge_tool() -> Value {
+    json!({
+        "name": "merge_request_merge",
+        "description": "Ask Hangar to merge your card's own merge request. Hangar reads it again and merges only if the project lets Hangar merge, the target's rule is «on conditions», the target doesn't publish a build and every condition holds; the merge is pinned to the head commit it read. Otherwise it says what is missing and nothing changes. Ask only when merge_check is all ok and no thread waits for you; if it answers that something is missing, don't insist. No arguments: always your own merge request.",
+        "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+        "annotations": { "title": "Ask Hangar to merge", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true }
+    })
+}
+
 /// One JSON-RPC message → its answer, or `None` for a notification. `tools`
 /// is what this caller may see; the work is `call`, which returns the tool's
 /// `result` or an error text — so the protocol is tested without git or a
@@ -427,6 +439,7 @@ fn serve_connection<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) -> Re
     if let Some(list) = tools.as_array_mut() {
         if grant.card_id.is_some() {
             list.push(task_status_tool());
+            list.push(merge_request_merge_tool());
         }
         if grant.desk.is_some() {
             list.retain(|t| !t.get("name").and_then(Value::as_str).is_some_and(|n| super::desk::DENIED.contains(&n)));
@@ -660,6 +673,10 @@ fn call_tool<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &str, args: &V
             }
             Ok(format!("Answered [{thread}]{}. {}", if resolved { " and resolved it" } else { "" }, if pending == 0 { "No thread waits for you any more.".to_string() } else { format!("{pending} thread(s) still wait for an answer.") }))
         }
+        "merge_request_merge" => {
+            let card = grant.card_id.as_deref().ok_or("this terminal works no card: only a card can ask to merge its own merge request")?;
+            super::merging::request(app, card, &grant.agent_name)
+        }
         "merge_check" => {
             let card = grant.card_id.as_deref().ok_or("this terminal works no card: merge_check reads your card's merge request")?;
             super::policy::verdict_for_card(app, card).map(|v| super::policy::describe(&v))
@@ -871,6 +888,12 @@ mod tests {
                 assert_eq!(t["annotations"]["readOnlyHint"], true, "{n} must only read: nothing merges");
             }
         }
+        // The one tool that may merge is the card's request to Hangar (spec 9):
+        // no arguments, so it can only ever be the card's own merge request.
+        let merge = merge_request_merge_tool();
+        assert_eq!((merge["name"].as_str(), merge["annotations"]["readOnlyHint"].as_bool()), (Some("merge_request_merge"), Some(false)));
+        assert_eq!(merge["inputSchema"]["properties"], json!({}));
+        assert!(super::super::desk::DENIED.contains(&"merge_request_merge"), "the desk never gets it");
         let ok = handle_rpc(&rpc("tools/call", json!({ "name": "git_fetch", "arguments": {} })), &tools, &mut call).unwrap();
         assert_eq!(ok["result"]["isError"], false);
         let refused = handle_rpc(&rpc("tools/call", json!({ "name": "git_push", "arguments": { "branch": "main" } })), &tools, &mut call).unwrap();

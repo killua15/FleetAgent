@@ -148,6 +148,10 @@ pub struct Policy {
     pub ignored_authors: Vec<String>,
     /// How stacked parts are brought up to date (spec 8).
     pub stack_update: StackUpdate,
+    /// «Hangar puede fusionar en este proyecto» (spec 9): off by default. On,
+    /// a card's agent may ask to merge, and Hangar merges what meets a
+    /// «con condiciones» rule into a branch that doesn't publish a build.
+    pub merging_enabled: bool,
 }
 
 impl Default for Policy {
@@ -164,6 +168,7 @@ impl Default for Policy {
             tags: Tags::Never,
             ignored_authors: Vec::new(),
             stack_update: StackUpdate::Merge,
+            merging_enabled: false,
         }
     }
 }
@@ -471,7 +476,7 @@ pub fn describe(v: &Verdict) -> String {
         let missing = if c.missing.is_empty() { String::new() } else { format!(" — waiting for {}", c.missing.join("; ")) };
         lines.push(format!("- [{mark}] {what}{missing}"));
     }
-    lines.push(if v.ready { "Everything holds. You still can't merge or approve: people do (or Hangar, if the project allows it later).".into() } else { "Not everything holds yet. You can't merge or approve either way.".into() });
+    lines.push(if v.ready { "Everything holds. You can't merge or approve yourself: if the project lets Hangar merge, ask with merge_request_merge; otherwise a person merges it.".into() } else { "Not everything holds yet. You can't merge or approve either way.".into() });
     lines.join("\n")
 }
 
@@ -613,10 +618,38 @@ pub async fn compare_integration_policy(app: AppHandle, project_id: String, poli
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardVerdict {
+    #[serde(flatten)]
+    pub verdict: Verdict,
+    /// Whether Hangar would merge it (spec 9); absent with the switch off.
+    pub hangar: Option<super::merging::WouldMerge>,
+    /// Hangar already merged it.
+    pub merged_by_hangar: bool,
+}
+
 /// «¿Se podría fusionar?» for one card. Reads only.
 #[tauri::command]
-pub async fn merge_verdict(app: AppHandle, card_id: String) -> Result<Verdict, String> {
-    tauri::async_runtime::spawn_blocking(move || verdict_for_card(&app, &card_id)).await.map_err(|e| e.to_string())?
+pub async fn merge_verdict(app: AppHandle, card_id: String) -> Result<CardVerdict, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let verdict = verdict_for_card(&app, &card_id)?;
+        let db = app.try_state::<DbConnection>().ok_or("no database")?;
+        let (policy, path, merged_by_hangar) = {
+            let conn = db.0.lock().map_err(|e| e.to_string())?;
+            let card = super::cards::get(&conn, &card_id)?;
+            (load(&conn, &card.project_id), project_repo(&conn, &card.project_id).ok(), super::merging::merged_by_hangar(&conn, &card_id))
+        };
+        let hangar = if policy.merging_enabled {
+            let default_branch = path.as_ref().and_then(|(p, r)| crate::forges::default_branch(r, p));
+            super::merging::would_merge(&policy, &verdict, default_branch.as_deref())
+        } else {
+            None
+        };
+        Ok(CardVerdict { verdict, hangar, merged_by_hangar })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]

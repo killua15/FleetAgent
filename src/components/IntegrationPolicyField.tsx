@@ -20,7 +20,8 @@ const chip = { font: '500 11.5px var(--font-mono)', padding: '1px 7px', border: 
 /**
  * A project's integration policy (spec 2): protected branches, which targets
  * could be merged into and on what conditions, approvers, how it would merge.
- * Nothing here merges, and «Comprobar con la forja» only reads.
+ * Nothing merges unless «Hangar puede fusionar» is on (spec 9), and
+ * «Comprobar con la forja» only reads.
  */
 export function IntegrationPolicyField({ projectId }: { projectId: string }) {
   const [view, setView] = useState<PolicyView | null>(null);
@@ -59,8 +60,8 @@ export function IntegrationPolicyField({ projectId }: { projectId: string }) {
       <div className={styles.field}>
         <span className={styles.label}>INTEGRACIÓN</span>
         <span className={styles.hint}>
-          Cómo llega el código a una rama protegida en este proyecto. Por defecto: nunca fusionar, nunca tags. Esta versión guarda y valida la
-          política y dice qué le falta a cada MR; todavía no fusiona nada.
+          Cómo llega el código a una rama protegida en este proyecto. Por defecto: nunca fusionar, nunca tags. Hangar dice qué le falta a cada
+          MR, y solo fusiona si enciendes «Hangar puede fusionar en este proyecto».
         </span>
         <div className={styles.actions}>
           <Button size="sm" variant="outline" disabled={loading} onClick={load}>
@@ -86,6 +87,9 @@ export function IntegrationPolicyField({ projectId }: { projectId: string }) {
   // Labels are typed as a comma list: empty pieces are dropped when sent.
   const clean = (p: Policy): Policy => ({ ...p, ignoredAuthors: (p.ignoredAuthors ?? []).map((a) => a.trim()).filter(Boolean), targets: p.targets.map((t) => ({ ...t, conditions: { ...t.conditions, labels: t.conditions.labels.map((l) => l.trim()).filter(Boolean) } })) });
   const users = policy.approvers.users;
+  const withConditions = policy.targets.filter((t) => t.merge === 'conditions' && t.pattern.trim() !== '');
+  const buildTargets = withConditions.filter((t) => build(t.pattern));
+  const mergeable = withConditions.filter((t) => !build(t.pattern));
   const need = policy.approvers.need;
 
   const save = () =>
@@ -117,7 +121,7 @@ export function IntegrationPolicyField({ projectId }: { projectId: string }) {
       <span className={styles.label}>INTEGRACIÓN</span>
       <span className={styles.hint}>
         Ningún agente sube a una rama protegida: solo se llega por MR. Lo que no tenga regla no se fusiona nunca. Quien comprueba es Hangar, no el
-        agente. Todavía no fusiona: dice qué le falta a cada MR.
+        agente, y solo fusiona Hangar, cuando lo permites abajo.
       </span>
 
       <div className={styles.role}>
@@ -290,6 +294,32 @@ export function IntegrationPolicyField({ projectId }: { projectId: string }) {
           )}
           {!forge && <span className={styles.note}>«Comprobar con la forja» trae los miembros para autocompletar.</span>}
         </div>
+      </div>
+
+      <div className={styles.role}>
+        <label className={styles.roleName} style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+          <input type="checkbox" checked={policy.mergingEnabled ?? false} onChange={(e) => change({ ...policy, mergingEnabled: e.target.checked })} />
+          Hangar puede fusionar en este proyecto
+        </label>
+        <span className={styles.note}>
+          El agente de una tarjeta lo pide cuando su MR cumple la regla; Hangar lo vuelve a comprobar todo y fusiona fijado al último commit que leyó.
+          Deja un comentario en la MR. Nunca aprueba, nunca crea tags y no toca el gestor de tareas.
+        </span>
+        {policy.mergingEnabled && (
+          <>
+            {mergeable.length === 0 ? (
+              <span className={styles.warn}>Ninguna rama tiene la regla «con condiciones»: así Hangar no fusionará nada.</span>
+            ) : (
+              <span className={styles.note}>Fusionaría a: {mergeable.map((t) => t.pattern).join(', ')}.</span>
+            )}
+            {buildTargets.length > 0 && (
+              <span className={styles.warn}>
+                {buildTargets.map((t) => t.pattern).join(', ')} {buildTargets.length === 1 ? 'publica' : 'publican'} una build: ahí Hangar nunca fusiona, solo avisa
+                de que cumple.
+              </span>
+            )}
+          </>
+        )}
       </div>
 
       <div className={styles.role}>

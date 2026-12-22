@@ -434,6 +434,12 @@ const MIGRATIONS: &[Migration] = &[
         run: stack_sync_columns,
         transactional: true,
     },
+    Migration {
+        version: 59,
+        name: "card_merges",
+        run: card_merges_table,
+        transactional: true,
+    },
 ];
 
 /// Whether `table` already has a column named `column`.
@@ -1578,6 +1584,26 @@ fn heartbeat_tables(conn: &Connection) -> Result<(), String> {
 
 /// Spec 8: the tip of the part below a stacked card's branch sits on, and how
 /// its last update over the base went.
+/// Merges Hangar made (spec 9): which merge request, at which commit, by which
+/// rule and at whose request.
+pub(crate) const CARD_MERGES_DDL: &str = "
+CREATE TABLE IF NOT EXISTS card_merges (
+  card_id    TEXT NOT NULL REFERENCES agent_cards(id) ON DELETE CASCADE,
+  number     INTEGER NOT NULL,
+  sha        TEXT NOT NULL,
+  method     TEXT NOT NULL,
+  target     TEXT NOT NULL,
+  rule       TEXT NOT NULL,
+  agent_name TEXT NOT NULL,
+  merged_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS card_merges_card ON card_merges(card_id);
+";
+
+fn card_merges_table(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(CARD_MERGES_DDL).map_err(|e| format!("could not create card_merges: {e}"))
+}
+
 fn stack_sync_columns(conn: &Connection) -> Result<(), String> {
     for (column, ddl) in [
         ("stack_base_sha", "ALTER TABLE agent_cards ADD COLUMN stack_base_sha TEXT;"),

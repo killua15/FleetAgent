@@ -19,7 +19,7 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 pub const TOOLS: [&str; 9] = ["board", "cards", "give_cards", "tell_card", "pause_card", "resume_card", "dependencies", "propose_dependency", "check_merge_requests"];
 
 /// Tools a desk never gets, refused even if called by name.
-pub const DENIED: [&str; 6] = ["git_fetch", "git_push", "open_merge_request", "task_status", "mr_reply", "mr_threads"];
+pub const DENIED: [&str; 7] = ["git_fetch", "git_push", "open_merge_request", "task_status", "mr_reply", "mr_threads", "merge_request_merge"];
 
 /// A message for a card that wasn't open, typed in when it opens.
 static PENDING: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
