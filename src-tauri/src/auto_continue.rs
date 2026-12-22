@@ -208,13 +208,15 @@ fn sh_quote(value: &str) -> String {
 /// *on* to Claude Code, and "off unless marked" is the whole point. The status
 /// line is Unix-only — the wrapper is a shell script — so elsewhere the file
 /// carries just the setting.
-pub fn write_terminal_settings(root: &Path, terminal_id: &str, auto_continue: bool, config_dir: &Path, sandbox: Option<serde_json::Value>) -> Result<PathBuf, String> {
+pub fn write_terminal_settings(root: &Path, terminal_id: &str, auto_continue: bool, config_dir: &Path, agent: Option<serde_json::Value>) -> Result<PathBuf, String> {
     let dir = terminals_dir(root);
     std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     let mut settings = serde_json::json!({ "autoContinueAtUsageLimit": auto_continue });
-    // An agent's walls (`crate::agents::sandbox`).
-    if let Some(sandbox) = sandbox {
-        settings["sandbox"] = sandbox;
+    // An agent's walls (`crate::agents::sandbox`) and its hooks, key by key.
+    if let Some(serde_json::Value::Object(agent)) = agent {
+        for (key, value) in agent {
+            settings[key] = value;
+        }
     }
 
     if cfg!(unix) {

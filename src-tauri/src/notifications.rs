@@ -22,6 +22,8 @@ pub(crate) mod kind {
     pub const AGENT: &str = "agent";
     pub const PR: &str = "pr";
     pub const TASK: &str = "task";
+    /// A decision an agent proposes for the team's docs (`agents::memory`).
+    pub const DECISION: &str = "decision";
 }
 
 /// Where clicking a notification takes you.

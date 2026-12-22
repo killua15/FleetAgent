@@ -1,0 +1,127 @@
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  max-width: 720px;
+  box-shadow: var(--shadow);
+}
+
+.label {
+  font: 600 9.5px var(--font-mono);
+  letter-spacing: 0.16em;
+  color: var(--dim);
+}
+
+.hint {
+  font: 500 12px var(--font-ui);
+  color: var(--mut);
+  line-height: 1.5;
+}
+
+.actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 2px 0;
+}
+
+.note {
+  font: 500 11.5px var(--font-ui);
+  color: var(--dim);
+}
+
+.warn {
+  font: 500 11.5px var(--font-ui);
+  color: var(--warn, #d4a72c);
+}
+
+.role {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.roleHead {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.roleName {
+  font: 600 12.5px var(--font-ui);
+}
+
+.roleHow {
+  font: 500 11.5px var(--font-ui);
+  color: var(--dim);
+  flex: 1;
+}
+
+.add,
+.remove {
+  border: none;
+  background: transparent;
+  color: var(--dim);
+  cursor: pointer;
+  font-size: 14px;
+  padding: 0 4px;
+}
+
+.add:hover,
+.remove:hover {
+  color: var(--txt);
+}
+
+.entry {
+  display: grid;
+  grid-template-columns: 130px 110px 1fr auto;
+  gap: 6px;
+  align-items: center;
+}
+
+.select,
+.input {
+  padding: 5px 7px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-xs);
+  background: var(--bg);
+  color: var(--txt);
+  font: 500 12px var(--font-ui);
+  min-width: 0;
+}
+
+.input {
+  font-family: var(--font-mono);
+}
+
+.preview {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+
+.previewHead {
+  font: 500 11.5px var(--font-ui);
+  color: var(--mut);
+}
+
+.previewText {
+  max-height: 360px;
+  overflow: auto;
+  margin: 0;
+  padding: 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--r-xs);
+  font: 500 11px var(--font-mono);
+  white-space: pre-wrap;
+  color: var(--txt);
+}

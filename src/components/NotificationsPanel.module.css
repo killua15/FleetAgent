@@ -158,6 +158,29 @@
   overflow-wrap: anywhere;
 }
 
+.itemBodyPre {
+  font: 500 12px var(--font-ui);
+  color: var(--mut);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.itemActions {
+  display: flex;
+  gap: 10px;
+  margin-top: 3px;
+}
+
+.itemAction {
+  font: 600 11px var(--font-ui);
+  color: var(--acc);
+  cursor: pointer;
+}
+
+.itemAction:hover {
+  text-decoration: underline;
+}
+
 .itemAgo {
   flex: none;
   font: 500 10px var(--font-mono);

@@ -20,6 +20,8 @@ pub mod docs;
 pub mod git_tools;
 pub mod ipc;
 pub mod mcp;
+pub mod memory;
+pub mod recall;
 pub mod sandbox;
 pub mod workplace;
 

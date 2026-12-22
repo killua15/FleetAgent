@@ -1,8 +1,44 @@
 # Spec 3 · Memoria por capas y roles de documentación
 
-Estado: **propuesta, sin aprobar** · 22-12-2026 · depende de las specs 0 y 1 · plan completo en `agentes-plan.html` (sección 7)
+Estado: **implementada 22-12-2026 en la rama `feat/agents`** · falta la prueba con Outline real (solo lectura) · depende de las specs 0 y 1 · plan completo en `agentes-plan.html` (sección 7)
 
 Todo es genérico: cualquier proyecto, cualquier fuente de documentación conectada a Hangar (hoy Outline y cualquier servidor MCP por HTTP) y el propio repo. Technomar solo sirve de ejemplo y de prueba.
+
+## Decisiones (22-12-2026)
+
+- **Tope:** 40.000 caracteres para lo que entra entero; lo demás, como índice.
+- **Notas del agente:** las guarda libremente; tú las ves y las borras en su ficha.
+- **Decisiones propuestas:** solo en Avisos (ni en la MR ni en otro sitio).
+
+## Hecho
+
+- **Datos** (migración 52): `agent_notes`, `proposed_decisions`, `memory_roles`, `memory_docs` (copia de lo leído, para no releer en 10 min y para tener algo si la fuente no responde) y `memory_loads`. Código en `src-tauri/src/agents/memory.rs`.
+- **Composición** (`agents/recall.rs`): al abrir un agente, Hangar arma su sección «Your memory» después de su rol, en un archivo propio de ese terminal. Las reglas del equipo y el vocabulario van enteros (cada documento dentro de `<document>`) hasta 40.000 caracteres. Lo que no cabe, la feature, las tareas y las decisiones abiertas van como índice. Después van sus notas, primero las del proyecto, y una línea con las revisiones cargadas. Los documentos se leen sin bloquear la base de datos y con 8 s de tiempo máximo; si la fuente falla, se usa la copia guardada.
+- **Fuentes:**
+  - repo: archivo, carpeta o patrón (`docs/designs/**`); el recorrido empieza en la parte fija del patrón;
+  - Outline: documento (enlace, id o urlId), colección o patrón sobre el árbol `Colección/Padre/Documento`, por `documents.info` y `collections.documents`; la revisión es el campo `revision`, y si falta, `updatedAt`;
+  - otra fuente MCP: solo como índice;
+  - `AGENTS.md` del repo entra si no hay `CLAUDE.md`.
+- **MCP de Hangar:**
+  - `remember`, con tope de 1.000 caracteres y 50 notas por ámbito;
+  - `forget_note`, por el prefijo del id;
+  - `propose_decision`: un aviso de tipo «Decisions», sin notificación del sistema;
+  - `memory_status`.
+- **Aviso de cambios:** el terminal del agente lleva un hook `UserPromptSubmit`. Cuando le escribes, pregunta a Hangar (como mucho cada 5 min) si cambió algo de lo cargado, y Claude Code añade la respuesta al turno. Cada cambio se avisa una sola vez.
+- **Pantallas:**
+  - **Ajustes del proyecto › Memoria de los agentes:** roles con «Proponer» (heurística de nombres, sin modelo), editar, Guardar y «Ver qué carga»;
+  - **Agentes:** en cada ficha, «Notas» con la opción de borrar (se actualiza cuando el agente guarda una);
+  - **Avisos:** cada decisión propuesta con «Copy text» y «Discard».
+
+**Comprobado:**
+- Tests: composición, tope, índice, `AGENTS.md`, patrones, copia y cambios, propuesta, respuestas de Outline. 949 de backend y 210 de frontend en verde.
+- Con el CLI real, la sección llega en el archivo del agente, y el hook corre fuera del sandbox, llega a Hangar con el token y su texto entra en el turno («UserPromptSubmit hook success: …»).
+- Con Hangar dev sobre datos de prueba y el agente real contra una API simulada:
+  - `remember` guardó la nota;
+  - `propose_decision` creó la propuesta y el aviso;
+  - `memory_status` detectó una revisión distinta y la marcó como avisada.
+
+**Pendiente:** leer el Outline real (solo lectura). En Hangar dev el llavero va aparte, así que hay que conectar la fuente allí. Hasta la spec 4 (tarea → feature), el rol «Vocabulario» con patrón carga el `CONTEXT` de todas las features hasta el tope, no solo el de la suya.
 
 ## Problema
 
@@ -91,7 +127,7 @@ La documentación del equipo ya es la memoria del proyecto. Hace falta que el ag
 ### Pantallas
 - **Ajustes del proyecto › Memoria:** los roles con la propuesta, cada uno con «Ver qué carga» (el texto que recibirá el agente y su tamaño).
 - **Ficha del agente › Notas:** las notas, con la opción de borrar.
-- **Avisos:** las decisiones propuestas, con «Copiar» y «Descartar». En el panel «Ahora», el número de propuestas pendientes de cada agente.
+- **Avisos:** las decisiones propuestas, con «Copiar» y «Descartar».
 
 ## Criterios de aceptación
 

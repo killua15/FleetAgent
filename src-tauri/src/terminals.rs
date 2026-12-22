@@ -1377,7 +1377,16 @@ pub(crate) fn prepare_launch<R: Runtime>(
     if let (Some(account), Some(InitCommand::Start | InitCommand::Resume)) = (&account, init) {
         let is_claude = crate::providers::spec(&account.provider).is_some_and(|s| s.binary == "claude");
         if let (true, Some(root)) = (is_claude, status_root.as_ref()) {
-            match crate::auto_continue::write_terminal_settings(root, &id, auto_continue, std::path::Path::new(&account.config_dir_path), sandbox.clone()) {
+            // With the sandbox, the prompt hook that tells the agent when a
+            // document it loaded changed (`crate::agents::mcp::prompt_hook`).
+            let agent_settings = sandbox.clone().map(|sandbox| {
+                let mut s = serde_json::json!({ "sandbox": sandbox });
+                if let Some(port) = crate::agents::mcp::port(app) {
+                    s["hooks"] = crate::agents::mcp::prompt_hook(port);
+                }
+                s
+            });
+            match crate::auto_continue::write_terminal_settings(root, &id, auto_continue, std::path::Path::new(&account.config_dir_path), agent_settings) {
                 Ok(path) => context.settings_file = Some(path),
                 // Without it Claude Code falls back to its own default (wait
                 // on) — worth a log line, not a terminal that won't open.
@@ -1413,6 +1422,30 @@ pub(crate) fn prepare_launch<R: Runtime>(
                 }
                 Err(e) => log::warn!("open_terminal: could not write the agent's MCP config — {e}"),
             }
+        }
+    }
+    // Its memory (`crate::agents::recall`, spec 3): the documentation roles of
+    // the project and its own notes, after its role, in a file of this
+    // terminal's own (the revisions it loaded are this terminal's). Read
+    // without holding the database: a wiki can be slow.
+    if let (Some(launch), Some(root), Some(base)) = (agent, status_root.as_ref(), context.instructions.clone()) {
+        let repo = crate::commands::pull_requests::git_capture(std::path::Path::new(&cwd), &["rev-parse", "--show-toplevel"]).ok().map(std::path::PathBuf::from);
+        let db = app.state::<DbConnection>();
+        let inputs = {
+            let conn = db.0.lock().map_err(|e| e.to_string())?;
+            crate::agents::recall::inputs(&conn, &launch.agent.id, project_id.as_deref(), repo)
+        };
+        let recall = crate::agents::recall::compose(&inputs, &crate::agents::recall::OutlineReader, Some(&*db as &dyn crate::agents::recall::Store));
+        if let Ok(conn) = db.0.lock() {
+            crate::agents::recall::record_loads(&conn, &id, &recall.loads);
+        }
+        let mut text = std::fs::read_to_string(&base.file).unwrap_or_default();
+        text.push_str("\n\n---\n\n");
+        text.push_str(&recall.text);
+        let file = root.join("agent-instructions").join(format!("terminal-{id}.md"));
+        match std::fs::write(&file, text) {
+            Ok(()) => context.instructions = Some(crate::commands::preferences::ResolvedInstructions { file, inline: base.inline }),
+            Err(e) => log::warn!("open_terminal: could not write the agent's memory — {e}"),
         }
     }
 
@@ -2035,6 +2068,7 @@ pub fn close_terminal<R: Runtime>(app: AppHandle<R>, id: String) -> Result<(), S
     if let Ok(root) = crate::app_data::root(&app) {
         crate::auto_continue::forget_terminal(&root, &id);
         let _ = std::fs::remove_file(crate::auto_continue::terminals_dir(&root).join(format!("{id}.mcp.json")));
+        let _ = std::fs::remove_file(root.join("agent-instructions").join(format!("terminal-{id}.md")));
     }
     crate::agents::mcp::revoke_terminal(&app, &id);
     #[cfg(target_os = "macos")]

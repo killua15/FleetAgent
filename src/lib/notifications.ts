@@ -9,6 +9,8 @@ export const KIND_META: Record<NotificationKind, { label: string; icon: string }
   task: { label: 'Tasks', icon: '☑' },
   // The half-hourly summary of agents waiting, not one per turn.
   agent: { label: 'Agents', icon: '◐' },
+  // A decision an agent proposes for the team's docs: copy it or discard it.
+  decision: { label: 'Decisions', icon: '✎' },
 };
 
 export const KIND_ORDER = Object.keys(KIND_META) as NotificationKind[];

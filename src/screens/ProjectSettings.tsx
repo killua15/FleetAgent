@@ -5,6 +5,7 @@ import { toastError } from '../components/ErrorOverlay';
 import { Spinner } from '../components/Spinner';
 import { AccountPickerButton } from '../components/AccountPickerButton';
 import { Button } from '../components/ui/button';
+import { MemoryRolesField } from '../components/MemoryRolesField';
 import { LANGUAGES } from '../lib/languages';
 import type { Project } from '../types/session';
 import type { AgentPreferences, Skill } from '../types/settings';
@@ -198,6 +199,8 @@ export function ProjectSettings() {
               </div>
 
               <CodeGraphField projectId={selected.id} graphify={graphify} />
+
+              <MemoryRolesField projectId={selected.id} />
 
               <DiagramsField
                 projectId={selected.id}

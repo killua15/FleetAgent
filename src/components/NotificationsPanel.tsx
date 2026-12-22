@@ -119,6 +119,18 @@ export function NotificationsPanel() {
     }
   };
 
+  /** A proposed decision: copy its text (what goes before "→ where") to paste
+   * it into the docs yourself, or discard it. Hangar never writes it there. */
+  const decide = (e: React.SyntheticEvent, n: AppNotification, state: 'copied' | 'discarded') => {
+    e.stopPropagation();
+    const text = n.body.split('\n\n→ ')[0];
+    const copy = state === 'copied' ? navigator.clipboard.writeText(text) : Promise.resolve();
+    copy
+      .then(() => invoke('resolve_proposed_decision', { id: n.target?.id, state }))
+      .then(() => markRead([n.id]))
+      .catch((err) => toastError(String(err)));
+  };
+
   const pickView = (next: View) => {
     setView(next);
     store('view', next);
@@ -169,7 +181,17 @@ export function NotificationsPanel() {
           {view === 'ai' && n.aiPriority === 1 && <span className={styles.urgent}>!</span>}
           {n.title}
         </span>
-        <span className={styles.itemBody}>{n.body}</span>
+        <span className={n.kind === 'decision' ? styles.itemBodyPre : styles.itemBody}>{n.body}</span>
+        {n.kind === 'decision' && n.target?.id && (
+          <span className={styles.itemActions}>
+            <span role="button" tabIndex={0} className={styles.itemAction} onClick={(e) => decide(e, n, 'copied')} onKeyDown={(e) => e.key === 'Enter' && decide(e, n, 'copied')}>
+              Copy text
+            </span>
+            <span role="button" tabIndex={0} className={styles.itemAction} onClick={(e) => decide(e, n, 'discarded')} onKeyDown={(e) => e.key === 'Enter' && decide(e, n, 'discarded')}>
+              Discard
+            </span>
+          </span>
+        )}
         {view === 'ai' && n.aiReason && <span className={styles.itemReason}>✨ {n.aiReason}</span>}
       </span>
       <span className={styles.itemAgo}>{ago(n.createdAt)}</span>

@@ -6,6 +6,10 @@
 //!   one, never someone else's, never force.
 //! - `open_merge_request`: open a merge or pull request for a branch it
 //!   pushed. **There is no tool to merge or approve.**
+//! - `remember` / `forget_note`: the agent's own notes (`super::memory`).
+//! - `propose_decision`: a decision for the documentation, shown to the user
+//!   in the notifications. Nothing is written to the documentation.
+//! - `memory_status`: whether a document it loaded changed (`super::recall`).
 //! - `docs_<source>_<tool>`: the reading tools of the project's docs servers,
 //!   forwarded with a token that stays in Hangar (`super::docs`).
 //!
@@ -28,7 +32,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use tauri::{AppHandle, Manager, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 /// The name the agent sees the server under: its tools are `mcp__hangar__*`.
 pub const SERVER_NAME: &str = "hangar";
@@ -54,6 +58,8 @@ pub struct HangarMcp {
     grants: Mutex<HashMap<String, Grant>>,
     /// The docs tools last listed for each terminal, to forward its calls.
     docs: Mutex<HashMap<String, Vec<super::docs::DocTool>>>,
+    /// When the prompt hook last checked each terminal's documents.
+    notice_checked: Mutex<HashMap<String, std::time::Instant>>,
 }
 
 impl HangarMcp {
@@ -73,7 +79,7 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) {
         }
     };
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
-    app.manage(HangarMcp { port, grants: Mutex::new(HashMap::new()), docs: Mutex::new(HashMap::new()) });
+    app.manage(HangarMcp { port, grants: Mutex::new(HashMap::new()), docs: Mutex::new(HashMap::new()), notice_checked: Mutex::new(HashMap::new()) });
     log::info!("agents mcp: listening on 127.0.0.1:{port}");
     let app = app.clone();
     std::thread::spawn(move || {
@@ -105,7 +111,14 @@ pub fn revoke_terminal<R: Runtime>(app: &AppHandle<R>, terminal_id: &str) {
         if let Ok(mut docs) = server.docs.lock() {
             docs.remove(terminal_id);
         }
+        if let Ok(mut checked) = server.notice_checked.lock() {
+            checked.remove(terminal_id);
+        }
     }
+    let _ = with_conn(app, |c| {
+        super::recall::forget_terminal(c, terminal_id);
+        Ok(())
+    });
 }
 
 /// The `--mcp-config` entry for the server.
@@ -171,6 +184,51 @@ pub fn tools() -> Value {
                 "additionalProperties": false
             },
             "annotations": { "title": "Open a merge request", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true }
+        },
+        {
+            "name": "remember",
+            "description": "Save a short working note you'll need again: how to run something, a gotcha, a preference the user stated. It comes back in your instructions next time. Never use it to record something that contradicts the team's documentation, or a decision: propose those with propose_decision.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "The note, up to 1000 characters." },
+                    "scope": { "type": "string", "enum": ["project", "general"], "description": "'project' (default): only in this project. 'general': everywhere." }
+                },
+                "required": ["text"],
+                "additionalProperties": false
+            },
+            "annotations": { "title": "Save a note", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+        },
+        {
+            "name": "forget_note",
+            "description": "Delete one of your notes, by the id shown in brackets in your memory (the first characters are enough).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"],
+                "additionalProperties": false
+            },
+            "annotations": { "title": "Forget a note", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "propose_decision",
+            "description": "Propose a decision that should be recorded in the team's documentation. It is shown to the user with the text ready to paste; the user decides. Nothing is written to the documentation, and until it is there the decision does not exist for you.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "The decision, written as it should read in the documentation." },
+                    "where": { "type": "string", "description": "Where it would go: the document and section." }
+                },
+                "required": ["text"],
+                "additionalProperties": false
+            },
+            "annotations": { "title": "Propose a decision", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+        },
+        {
+            "name": "memory_status",
+            "description": "Whether any document loaded into your memory at start changed since. Call it before starting a new piece of work.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": { "title": "Memory status", "readOnlyHint": true, "openWorldHint": true }
         }
     ])
 }
@@ -269,7 +327,8 @@ fn respond(stream: &mut TcpStream, status: &str, body: Option<&Value>) -> Result
 fn serve_connection<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) -> Result<(), String> {
     stream.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok();
     let request = read_request(&mut stream)?;
-    if request.path.split('?').next() != Some("/mcp") {
+    let path = request.path.split('?').next().unwrap_or_default().to_string();
+    if path != "/mcp" && path != "/memory-notice" {
         return respond(&mut stream, "404 Not Found", None);
     }
     if request.method != "POST" {
@@ -280,6 +339,11 @@ fn serve_connection<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) -> Re
     let Some(grant) = request.bearer.as_deref().and_then(|t| server.grant_for(t)) else {
         return respond(&mut stream, "401 Unauthorized", Some(&json!({ "error": "unknown or expired token: reopen the agent from Hangar" })));
     };
+    if path == "/memory-notice" {
+        let text = memory_notice(app, &server, &grant);
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", text.len());
+        return stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(text.as_bytes())).map_err(|e| e.to_string());
+    }
     let message: Value = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
         Err(e) => return respond(&mut stream, "400 Bad Request", Some(&json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": e.to_string() } }))),
@@ -440,8 +504,109 @@ fn call_tool<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &str, args: &V
             let created = crate::forges::create_change_request(&repo, cwd, &crate::forges::NewChangeRequest { title, body: &body, base: &base, head: &head })?;
             Ok(format!("Opened #{} ({head} → {base}): {}\nYou can't merge or approve it: people review it.", created.number, created.url))
         }
+        "remember" => {
+            let text = arg(args, "text").ok_or("say what to remember")?;
+            let project = match arg(args, "scope") {
+                Some("general") => None,
+                _ => grant.project_id.as_deref(),
+            };
+            let note = with_conn(app, |c| super::memory::remember(c, &grant.agent_id, project, text))?;
+            let _ = app.emit("agent-notes-changed", &grant.agent_id);
+            Ok(format!("Saved [{}] ({}).", &note.id[..8], if project.is_some() { "this project" } else { "general" }))
+        }
+        "forget_note" => {
+            let prefix = arg(args, "id").ok_or("which note?")?.trim_matches(['[', ']']);
+            let notes = with_conn(app, |c| super::memory::notes(c, &grant.agent_id))?;
+            let matching: Vec<_> = notes.iter().filter(|n| n.id.starts_with(prefix)).collect();
+            match matching.as_slice() {
+                [one] => {
+                    with_conn(app, |c| super::memory::forget(c, Some(&grant.agent_id), &one.id))?;
+                    let _ = app.emit("agent-notes-changed", &grant.agent_id);
+                    Ok(format!("Forgot [{prefix}]."))
+                }
+                [] => Err(format!("you have no note [{prefix}]")),
+                _ => Err(format!("[{prefix}] matches several notes: give more of the id")),
+            }
+        }
+        "propose_decision" => {
+            let text = arg(args, "text").ok_or("say what was decided")?;
+            let place = arg(args, "where").unwrap_or_default();
+            let decision = with_conn(app, |c| super::memory::propose(c, &grant.agent_id, &grant.agent_name, grant.project_id.as_deref(), text, place))?;
+            crate::notifications::record(
+                app,
+                crate::notifications::kind::DECISION,
+                |_| false,
+                &format!("{} proposes a decision", grant.agent_name),
+                &super::memory::decision_body(&decision.text, &decision.location),
+                crate::notifications::Target::new("decision", decision.id.clone()),
+            );
+            Ok("Proposed: the user sees it in Hangar's notifications and decides. Nothing was written to the documentation; don't treat it as decided until it's there.".to_string())
+        }
+        "memory_status" => {
+            let changed = memory_changes(app, grant, false)?;
+            Ok(match changed {
+                Some(text) => text,
+                None => "Nothing you loaded changed since you started.".to_string(),
+            })
+        }
         other => Err(format!("unknown tool '{other}'")),
     }
+}
+
+/// What changed among the documents a terminal loaded, as a message, or
+/// `None`. `untold_only` leaves out what it was already told (the prompt hook
+/// tells once); either way, what is reported is marked told.
+pub fn memory_changes<R: Runtime>(app: &AppHandle<R>, grant: &Grant, untold_only: bool) -> Result<Option<String>, String> {
+    let (loads, sources) = with_conn(app, |c| Ok((super::recall::loads_of(c, &grant.terminal_id, untold_only), super::recall::sources(c))))?;
+    if loads.is_empty() {
+        return Ok(None);
+    }
+    let pid = grant.project_id.clone().unwrap_or_else(|| "global".to_string());
+    let repo = crate::commands::pull_requests::git_capture(&grant.cwd, &["rev-parse", "--show-toplevel"]).ok().map(PathBuf::from);
+    let (changed, _unreadable) = super::recall::changes(&loads, &pid, repo.as_deref(), &sources, &super::recall::OutlineReader, None);
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    let refs: Vec<String> = changed.iter().map(|c| c.reference.clone()).collect();
+    with_conn(app, |c| {
+        super::recall::mark_told(c, &grant.terminal_id, &refs);
+        Ok(())
+    })?;
+    Ok(Some(super::recall::describe_changes(&changed)))
+}
+
+/// The prompt hook's question: once every this many seconds per terminal at
+/// most, so typing fast doesn't query the wiki on each message.
+const NOTICE_EVERY_SECS: u64 = 300;
+
+fn memory_notice<R: Runtime>(app: &AppHandle<R>, server: &HangarMcp, grant: &Grant) -> String {
+    let due = server.notice_checked.lock().map(|mut m| {
+        let now = std::time::Instant::now();
+        match m.get(&grant.terminal_id) {
+            Some(at) if at.elapsed().as_secs() < NOTICE_EVERY_SECS => false,
+            _ => {
+                m.insert(grant.terminal_id.clone(), now);
+                true
+            }
+        }
+    });
+    if !due.unwrap_or(false) {
+        return String::new();
+    }
+    memory_changes(app, grant, true).ok().flatten().unwrap_or_default()
+}
+
+/// The `UserPromptSubmit` hook of an agent's settings: asks Hangar whether a
+/// document the agent loaded changed, and prints the answer, which Claude Code
+/// adds to the conversation. Silent (and harmless) when Hangar isn't there.
+pub fn prompt_hook(port: u16) -> Value {
+    let command = format!("curl -s -m 4 -X POST -H \"Authorization: Bearer ${TOKEN_ENV}\" http://127.0.0.1:{port}/memory-notice || true");
+    json!({ "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": command, "timeout": 10 }] }] })
+}
+
+/// The port the server listens on, if it started.
+pub fn port<R: Runtime>(app: &AppHandle<R>) -> Option<u16> {
+    app.try_state::<HangarMcp>().map(|s| s.port)
 }
 
 #[cfg(test)]
@@ -465,7 +630,7 @@ mod tests {
         assert!(handle_rpc(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), &tools, &mut call).is_none());
         let list = handle_rpc(&rpc("tools/list", json!({})), &tools, &mut call).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["git_fetch", "git_push", "open_merge_request"]);
+        assert_eq!(names, vec!["git_fetch", "git_push", "open_merge_request", "remember", "forget_note", "propose_decision", "memory_status"]);
         assert!(!names.iter().any(|n| n.contains("merge") && *n != "open_merge_request"), "nothing merges");
         let ok = handle_rpc(&rpc("tools/call", json!({ "name": "git_fetch", "arguments": {} })), &tools, &mut call).unwrap();
         assert_eq!(ok["result"]["isError"], false);

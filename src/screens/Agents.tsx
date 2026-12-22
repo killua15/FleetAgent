@@ -9,6 +9,7 @@ import { useNavigation } from '../nav/NavigationProvider';
 import { providerMeta, type Account } from '../types/account';
 import type { Project } from '../types/session';
 import type { Skill } from '../types/settings';
+import { AgentNotes } from '../components/AgentNotes';
 import { AGENT_COLORS, CHECK_LABEL, type Agent, type AgentInput, type CheckReport } from '../types/agent';
 import { slugify } from '../lib/agentFormat';
 import { AgentsActivityPanel } from '../components/AgentsActivityPanel';
@@ -212,6 +213,7 @@ export function Agents() {
                   </div>
                 );
               })()}
+              <AgentNotes agentId={agent.id} />
             </div>
           ))}
         </section>

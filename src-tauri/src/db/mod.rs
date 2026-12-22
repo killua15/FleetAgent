@@ -392,6 +392,12 @@ const MIGRATIONS: &[Migration] = &[
         run: agent_branches_table,
         transactional: true,
     },
+    Migration {
+        version: 52,
+        name: "agent_memory",
+        run: agent_memory_tables,
+        transactional: true,
+    },
 ];
 
 /// Whether `table` already has a column named `column`.
@@ -1281,6 +1287,62 @@ pub(crate) const AGENT_BRANCHES_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_br
   last_pushed_at  TEXT NOT NULL,
   PRIMARY KEY (repo_key, branch)
 );";
+
+/// An agent's memory (`crate::agents::memory`, spec 3): its notes, the
+/// decisions it proposes, what each project's documentation roles point at,
+/// the documents read for it, and which revision each session loaded.
+pub(crate) const AGENT_MEMORY_DDL: &str = "
+CREATE TABLE IF NOT EXISTS agent_notes (
+  id         TEXT PRIMARY KEY,
+  agent_id   TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+  text       TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_notes ON agent_notes(agent_id, project_id);
+CREATE TABLE IF NOT EXISTS proposed_decisions (
+  id         TEXT PRIMARY KEY,
+  agent_id   TEXT REFERENCES agents(id) ON DELETE SET NULL,
+  agent_name TEXT NOT NULL,
+  project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+  text       TEXT NOT NULL,
+  location   TEXT NOT NULL DEFAULT '',
+  state      TEXT NOT NULL DEFAULT 'new' CHECK (state IN ('new', 'copied', 'discarded')),
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memory_roles (
+  id         TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  role       TEXT NOT NULL CHECK (role IN ('team_rules', 'vocabulary', 'feature_context', 'tasks', 'open_decisions')),
+  source_id  TEXT,
+  kind       TEXT NOT NULL CHECK (kind IN ('doc', 'collection', 'pattern', 'path', 'ref')),
+  value      TEXT NOT NULL,
+  label      TEXT NOT NULL DEFAULT '',
+  confirmed  INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_roles ON memory_roles(project_id, role);
+CREATE TABLE IF NOT EXISTS memory_docs (
+  reference  TEXT PRIMARY KEY,
+  title      TEXT NOT NULL,
+  body       TEXT NOT NULL,
+  revision   TEXT,
+  fetched_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memory_loads (
+  terminal_id TEXT NOT NULL,
+  reference   TEXT NOT NULL,
+  title       TEXT NOT NULL,
+  revision    TEXT,
+  loaded_at   TEXT NOT NULL,
+  told_at     TEXT,
+  PRIMARY KEY (terminal_id, reference)
+);";
+
+fn agent_memory_tables(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(AGENT_MEMORY_DDL).map_err(|e| format!("could not create the agent memory tables: {e}"))
+}
 
 fn agent_branches_table(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(AGENT_BRANCHES_DDL).map_err(|e| format!("could not create agent_branches: {e}"))
