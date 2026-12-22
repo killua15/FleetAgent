@@ -410,6 +410,12 @@ const MIGRATIONS: &[Migration] = &[
         run: agent_desk_tables,
         transactional: true,
     },
+    Migration {
+        version: 55,
+        name: "agent_deps",
+        run: agent_deps_tables,
+        transactional: true,
+    },
 ];
 
 /// Whether `table` already has a column named `column`.
@@ -1379,6 +1385,9 @@ CREATE TABLE IF NOT EXISTS agent_cards (
   last_status     TEXT,
   last_message    TEXT,
   last_message_at TEXT,
+  stacked_on      TEXT,
+  waiting         TEXT,
+  dep_paused      INTEGER NOT NULL DEFAULT 0,
   queued_at       TEXT NOT NULL,
   created_at      TEXT NOT NULL,
   updated_at      TEXT NOT NULL,
@@ -1443,6 +1452,57 @@ fn agent_desk_tables(conn: &Connection) -> Result<(), String> {
     ] {
         if !has_column(conn, table, column)? {
             conn.execute_batch(ddl).map_err(|e| format!("could not add {table}.{column}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Spec 6: dependencies between tasks, the rules per status, and the last
+/// status read of every task the graph touches.
+pub(crate) const AGENT_DEPS_DDL: &str = "
+CREATE TABLE IF NOT EXISTS task_deps (
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  source_id  TEXT NOT NULL,
+  task_id    TEXT NOT NULL,
+  depends_on TEXT NOT NULL,
+  origin     TEXT NOT NULL CHECK (origin IN ('tracker', 'subtasks', 'agent', 'user')),
+  state      TEXT NOT NULL DEFAULT 'proposed' CHECK (state IN ('proposed', 'approved', 'rejected')),
+  mode       TEXT NOT NULL DEFAULT 'auto' CHECK (mode IN ('auto', 'merge')),
+  reason     TEXT,
+  notified   INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  decided_at TEXT,
+  PRIMARY KEY (project_id, source_id, task_id, depends_on)
+);
+CREATE TABLE IF NOT EXISTS dep_rules (
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  source_id  TEXT NOT NULL,
+  status     TEXT NOT NULL,
+  action     TEXT NOT NULL CHECK (action IN ('wait', 'stack', 'base', 'stop', 'ask')),
+  PRIMARY KEY (project_id, source_id, status)
+);
+CREATE TABLE IF NOT EXISTS task_status_seen (
+  project_id  TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  source_id   TEXT NOT NULL,
+  external_id TEXT NOT NULL,
+  key         TEXT NOT NULL,
+  title       TEXT NOT NULL DEFAULT '',
+  status      TEXT,
+  status_kind TEXT,
+  read_at     TEXT NOT NULL,
+  PRIMARY KEY (project_id, source_id, external_id)
+);
+";
+
+fn agent_deps_tables(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(AGENT_DEPS_DDL).map_err(|e| format!("could not create the dependency tables: {e}"))?;
+    for (column, ddl) in [
+        ("stacked_on", "ALTER TABLE agent_cards ADD COLUMN stacked_on TEXT;"),
+        ("waiting", "ALTER TABLE agent_cards ADD COLUMN waiting TEXT;"),
+        ("dep_paused", "ALTER TABLE agent_cards ADD COLUMN dep_paused INTEGER NOT NULL DEFAULT 0;"),
+    ] {
+        if !has_column(conn, "agent_cards", column)? {
+            conn.execute_batch(ddl).map_err(|e| format!("could not add agent_cards.{column}: {e}"))?;
         }
     }
     Ok(())

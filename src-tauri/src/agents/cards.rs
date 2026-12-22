@@ -185,6 +185,14 @@ pub struct Card {
     pub last_message_at: Option<String>,
     /// It asked the user something and waits for the answer (spec 5).
     pub asking: bool,
+    /// The card it started stacked on (spec 6), and that card's key.
+    pub stacked_on: Option<String>,
+    pub stacked_on_key: Option<String>,
+    /// Why it doesn't start, while it waits on a dependency (spec 6).
+    pub waiting: Option<String>,
+    /// Hangar paused it because a dependency went back; it comes back by
+    /// itself when the dependency allows it again.
+    pub dep_paused: bool,
 }
 
 impl Card {
@@ -193,7 +201,7 @@ impl Card {
     }
 }
 
-const COLUMNS: &str = "id, agent_id, project_id, source_id, source_kind, external_id, key, title, url, task_json, notes, branch, create_branch, base_branch, feature_json, session_id, terminal_id, conversation_id, state, last_status, queued_at, last_message, last_message_at, EXISTS (SELECT 1 FROM agent_questions q WHERE q.card_id = agent_cards.id AND q.state = 'pending')";
+const COLUMNS: &str = "id, agent_id, project_id, source_id, source_kind, external_id, key, title, url, task_json, notes, branch, create_branch, base_branch, feature_json, session_id, terminal_id, conversation_id, state, last_status, queued_at, last_message, last_message_at, EXISTS (SELECT 1 FROM agent_questions q WHERE q.card_id = agent_cards.id AND q.state = 'pending'), stacked_on, (SELECT s.key FROM agent_cards s WHERE s.id = agent_cards.stacked_on), waiting, dep_paused";
 
 fn row_to_card(r: &rusqlite::Row) -> rusqlite::Result<Card> {
     let feature: Option<String> = r.get(14)?;
@@ -223,6 +231,10 @@ fn row_to_card(r: &rusqlite::Row) -> rusqlite::Result<Card> {
         last_message: r.get(21)?,
         last_message_at: r.get(22)?,
         asking: r.get(23)?,
+        stacked_on: r.get(24)?,
+        stacked_on_key: r.get(25)?,
+        waiting: r.get(26)?,
+        dep_paused: r.get(27)?,
     })
 }
 
@@ -331,11 +343,25 @@ pub fn slots_used(conn: &Connection, agent_id: &str) -> Result<i64, String> {
 }
 
 /// The queued cards that may start now, in order.
+/// Cards waiting on a dependency are skipped (spec 6, `super::deps`).
 pub fn startable(conn: &Connection, agent_id: &str, max_parallel: i64) -> Result<Vec<String>, String> {
-    let free = (max_parallel.max(1) - slots_used(conn, agent_id)?).max(0);
-    let mut stmt = conn.prepare("SELECT id FROM agent_cards WHERE agent_id = ?1 AND state = 'queued' ORDER BY queued_at LIMIT ?2").map_err(|e| e.to_string())?;
-    let ids = stmt.query_map(params![agent_id, free], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
-    Ok(ids)
+    Ok(super::deps::startable(conn, agent_id, max_parallel)?.into_iter().map(|s| s.card_id).collect())
+}
+
+/// Whether a fresh card starts stacked on another card (spec 6): its branch
+/// is cut from that card's, and its merge request goes there.
+pub fn set_stack(conn: &Connection, id: &str, on: Option<&str>) -> Result<(), String> {
+    conn.execute("UPDATE agent_cards SET stacked_on = ?2, updated_at = ?3 WHERE id = ?1", params![id, on, now()]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The branch a card's work goes back to: the card it's stacked on, or the
+/// base it was given. Without either, the repository's default.
+pub fn target_branch(conn: &Connection, card: &Card) -> Option<String> {
+    if let Some(below) = card.stacked_on.as_deref().and_then(|id| get(conn, id).ok()) {
+        return Some(below.branch);
+    }
+    card.base_branch.as_deref().map(|b| b.trim().trim_start_matches("origin/").to_string()).filter(|b| !b.is_empty())
 }
 
 pub fn set_state(conn: &Connection, id: &str, state: &str, by: &str, status: Option<&str>, note: &str) -> Result<(), String> {
@@ -518,6 +544,7 @@ pub(crate) mod tests {
         conn.execute_batch("CREATE TABLE open_terminals (id TEXT PRIMARY KEY);").unwrap();
         conn.execute_batch(crate::db::AGENT_CARDS_DDL).unwrap();
         conn.execute_batch(crate::db::AGENT_DESK_DDL).unwrap();
+        conn.execute_batch(crate::db::AGENT_DEPS_DDL).unwrap();
         conn
     }
 
@@ -535,6 +562,9 @@ pub(crate) mod tests {
             source_kind: "clickup".into(),
             container: None,
             suggested_branch: String::new(),
+            parent: None,
+            depends_on: Vec::new(),
+            order: None,
         }
     }
 
@@ -554,7 +584,7 @@ pub(crate) mod tests {
 
     impl Tracker for Fake {
         fn state(&self, _: &str) -> Result<TaskState, String> {
-            Ok(TaskState { status: self.status.borrow().clone(), subtasks: self.subtasks, parent: None })
+            Ok(TaskState { status: self.status.borrow().clone(), subtasks: self.subtasks, parent: None, kind: None })
         }
         fn set(&self, _: &str, status: &str) -> Result<(), String> {
             self.sets.borrow_mut().push(status.to_string());
@@ -683,5 +713,20 @@ pub(crate) mod tests {
         let body = serde_json::json!({ "id": "1", "status": { "status": "em andamento" }, "parent": null, "subtasks": [{ "id": "2" }] });
         let s = crate::task_sources::clickup::parse_task_state(&body).unwrap();
         assert_eq!((s.status.as_str(), s.subtasks, s.parent), ("em andamento", 1, None));
+    }
+
+    #[test]
+    fn a_card_goes_back_to_the_card_below_or_to_its_base() {
+        let conn = conn();
+        let below = enqueue(&conn, "a1", "p1", &NewCard { base_branch: None, ..new_card("1") }).unwrap();
+        let mut with_base = new_card("2");
+        with_base.base_branch = Some("origin/dev".into());
+        let card = enqueue(&conn, "a1", "p1", &with_base).unwrap();
+        assert_eq!(target_branch(&conn, &card).as_deref(), Some("dev"));
+        set_stack(&conn, &card.id, Some(&below.id)).unwrap();
+        let card = get(&conn, &card.id).unwrap();
+        assert_eq!(card.stacked_on_key.as_deref(), Some("CU-1"));
+        assert_eq!(target_branch(&conn, &card), Some(below.branch.clone()));
+        assert_eq!(target_branch(&conn, &below), None, "no base: the repository's default");
     }
 }

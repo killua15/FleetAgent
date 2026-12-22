@@ -196,6 +196,9 @@ mod tests {
             source_kind: "clickup".to_string(),
             container: None,
             suggested_branch: String::new(),
+            parent: None,
+            depends_on: Vec::new(),
+            order: None,
         }
     }
 

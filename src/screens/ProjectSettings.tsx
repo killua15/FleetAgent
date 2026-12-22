@@ -7,6 +7,7 @@ import { AccountPickerButton } from '../components/AccountPickerButton';
 import { Button } from '../components/ui/button';
 import { MemoryRolesField } from '../components/MemoryRolesField';
 import { TaskRolesField } from '../components/TaskRolesField';
+import { DepRulesField } from '../components/DepRulesField';
 import { LANGUAGES } from '../lib/languages';
 import type { Project } from '../types/session';
 import type { AgentPreferences, Skill } from '../types/settings';
@@ -204,6 +205,8 @@ export function ProjectSettings() {
               <MemoryRolesField projectId={selected.id} />
 
               <TaskRolesField projectId={selected.id} />
+
+              <DepRulesField projectId={selected.id} />
 
               <DiagramsField
                 projectId={selected.id}

@@ -4,7 +4,7 @@ export type NotificationKind = 'approval' | 'pr' | 'task' | 'agent' | 'decision'
 
 /** Where clicking a notification takes you. Matches `notifications::Target`. */
 export interface NotificationTarget {
-  kind: 'terminal' | 'session' | 'pr' | 'task' | 'factory' | 'decision' | 'question';
+  kind: 'terminal' | 'session' | 'pr' | 'task' | 'factory' | 'decision' | 'question' | 'deps';
   id: string | null;
 }
 

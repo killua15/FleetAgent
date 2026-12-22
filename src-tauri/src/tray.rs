@@ -367,6 +367,9 @@ mod tests {
             source_kind: "clickup".into(),
             container: None,
             suggested_branch: String::new(),
+            parent: None,
+            depends_on: Vec::new(),
+            order: None,
         };
         let tasks = vec![task("done", "done"), task("verificar", "custom"), task("to do", "open"), task("verificar", "custom")];
         assert_eq!(status_counts(&tasks), vec![("to do".into(), 1), ("verificar".into(), 2), ("done".into(), 1)]);

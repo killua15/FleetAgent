@@ -1,9 +1,10 @@
+import { cardChip, waitingText } from '../lib/deps';
 import { useCallback, useEffect, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '../lib/invoke';
 import { toastError } from './ErrorOverlay';
 import { useNavigation } from '../nav/NavigationProvider';
-import { CARD_STATE_LABEL, type AgentCard } from '../types/cards';
+import type { AgentCard } from '../types/cards';
 import type { TerminalInfo } from '../types/terminal';
 import styles from './AgentNotes.module.css';
 
@@ -39,8 +40,8 @@ export function AgentCards({ agentId }: { agentId: string }) {
         <ul className={styles.list}>
           {cards.map((c) => (
             <li key={c.id} className={styles.item}>
-              <span className={styles.scope} style={c.asking ? { color: 'var(--amber)' } : undefined}>
-                {c.asking ? 'te pregunta' : CARD_STATE_LABEL[c.state]}
+              <span className={styles.scope} style={c.asking ? { color: 'var(--amber)' } : undefined} title={c.waiting ? waitingText(c.waiting) : undefined}>
+                {cardChip(c)}
                 {c.queuePosition ? ` ${c.queuePosition}.º` : ''}
               </span>
               <span

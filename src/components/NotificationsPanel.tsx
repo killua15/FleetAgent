@@ -20,6 +20,7 @@ import { AccountPickerButton } from './AccountPickerButton';
 import { toastError } from './ErrorOverlay';
 import { Button } from './ui/button';
 import { QuestionNotice } from './QuestionNotice';
+import { DependenciesDialog } from './DependenciesDialog';
 import styles from './NotificationsPanel.module.css';
 
 /** The providers whose accounts run Claude Code, which is what classifying
@@ -56,6 +57,7 @@ function store(key: string, value: string) {
  */
 export function NotificationsPanel() {
   const open = useNotificationsOpen();
+  const [depsProject, setDepsProject] = useState<string | null>(null);
   const { navigate } = useNavigation();
   const [list, setList] = useState<AppNotification[]>([]);
   const [kind, setKind] = useState<NotificationKind | 'all'>('all');
@@ -113,6 +115,11 @@ export function NotificationsPanel() {
 
   const go = (n: AppNotification) => {
     if (!n.readAt) markRead([n.id]);
+    // Dependencies to approve (spec 6): the graph opens right here.
+    if (n.target?.kind === 'deps' && n.target.id) {
+      setDepsProject(n.target.id);
+      return;
+    }
     const route = targetRoute(n);
     if (route) {
       navigate(route.screen, route.params);
@@ -218,6 +225,7 @@ export function NotificationsPanel() {
 
   return (
     <>
+      {depsProject && <DependenciesDialog open projectId={depsProject} onDone={() => undefined} onOpenChange={(o) => !o && setDepsProject(null)} />}
       <div className={styles.scrim} onClick={() => setNotificationsOpen(false)} />
       <aside className={styles.panel} aria-label="Notifications">
         <div className={styles.head}>

@@ -57,6 +57,17 @@ pub struct Task {
     /// prefills the row with it and the user can still edit it.
     #[serde(default)]
     pub suggested_branch: String,
+    /// The parent task, for a subtask (ClickUp's `parent`). Spec 6 proposes
+    /// a parent's subtasks as a chain, in `order`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// The tasks this one waits on, by external id, as the tracker says
+    /// (ClickUp's "waiting on").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    /// Its place among its siblings (ClickUp's `orderindex`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<f64>,
 }
 
 /// A configured source. Note what's absent: the token, which lives in the
@@ -611,6 +622,14 @@ pub(crate) fn fetch_project(db: &DbConnection, project_id: &str) -> Result<TaskF
         if tasks.is_empty() && !errors.is_empty() {
             return Err(errors.join("; "));
         }
+        // Every read of a project's board also tells the agents' dependency
+        // graph the statuses and "waiting on" arrows it saw (spec 6). Reading
+        // only: nothing goes back to the tracker.
+        if let Ok(conn) = db.0.lock() {
+            if let Err(e) = crate::agents::deps::observe(&conn, project_id, &tasks) {
+                log::info!("deps: could not record what the board showed: {e}");
+            }
+        }
         Ok(TaskFetch { tasks, errors })
     }
 }
@@ -688,6 +707,9 @@ mod tests {
             container: None,
             status_kind: None,
             suggested_branch: String::new(),
+            parent: None,
+            depends_on: Vec::new(),
+            order: None,
         }
     }
 

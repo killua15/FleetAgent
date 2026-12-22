@@ -1,8 +1,95 @@
 # Spec 6 · Dependencias
 
-Estado: **escrita 22-12-2026 · por aprobar** · depende de las specs 4 y 5 · plan completo en `agentes-plan.html` (sección 5, «Las dependencias mandan» y «Reglas por estado de la tarea»)
+Estado: **implementada 22-12-2026 en la rama `feat/agents`** · falta probarla en la interfaz con tareas de una lista de prueba · depende de las specs 4 y 5 · plan completo en `agentes-plan.html` (sección 5, «Las dependencias mandan» y «Reglas por estado de la tarea»)
 
 Todo es genérico: cualquier proyecto y cualquier gestor de tareas que Hangar ya lea (hoy ClickUp e issues de GitHub). Technomar con ClickUp solo sirve de ejemplo.
+
+## Decisiones (22-12-2026)
+
+- **El grafo se aprueba solo en Hangar**, en el diálogo de Tareas o desde el aviso. La mesa propone, pero no aprueba.
+- **El orden de las subtareas** de una tarea padre entra como dependencias propuestas.
+- **Una dependencia que lleva un compañero** se respeta con las mismas reglas, pero nunca se apila sobre ella.
+- **Si una dependencia pasa a pausa o vuelve a «espera»**, las dependientes que ya trabajan se pausan, y vuelven solas cuando la dependencia lo permite.
+
+## Hecho
+
+- **Datos** (migración 55):
+  - tablas `task_deps`, `dep_rules` y `task_status_seen`;
+  - `agent_cards.stacked_on`, `waiting` y `dep_paused`.
+- **Código:** `src-tauri/src/agents/deps.rs`.
+- **Lectura de ClickUp:**
+  - `Task` gana `parent`, `depends_on` y `order`.
+  - `parse_tasks_with_assignees` lee `dependencies`. Cada entrada `{task_id, depends_on}` cuenta solo en la tarea que espera, así que un mismo par no se cuenta dos veces.
+  - Cada lectura del tablero de un proyecto (`fetch_project`: Tareas, la mesa y el vigilante) apunta los estados y propone las flechas nuevas, incluida la cadena de subtareas según su `orderindex`.
+  - Las tareas de las que depende algo y que no están en el tablero (las de un compañero) se leen con `GET /task/{id}`.
+  - Solo lectura.
+- **Decisión:** la función pura `World::decide` cubre todos los casos:
+  - lista para arrancar, apilada, espera, para o pregunta;
+  - las flechas por aprobar, los ciclos y el tope de 4;
+  - dos dependencias sin fusionar;
+  - la tarea de un compañero (nunca se apila sobre ella);
+  - «siempre esperar al merge»;
+  - una tarea ilegible.
+- **La cola** (`deps::startable`, que también usa `cards::startable`) recorre en orden. Salta las tarjetas que esperan, deja anotado el motivo en `waiting` y arranca las demás. Una tarjeta que espera no ocupa hueco.
+- **Arranque apilado:**
+  - la rama sale de la rama local de la tarjeta de abajo;
+  - el prompt de arranque dice sobre qué está apilada;
+  - el evento de la tarjeta dice «opened, stacked on …»;
+  - `open_merge_request` sin `base` apunta a la rama de la tarjeta de abajo (o a la base que se le dio, sin `origin/`), y si no hay ninguna, a la rama principal.
+  - Una tarjeta que vuelve (con conversación) conserva su rama.
+- **Vigilante:**
+  - Un hilo lee cada 2 minutos los proyectos con tarjetas activas (en cola, planificando, en marcha o en revisión) o pausadas por una dependencia. Se despierta antes cuando:
+    - se dan tareas;
+    - se aprueba el grafo;
+    - una tarjeta mueve su tarea;
+    - la mesa propone una flecha.
+  - Al leer:
+    - pausa las tarjetas en marcha cuya dependencia volvió atrás (con `board::pause_card`, que ahora comparte con la mesa), y su tarea pasa de en marcha a pausa;
+    - devuelve a la cola, la primera, las que pausó él en cuanto la dependencia lo permite;
+    - avisa de las flechas nuevas («Dependencies to approve») y de los estados con «te pregunto».
+  - Una flecha por aprobar o un estado ilegible no pausa nunca a una tarjeta que ya trabaja.
+- **Pantallas:**
+  - En Tareas, «Give to the agent» abre antes el diálogo «Dependencias» si hay flechas nuevas o un ciclo. El diálogo tiene:
+    - las tareas en orden, con su estado y el de su tarjeta;
+    - cada flecha con su origen, una casilla y «siempre esperar al merge»;
+    - «+ dependencia»;
+    - los ciclos en rojo.
+    El botón es «Aprobar y dar al agente».
+  - El aviso «Dependencies to approve» abre el mismo diálogo desde el panel de avisos.
+  - «Ajustes del proyecto › Dependencias» tiene la tabla de reglas por estado, con el valor por defecto marcado.
+  - El chip de la tarjeta (Tareas y Agentes) dice por qué espera, en español («espera a CU-102 (em andamento)», «grafo por aprobar», «tope de apilado»…), o «apilada sobre CU-101».
+- **Mesa:**
+  - `dependencies` enseña el grafo en texto;
+  - `propose_dependency` deja una flecha propuesta y crea el aviso. No la aprueba, y no puede volver a proponer una que rechazaste;
+  - `cards` y `give_cards` dicen por qué espera cada tarjeta, y `resume_card` también;
+  - su regla nueva: «nunca tomes un sí en esta conversación como aprobación».
+
+### Comprobado
+
+- `cargo test --lib`: 978 en verde. `npm test`: 217 en verde. Sin avisos de clippy en lo nuevo.
+- Tests nuevos:
+  - la decisión en todos sus casos;
+  - la lectura de `dependencies`, `parent` y `orderindex` de ClickUp;
+  - que una flecha rechazada no vuelve y que la mesa no puede traerla de vuelta;
+  - la cola, que salta la tarjeta que espera, arranca la de detrás y luego apila sobre la rama de la primera;
+  - la rama a la que apunta la MR;
+  - un worktree que sale de la rama local de otra tarjeta, con un commit sin subir, en un repo git real;
+  - contra el ClickUp simulado: la dependencia vuelve a backlog, la tarjeta se pausa y su tarea pasa a «pausa» (la única escritura es sobre esa tarea); la dependencia se termina y la tarjeta vuelve sola a la cola;
+  - frontend: los motivos en español, el chip y lo que manda el diálogo.
+- La documentación oficial de ClickUp confirma que `GET /list/{id}/task` trae `dependencies`, `parent` y `orderindex`.
+- Con Hangar dev sobre datos de prueba:
+  - la migración 55 se aplica;
+  - la mesa ve sus 2 herramientas nuevas;
+  - `propose_dependency` crea la flecha propuesta y el aviso, con destino `deps`;
+  - `dependencies` la enseña;
+  - con la flecha aprobada, `resume_card` deja la tarjeta en cola con «waits for 78 (em andamento)», y no se creó ninguna rama ni worktree.
+  - Hangar dev se cerró una vez durante esa prueba, sin error ni panic en el log. Al repetir los mismos pasos no volvió a pasar.
+
+### Sin comprobar todavía, o fuera
+
+- Una lectura real de la lista de prueba de ClickUp con dependencias, y la prueba en la interfaz.
+- El «blocked by» de GitHub no se lee: en issues de GitHub, las flechas son solo las que añades tú o propone la mesa.
+- Abrir una tarjeta a mano («open» en su chip) no mira las dependencias, porque lo pides tú.
 
 ## Problema
 

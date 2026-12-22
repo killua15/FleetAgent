@@ -170,6 +170,8 @@ pub fn run() {
             // The agents' own tools (push, merge request), before any terminal
             // is restored.
             agents::mcp::start(app.handle());
+            // Reads the trackers' statuses for the cards' dependencies (spec 6).
+            agents::deps::watch(app.handle().clone());
             app.manage(RestoreGuard::new());
             app.manage(task_sources::cache::TaskCache::new());
             // The PID file sits with the database, so a dev instance
@@ -538,6 +540,11 @@ pub fn run() {
             agents::board::save_task_roles,
             agents::board::card_feature_options,
             agents::desk::open_agent_desk,
+            agents::deps::dependency_graph,
+            agents::deps::decide_dependencies,
+            agents::deps::get_dep_rules,
+            agents::deps::save_dep_rules,
+            agents::deps::refresh_dependencies,
             agents::questions::list_agent_questions,
             agents::questions::get_agent_question,
             agents::questions::answer_agent_question,

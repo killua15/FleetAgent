@@ -36,8 +36,12 @@ pub async fn start<R: Runtime>(app: AppHandle<R>, card_id: String, cols: u16, ro
         Ok((card, agent))
     })?;
     let account_id = agent.account_id.clone().ok_or_else(|| format!("'{}' has no account: choose one in its profile", agent.name))?;
+    // Stacked (spec 6): cut from the card below, the local branch every
+    // worktree of the repo shares.
+    let stacked_on: Option<Card> = card.stacked_on.as_deref().and_then(|id| with_conn(&app, |c| cards::get(c, id)).ok());
+    let base = stacked_on.as_ref().map(|below| below.branch.clone()).or_else(|| card.base_branch.clone());
     let branch = if card.create_branch {
-        crate::commands::sessions::WorktreeBranch::Exact { name: card.branch.clone(), base: card.base_branch.clone() }
+        crate::commands::sessions::WorktreeBranch::Exact { name: card.branch.clone(), base }
     } else {
         crate::commands::sessions::WorktreeBranch::Existing(card.branch.clone())
     };
@@ -59,6 +63,12 @@ pub async fn start<R: Runtime>(app: AppHandle<R>, card_id: String, cols: u16, ro
     let resume = card.conversation_id.clone().filter(|_| opened.reused);
     // What the desk told a card that wasn't open (`super::desk`).
     let message = super::desk::take_pending(&card.id);
+    let stacked_note = stacked_on.as_ref().map(|below| {
+        format!(
+            "You are stacked on {} (branch {}, not merged yet): your branch starts from its tip. Open your merge request against {} — open_merge_request does that by default — so the reviewers see only your part.",
+            below.key, below.branch, below.branch
+        )
+    });
     let app2 = app.clone();
     let card2 = card.clone();
     let info = crate::blocking::run_blocking(move || {
@@ -79,14 +89,20 @@ pub async fn start<R: Runtime>(app: AppHandle<R>, card_id: String, cols: u16, ro
             (Some(p), Some(m)) => Some(format!("{p} — {m}")),
             (p, m) => p.or(m),
         };
+        let prompt = match (prompt, stacked_note) {
+            (Some(p), Some(n)) => Some(format!("{p} — {n}")),
+            (p, n) => p.or(n),
+        };
         let launch = super::AgentLaunch { agent, read_only: true, card: Some(tag), desk: None };
         crate::terminals::open_agent_terminal_with(app2, target, launch, InitCommand::Start, None, prompt, cols, rows)
     })
     .await??;
     with_conn(&app, |c| {
         if matches!(card.state.as_str(), "queued" | "done") {
-            cards::set_state(c, &card.id, "planning", "hangar", None, "opened")?;
+            let note = stacked_on.as_ref().map(|b| format!("opened, stacked on {}", b.key)).unwrap_or_else(|| "opened".into());
+            cards::set_state(c, &card.id, "planning", "hangar", None, &note)?;
         }
+        c.execute("UPDATE agent_cards SET waiting = NULL WHERE id = ?1", rusqlite::params![card.id]).map_err(|e| e.to_string())?;
         cards::attach(c, &card.id, Some(&session.id), Some(&info.id), info.session_uuid.as_deref())
     })?;
     changed(&app);
@@ -110,7 +126,14 @@ pub fn kick<R: Runtime>(app: &AppHandle<R>, agent_id: &str) {
         loop {
             let next = with_conn(&app, |c| {
                 let max = super::get(c, &agent_id)?.max_parallel;
-                Ok(cards::startable(c, &agent_id, max)?.into_iter().next())
+                let Some(next) = super::deps::startable(c, &agent_id, max)?.into_iter().next() else { return Ok(None) };
+                // Only a card that hasn't started yet takes a place in a stack;
+                // one coming back keeps its branch.
+                let card = cards::get(c, &next.card_id)?;
+                if card.conversation_id.is_none() {
+                    cards::set_stack(c, &card.id, next.stack.as_ref().map(|(on, _, _)| on.as_str()))?;
+                }
+                Ok(Some(next.card_id))
             });
             let Ok(Some(card_id)) = next else { break };
             if let Err(e) = start(app.clone(), card_id.clone(), COLS, ROWS).await {
@@ -125,6 +148,33 @@ pub fn kick<R: Runtime>(app: &AppHandle<R>, agent_id: &str) {
             guard.get_or_insert_with(HashSet::new).remove(&agent_id);
         }
     });
+}
+
+/// Pauses a card: its task goes from in progress to paused (one of the
+/// allowed moves) when it was working, its terminal closes and its
+/// conversation is kept. Says what happened to the task.
+pub fn pause_card<R: Runtime>(app: &AppHandle<R>, card: &Card, by: &str, note: &str) -> Result<Vec<String>, String> {
+    let map = with_conn(app, |c| Ok(cards::role_map(c, &card.project_id, &card.source_id)))?;
+    let mut said = Vec::new();
+    let mut status = None;
+    if card.state == "working" && card.source_kind == "clickup" && !map.is_empty() {
+        match tracker_for(app, card).and_then(|t| cards::move_task(card, &map, &t, Role::Paused, false)) {
+            Ok(m) => {
+                status = m.statuses.last().cloned();
+                said.push(format!("its task is now '{}'", status.clone().unwrap_or_default()));
+            }
+            Err(e) => said.push(format!("its task stays where it is ({e})")),
+        }
+    }
+    with_conn(app, |c| cards::set_state(c, &card.id, "paused", by, status.as_deref(), note))?;
+    if let Some(terminal) = card.terminal_id.as_deref() {
+        if crate::terminals::terminal_by_id(app, terminal).is_some() {
+            crate::terminals::close_terminal(app.clone(), terminal.to_string())?;
+        }
+    }
+    let _ = app.emit("agent-cards-changed", ());
+    kick(app, &card.agent_id);
+    Ok(said)
 }
 
 /// A terminal closed: its card frees the slot and the queue moves.
@@ -165,8 +215,20 @@ fn card_of<R: Runtime>(app: &AppHandle<R>, card_id: Option<&str>) -> Result<(Car
 
 /// Records a move and lets the queue go on.
 fn moved<R: Runtime>(app: &AppHandle<R>, card: &Card, m: &cards::Moved, by: &str) -> Result<(), String> {
-    with_conn(app, |c| cards::set_state(c, &card.id, m.to.card_state(), by, m.statuses.last().map(String::as_str), &m.statuses.join(" → ")))?;
+    with_conn(app, |c| {
+        cards::set_state(c, &card.id, m.to.card_state(), by, m.statuses.last().map(String::as_str), &m.statuses.join(" → "))?;
+        // What waits on this task sees the new status at once (spec 6).
+        if let Some(status) = m.statuses.last() {
+            c.execute(
+                "UPDATE task_status_seen SET status = ?4, read_at = ?5 WHERE project_id = ?1 AND source_id = ?2 AND external_id = ?3",
+                rusqlite::params![card.project_id, card.source_id, card.external_id, status, chrono::Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })?;
     changed(app);
+    super::deps::wake();
     if !matches!(m.to, Role::InProgress) {
         kick(app, &card.agent_id);
     }
@@ -263,6 +325,8 @@ pub async fn start_agent_cards<R: Runtime>(app: AppHandle<R>, agent_id: String, 
     let (made, agent_id) = made;
     changed(&app);
     kick(&app, &agent_id);
+    // Tells about dependencies to approve right away (spec 6).
+    super::deps::wake();
     Ok(made)
 }
 
@@ -563,6 +627,54 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(40));
         }
         assert!(tried.is_some_and(|n| n.starts_with("could not start")), "the queue moved on to the next card");
+        *TEST_API.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn a_dependency_going_back_pauses_the_card_and_letting_go_brings_it_back() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        use super::super::deps;
+        let conn = super::cards::tests::conn();
+        cards::save_role_map(&conn, "p1", "src", &RoleMap { todo: Some("backlog".into()), in_progress: Some("em andamento".into()), paused: Some("pausa".into()), in_review: Some("verificar".into()) }).unwrap();
+        // 9 (a card, working) waits on 8 (a colleague's task, done when it started).
+        let card = cards::enqueue(&conn, "a1", "p1", &NewCard { task: super::cards::tests::task("9"), branch: "feat/CU-9".into(), create: true, base_branch: None, notes: None, feature: None }).unwrap();
+        cards::set_state(&conn, &card.id, "working", "agent", Some("em andamento"), "").unwrap();
+        let mut eight = super::cards::tests::task("8");
+        eight.status = Some("backlog".into());
+        eight.status_kind = Some("open".into());
+        deps::record_seen(&conn, "p1", &eight).unwrap();
+        deps::decide_edges(&conn, "p1", &[deps::EdgeDecision { source_id: "src".into(), task_id: "9".into(), depends_on: "8".into(), state: "approved".into(), mode: None }]).unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(DbConnection(Mutex::new(conn)));
+        let handle = app.handle().clone();
+        let (api, status, log) = stand_in("em andamento");
+        *TEST_API.lock().unwrap() = Some(api);
+
+        // 8 went back to backlog: 9 stops, and its task goes to pausa.
+        deps::evaluate(&handle, "p1").unwrap();
+        let now = with_conn(&handle, |c| cards::get(c, &card.id)).unwrap();
+        assert_eq!(now.state, "paused");
+        assert!(now.dep_paused);
+        assert_eq!(now.waiting.as_deref(), Some("waits for CU-8 (backlog)"));
+        assert_eq!(*status.lock().unwrap(), "pausa");
+        assert!(log.lock().unwrap().iter().all(|l| l.starts_with("GET") || l.contains("/task/9")), "only its own task is written: {:?}", log.lock().unwrap());
+
+        // Still backlog: nothing changes.
+        deps::evaluate(&handle, "p1").unwrap();
+        assert_eq!(with_conn(&handle, |c| cards::get(c, &card.id)).unwrap().state, "paused");
+
+        // 8 is done: 9 goes back to the front of the queue by itself.
+        eight.status = Some("concluído".into());
+        eight.status_kind = Some("done".into());
+        with_conn(&handle, |c| deps::record_seen(c, "p1", &eight)).unwrap();
+        deps::evaluate(&handle, "p1").unwrap();
+        let now = with_conn(&handle, |c| cards::get(c, &card.id)).unwrap();
+        assert!(!now.dep_paused);
+        let requeued: bool = with_conn(&handle, |c| {
+            c.query_row("SELECT EXISTS (SELECT 1 FROM card_events WHERE card_id = ?1 AND to_state = 'queued' AND by_whom = 'hangar')", rusqlite::params![card.id], |r| r.get(0)).map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert!(requeued);
         *TEST_API.lock().unwrap() = None;
     }
 }

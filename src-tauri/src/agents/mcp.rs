@@ -184,7 +184,7 @@ pub fn tools() -> Value {
                 "properties": {
                     "title": { "type": "string" },
                     "body": { "type": "string", "description": "Markdown description. Omit to use the repository's template." },
-                    "base": { "type": "string", "description": "Target branch. Omit for the repository's default branch." }
+                    "base": { "type": "string", "description": "Target branch. Omit for your card's own target (the card it is stacked on, or the base it was given), else the repository's default branch." }
                 },
                 "required": ["title"],
                 "additionalProperties": false
@@ -549,9 +549,14 @@ fn call_tool<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &str, args: &V
                 return Err(format!("'{head}' wasn't pushed by a Hangar agent: push it with git_push first"));
             }
             let repo = crate::forges::parse_repo_from_url(&origin).ok_or("origin is not a GitHub or GitLab repository Hangar recognises")?;
+            // A card's merge request goes back where its branch came from: the
+            // card it's stacked on, or the base it was given (spec 6).
+            let card_target = grant.card_id.as_deref().and_then(|id| with_conn(app, |c| Ok(super::cards::get(c, id).ok().and_then(|card| super::cards::target_branch(c, &card)))).ok().flatten());
             let base = match arg(args, "base") {
                 Some(b) => b.to_string(),
-                None => crate::forges::default_branch(&repo, cwd).unwrap_or_else(|| crate::commands::pull_requests::detect_default_branch(cwd)),
+                None => card_target
+                    .filter(|b| b != &head)
+                    .unwrap_or_else(|| crate::forges::default_branch(&repo, cwd).unwrap_or_else(|| crate::commands::pull_requests::detect_default_branch(cwd))),
             };
             if base == head {
                 return Err(format!("the target branch is '{head}' itself: pass another base"));

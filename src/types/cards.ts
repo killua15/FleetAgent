@@ -37,6 +37,13 @@ export interface AgentCard {
   lastMessageAt: string | null;
   /** It asked the user something and waits for the answer. */
   asking: boolean;
+  /** The card it started stacked on (spec 6), and its key. */
+  stackedOn: string | null;
+  stackedOnKey: string | null;
+  /** Why it doesn't start: a dependency (spec 6). */
+  waiting: string | null;
+  /** Paused by Hangar for a dependency; it comes back by itself. */
+  depPaused: boolean;
 }
 
 export interface NewCard {

@@ -13,8 +13,11 @@ import { bySource as tasksBySource, containerOptions, filterTasks, statusOptions
 import { worktreeForTask } from '../lib/tasksPanel';
 import type { TaskWorktree } from '../types/gitPanel';
 import type { Agent } from '../types/agent';
-import { CARD_STATE_LABEL, type AgentCard, type FeatureLink } from '../types/cards';
+import type { AgentCard, FeatureLink } from '../types/cards';
 import { proposeFeature } from '../lib/cardFeature';
+import { cardChip, waitingText } from '../lib/deps';
+import { DependenciesDialog } from '../components/DependenciesDialog';
+import type { GraphView } from '../types/deps';
 import styles from './TaskBoard.module.css';
 
 /**
@@ -50,6 +53,8 @@ export function TaskBoard() {
   // like the project and the account it sits next to.
   const [notes, setNotes] = useState('');
   const [opening, setOpening] = useState(false);
+  // Spec 6: the dependencies among the chosen tasks, to approve first.
+  const [depsFor, setDepsFor] = useState<{ sourceId: string; externalId: string }[] | null>(null);
   // Which tasks already have a worktree somewhere — sending one of those goes
   // back into it rather than cutting a second.
   const [worktrees, setWorktrees] = useState<TaskWorktree[]>([]);
@@ -162,7 +167,26 @@ export function TaskBoard() {
 
   const cardFor = (task: BoardTask) => cards.find((c) => c.sourceId === task.sourceId && c.externalId === task.externalId);
 
+  /** Before giving tasks to an agent: if they carry dependencies nobody
+   * approved yet (or a cycle), show them first. */
   const sendToAgent = async () => {
+    if (!agentId || !projectId || chosen.length === 0) return;
+    const refs = chosen.map((t) => ({ sourceId: t.sourceId, externalId: t.externalId }));
+    try {
+      const view = await invoke<GraphView>('dependency_graph', { projectId, tasks: refs });
+      if (view.proposed > 0 || view.cycles.length > 0) {
+        setDepsFor(refs);
+        return;
+      }
+    } catch (e) {
+      // Not being able to read the graph doesn't stop the cards: the queue
+      // still checks the dependencies it knows before starting any.
+      console.warn('dependency graph', e);
+    }
+    return giveToAgent();
+  };
+
+  const giveToAgent = async () => {
     if (!agentId || !projectId || chosen.length === 0) return;
     setOpening(true);
     try {
@@ -228,6 +252,17 @@ export function TaskBoard() {
   return (
     <div className={styles.screen}>
       <AppTopBar />
+      {projectId && depsFor && (
+        <DependenciesDialog
+          open
+          projectId={projectId}
+          tasks={depsFor}
+          extra={all.map((t) => ({ sourceId: t.sourceId, externalId: t.externalId, key: t.key, title: t.title }))}
+          confirmLabel="Aprobar y dar al agente"
+          onDone={() => giveToAgent()}
+          onOpenChange={(o) => !o && setDepsFor(null)}
+        />
+      )}
 
       <div className={styles.head}>
         <button className={styles.backLink} onClick={() => navigate('terminals')}>
@@ -330,14 +365,14 @@ export function TaskBoard() {
                   <span
                     className={styles.card}
                     style={{ borderColor: agent?.color }}
-                    title={`${agent?.name ?? 'agent'} · ${card.branch}${card.lastStatus ? ` · ${card.lastStatus}` : ''}${card.lastMessage ? `\n\n${card.lastMessage.slice(0, 400)}` : ''}\n\nclick to open its terminal`}
+                    title={`${agent?.name ?? 'agent'} · ${card.branch}${card.lastStatus ? ` · ${card.lastStatus}` : ''}${card.waiting ? `\n${waitingText(card.waiting)}` : ''}${card.lastMessage ? `\n\n${card.lastMessage.slice(0, 400)}` : ''}\n\nclick to open its terminal`}
                     onClick={(e) => {
                       e.stopPropagation();
                       openCard(card);
                     }}
                   >
                     <span className={styles.cardDot} style={{ background: agent?.color }} />
-                    {agent?.name ?? 'agent'} · {card.asking ? 'te pregunta' : CARD_STATE_LABEL[card.state]}
+                    {agent?.name ?? 'agent'} · {cardChip(card)}
                     {card.queuePosition ? ` ${card.queuePosition}.º` : ''}
                   </span>
                 );

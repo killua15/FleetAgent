@@ -5,7 +5,7 @@
 //! tools: it works through the desk tools of the Hangar MCP server below,
 //! which act on the agent's own cards in that project only.
 
-use super::cards::{self, Card, NewCard, Role};
+use super::cards::{self, Card, NewCard};
 use super::mcp::Grant;
 use crate::db::DbConnection;
 use crate::terminals::{InitCommand, TargetKind, TerminalInfo, TerminalTarget};
@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 /// The desk tools, by name.
-pub const TOOLS: [&str; 6] = ["board", "cards", "give_cards", "tell_card", "pause_card", "resume_card"];
+pub const TOOLS: [&str; 8] = ["board", "cards", "give_cards", "tell_card", "pause_card", "resume_card", "dependencies", "propose_dependency"];
 
 /// Tools a desk never gets, refused even if called by name.
 pub const DENIED: [&str; 4] = ["git_fetch", "git_push", "open_merge_request", "task_status"];
@@ -79,6 +79,16 @@ pub fn tool_defs() -> Vec<Value> {
         json!({ "name": "resume_card", "description": "Resume one of your cards in its own conversation: now if a slot is free, otherwise first in your queue.",
             "inputSchema": { "type": "object", "properties": { "key": key }, "required": ["key"], "additionalProperties": false },
             "annotations": { "title": "Resume a card", "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false } }),
+        json!({ "name": "dependencies", "description": "The dependency graph around your cards in this project: which task waits on which, where each arrow comes from (tracker, subtask order, an agent, the user), which are approved, proposed or rejected, each task's status, and why a card waits (or what it's stacked on). Read only.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": { "title": "Dependencies", "readOnlyHint": true, "openWorldHint": true } }),
+        json!({ "name": "propose_dependency", "description": "Propose that a task waits on another (for example, it uses a table the other creates). Only proposes: the user approves or rejects it in Hangar, and the cards involved wait until then. You can't approve it, and an arrow the user rejected can't be proposed again.",
+            "inputSchema": { "type": "object", "properties": {
+                "task": { "type": "string", "description": "The key of the task that waits" },
+                "depends_on": { "type": "string", "description": "The key of the task it waits on" },
+                "reason": { "type": "string", "description": "Why, in one sentence the user will read" } },
+                "required": ["task", "depends_on", "reason"], "additionalProperties": false },
+            "annotations": { "title": "Propose a dependency", "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false } }),
     ]
 }
 
@@ -245,8 +255,54 @@ pub fn call<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &str, args: &Va
         },
         "pause_card" => key().and_then(|k| pause(app, grant, project, k)),
         "resume_card" => key().and_then(|k| resume(app, grant, project, k, None)),
+        "dependencies" => dependencies(app, project),
+        "propose_dependency" => {
+            let text = |name: &str| args.get(name).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+            match (text("task"), text("depends_on"), text("reason")) {
+                (Some(task), Some(on), Some(reason)) => propose_dependency(app, project, &task, &on, &reason),
+                _ => Err("give the task, the task it waits on, and why".to_string()),
+            }
+        }
         _ => return None,
     })
+}
+
+fn dependencies<R: Runtime>(app: &AppHandle<R>, project: &str) -> Result<String, String> {
+    if let Err(e) = super::deps::refresh(app, project) {
+        log::info!("desk: reading the tasks failed ({e}); using the last read");
+    }
+    let view = with_conn(app, |c| super::deps::graph(c, project, &[]))?;
+    Ok(super::deps::describe(&view))
+}
+
+/// A task of the project by its key (or id), as the last read saw it.
+fn task_by_key(conn: &Connection, project: &str, key: &str) -> Result<Option<(String, String)>, String> {
+    conn.query_row(
+        "SELECT source_id, external_id FROM task_status_seen WHERE project_id = ?1 AND (key = ?2 COLLATE NOCASE OR external_id = ?2) LIMIT 1",
+        params![project, key],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+fn propose_dependency<R: Runtime>(app: &AppHandle<R>, project: &str, task: &str, on: &str, reason: &str) -> Result<String, String> {
+    let find = |key: &str| with_conn(app, |c| task_by_key(c, project, key));
+    if find(task)?.is_none() || find(on)?.is_none() {
+        // Not read yet: read the board once.
+        let _ = super::deps::refresh(app, project);
+    }
+    let (source, task_id) = find(task)?.ok_or_else(|| format!("{task} isn't a task Hangar has read in this project"))?;
+    let (on_source, on_id) = find(on)?.ok_or_else(|| format!("{on} isn't a task Hangar has read in this project"))?;
+    if source != on_source {
+        return Err("both tasks have to be in the same tracker".into());
+    }
+    let added = with_conn(app, |c| super::deps::propose(c, project, &source, &task_id, &on_id, reason))?;
+    if !added {
+        return Ok(format!("{task} waiting on {on} is already known: see `dependencies`."));
+    }
+    super::deps::evaluate(app, project)?;
+    Ok(format!("Proposed: {task} waits on {on}. The user approves or rejects it in Hangar; until then the cards involved wait."))
 }
 
 fn board<R: Runtime>(app: &AppHandle<R>, grant: &Grant, project: &str) -> Result<String, String> {
@@ -289,6 +345,12 @@ pub fn describe_card(card: &Card, question: Option<&str>) -> String {
     }
     if let Some(status) = &card.last_status {
         line.push_str(&format!(" · tracker: {status}"));
+    }
+    if let Some(why) = &card.waiting {
+        line.push_str(&format!(" · waits: {why}"));
+    }
+    if let Some(below) = &card.stacked_on_key {
+        line.push_str(&format!(" · stacked on {below}"));
     }
     line.push_str(&format!(" · branch {}", card.branch));
     line.push_str(if card.terminal_id.is_some() { " · session open" } else { " · session closed" });
@@ -344,10 +406,23 @@ fn give<R: Runtime>(app: &AppHandle<R>, grant: &Grant, project: &str, keys: &[St
         made.push(with_conn(app, |c| cards::enqueue(c, &grant.agent_id, project, &new))?);
     }
     if !made.is_empty() {
+        // Say now which ones wait on a dependency (spec 6).
+        let _ = with_conn(app, |c| {
+            let max = super::get(c, &grant.agent_id)?.max_parallel;
+            super::deps::startable(c, &grant.agent_id, max)
+        });
+        made = made.into_iter().map(|card| with_conn(app, |c| cards::get(c, &card.id)).unwrap_or(card)).collect();
         let _ = app.emit("agent-cards-changed", ());
         super::board::kick(app, &grant.agent_id);
+        super::deps::wake();
     }
-    let mut out: Vec<String> = made.iter().map(|c| format!("{} is your card now ({}).", c.key, c.state)).collect();
+    let mut out: Vec<String> = made
+        .iter()
+        .map(|c| match &c.waiting {
+            Some(why) => format!("{} is your card now; it waits: {why}.", c.key),
+            None => format!("{} is your card now ({}).", c.key, c.state),
+        })
+        .collect();
     if !missing.is_empty() {
         out.push(format!("Not on the board: {}.", missing.join(", ")));
     }
@@ -376,33 +451,13 @@ fn tell<R: Runtime>(app: &AppHandle<R>, grant: &Grant, project: &str, key: &str,
 }
 
 fn pause<R: Runtime>(app: &AppHandle<R>, grant: &Grant, project: &str, key: &str) -> Result<String, String> {
-    let (card, map) = with_conn(app, |c| {
-        let card = cards::by_key(c, &grant.agent_id, project, key)?;
-        let map = cards::role_map(c, &card.project_id, &card.source_id);
-        Ok((card, map))
-    })?;
+    let card = with_conn(app, |c| cards::by_key(c, &grant.agent_id, project, key))?;
     if matches!(card.state.as_str(), "done" | "paused") && card.terminal_id.is_none() {
         return Ok(format!("{} is already {}.", card.key, card.state));
     }
-    let mut said = Vec::new();
-    let mut status = None;
-    if card.state == "working" && card.source_kind == "clickup" && !map.is_empty() {
-        match super::board::tracker_for(app, &card).and_then(|t| cards::move_task(&card, &map, &t, Role::Paused, false)) {
-            Ok(m) => {
-                status = m.statuses.last().cloned();
-                said.push(format!("its task is now '{}'", status.clone().unwrap_or_default()));
-            }
-            Err(e) => said.push(format!("its task stays where it is ({e})")),
-        }
-    }
-    with_conn(app, |c| cards::set_state(c, &card.id, "paused", "agent", status.as_deref(), "paused from the desk"))?;
-    if let Some(terminal) = card.terminal_id.as_deref() {
-        if crate::terminals::terminal_by_id(app, terminal).is_some() {
-            crate::terminals::close_terminal(app.clone(), terminal.to_string())?;
-        }
-    }
-    let _ = app.emit("agent-cards-changed", ());
-    super::board::kick(app, &grant.agent_id);
+    let said = super::board::pause_card(app, &card, "agent", "paused from the desk")?;
+    // Paused by hand: it doesn't come back by itself.
+    with_conn(app, |c| c.execute("UPDATE agent_cards SET dep_paused = 0 WHERE id = ?1", rusqlite::params![card.id]).map_err(|e| e.to_string()))?;
     Ok(format!("{} is paused; its conversation is kept{}.", card.key, said.iter().map(|s| format!(", {s}")).collect::<String>()))
 }
 
@@ -424,6 +479,9 @@ fn resume<R: Runtime>(app: &AppHandle<R>, grant: &Grant, project: &str, key: &st
     let _ = app.emit("agent-cards-changed", ());
     super::board::kick(app, &grant.agent_id);
     let told = if message.is_some() { " with your message" } else { "" };
+    if let Some(why) = with_conn(app, |c| cards::get(c, &card.id))?.waiting {
+        return Ok(format!("{} is first in your queue, but it waits: {why}. It reopens{told} by itself when that allows it.", card.key));
+    }
     Ok(if starts_now {
         format!("{} is reopening in its own conversation{told}.", card.key)
     } else {
