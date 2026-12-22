@@ -465,6 +465,165 @@ pub(crate) fn feature_options_for(db: &DbConnection, project_id: &str) -> Result
     Ok(super::recall::feature_options(&entries, repo.as_deref(), &sources, &super::recall::OutlineReader))
 }
 
+// ------------------------------------------------------------- by hand
+
+/// Pauses a card by hand (the desk, the card's button, the phone): it doesn't
+/// come back by itself when a dependency allows it. Says what happened.
+pub fn pause_by_hand<R: Runtime>(app: &AppHandle<R>, card: &Card, by: &str, note: &str) -> Result<String, String> {
+    if matches!(card.state.as_str(), "done" | "paused") && card.terminal_id.is_none() {
+        return Ok(format!("{} is already {}.", card.key, card.state));
+    }
+    let said = pause_card(app, card, by, note)?;
+    with_conn(app, |c| c.execute("UPDATE agent_cards SET dep_paused = 0 WHERE id = ?1", rusqlite::params![card.id]).map_err(|e| e.to_string()))?;
+    Ok(format!("{} is paused; its conversation is kept{}.", card.key, said.iter().map(|s| format!(", {s}")).collect::<String>()))
+}
+
+/// Puts a card first in its agent's queue: it reopens in its own
+/// conversation now if a slot is free, else when one frees up. `told` is
+/// added to the answer when a message waits for it.
+pub fn resume_by_hand<R: Runtime>(app: &AppHandle<R>, card: &Card, by: &str, told: &str) -> Result<String, String> {
+    if card.terminal_id.as_deref().and_then(|id| crate::terminals::terminal_by_id(app, id)).is_some() {
+        return Ok(format!("{} is already open.", card.key));
+    }
+    let starts_now = with_conn(app, |c| {
+        cards::queue_first(c, &card.id, by)?;
+        let max = super::get(c, &card.agent_id)?.max_parallel;
+        Ok(cards::startable(c, &card.agent_id, max)?.contains(&card.id))
+    })?;
+    changed(app);
+    kick(app, &card.agent_id);
+    if let Some(why) = with_conn(app, |c| cards::get(c, &card.id))?.waiting {
+        return Ok(format!("{} is first in the queue, but it waits: {why}. It reopens{told} by itself when that allows it.", card.key));
+    }
+    Ok(if starts_now {
+        format!("{} is reopening in its own conversation{told}.", card.key)
+    } else {
+        format!("No free slot: {} is first in the queue and reopens{told} when one frees up.", card.key)
+    })
+}
+
+#[tauri::command]
+pub fn pause_agent_card<R: Runtime>(app: AppHandle<R>, card_id: String) -> Result<String, String> {
+    let card = with_conn(&app, |c| cards::get(c, &card_id))?;
+    pause_by_hand(&app, &card, "user", "paused by hand")
+}
+
+#[tauri::command]
+pub fn resume_agent_card<R: Runtime>(app: AppHandle<R>, card_id: String) -> Result<String, String> {
+    let card = with_conn(&app, |c| cards::get(c, &card_id))?;
+    resume_by_hand(&app, &card, "user", "")
+}
+
+// ------------------------------------------------------------- phone
+
+/// The longest agent text a card carries to the phone.
+const REMOTE_TEXT: usize = 1500;
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgent {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+}
+
+/// A card as the phone sees it (spec 10): no task body, no paths, the agent's
+/// words redacted and cut.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteCard {
+    pub id: String,
+    pub agent_id: String,
+    pub project_id: String,
+    pub key: String,
+    pub title: String,
+    pub url: String,
+    pub branch: String,
+    pub state: String,
+    pub last_status: Option<String>,
+    pub queue_position: Option<usize>,
+    pub open: bool,
+    pub asking: bool,
+    pub waiting: Option<String>,
+    pub dep_paused: bool,
+    pub stacked_on_key: Option<String>,
+    pub mr_number: Option<i64>,
+    pub pending_threads: i64,
+    pub fixing: bool,
+    pub sync_state: Option<String>,
+    pub sync_note: Option<String>,
+    pub last_message: Option<String>,
+    pub last_message_at: Option<String>,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteBoard {
+    pub agents: Vec<RemoteAgent>,
+    pub cards: Vec<RemoteCard>,
+    /// Pending questions, newest first.
+    pub questions: Vec<super::questions::Question>,
+}
+
+/// Redacted and cut to `REMOTE_TEXT` characters, on a character boundary.
+fn for_phone(text: &str) -> String {
+    let clean = crate::bridge::redact::redact(text);
+    match clean.char_indices().nth(REMOTE_TEXT) {
+        Some((at, _)) => format!("{}…", &clean[..at]),
+        None => clean,
+    }
+}
+
+pub fn remote_board(conn: &Connection, project_id: Option<&str>) -> Result<RemoteBoard, String> {
+    let cards: Vec<RemoteCard> = cards::list(conn, None, project_id)?
+        .into_iter()
+        .map(|c| RemoteCard {
+            open: c.terminal_id.is_some(),
+            last_message: c.last_message.as_deref().map(for_phone),
+            notes: c.notes.as_deref().map(for_phone),
+            id: c.id,
+            agent_id: c.agent_id,
+            project_id: c.project_id,
+            key: c.key,
+            title: c.title,
+            url: c.url,
+            branch: c.branch,
+            state: c.state,
+            last_status: c.last_status,
+            queue_position: c.queue_position,
+            asking: c.asking,
+            waiting: c.waiting,
+            dep_paused: c.dep_paused,
+            stacked_on_key: c.stacked_on_key,
+            mr_number: c.mr_number,
+            pending_threads: c.pending_threads,
+            fixing: c.fixing,
+            sync_state: c.sync_state,
+            sync_note: c.sync_note,
+            last_message_at: c.last_message_at,
+        })
+        .collect();
+    let with_cards: HashSet<&str> = cards.iter().map(|c| c.agent_id.as_str()).collect();
+    let agents = super::list(conn)?
+        .into_iter()
+        .filter(|a| project_id.is_none() || with_cards.contains(a.id.as_str()))
+        .map(|a| RemoteAgent { id: a.id, name: a.name, color: a.color })
+        .collect();
+    let questions = super::questions::list(conn, true)?
+        .into_iter()
+        .filter(|q| project_id.is_none() || q.card_id.as_deref().is_some_and(|id| cards.iter().any(|c| c.id == id)))
+        .collect();
+    Ok(RemoteBoard { agents, cards, questions })
+}
+
+/// The board for the phone, in one call (spec 10). Reads only.
+#[tauri::command]
+pub fn agent_board_remote(db: tauri::State<DbConnection>, project_id: Option<String>) -> Result<RemoteBoard, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    remote_board(&conn, project_id.as_deref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,12 +697,23 @@ mod tests {
             panic!("the question never arrived");
         };
 
+        // The phone hears of it at once (spec 10), with the whole question.
+        let heard = std::sync::Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink = heard.clone();
+        tauri::Listener::listen(&handle, "agent-question", move |e| sink.lock().unwrap().push(serde_json::from_str(e.payload()).unwrap()));
+
         // Answered from Hangar: the hook gets the answer, the task pauses
         // while it waits and comes back after.
         let (h, g, i) = (handle.clone(), grant.clone(), input.clone());
         let hook = std::thread::spawn(move || questions::ask_for(&h, &g, &i, std::time::Duration::from_secs(10)));
         let asked = wait_for_pending(&handle);
         assert_eq!(*status.lock().unwrap(), "pausa");
+        {
+            let heard = heard.lock().unwrap();
+            assert_eq!(heard.len(), 1, "one event per question");
+            assert_eq!((heard[0]["id"].as_str(), heard[0]["cardKey"].as_str()), (Some(asked.id.as_str()), Some("CU-9")));
+            assert_eq!(heard[0]["questions"][0]["question"], "api or core?");
+        }
         let now = with_conn(&handle, |c| cards::get(c, &card.id)).unwrap();
         assert!(now.asking);
         assert_eq!(now.state, "working", "it keeps its slot while it waits");
@@ -688,5 +858,87 @@ mod tests {
         .unwrap();
         assert!(requeued);
         *TEST_API.lock().unwrap() = None;
+    }
+    fn agent(conn: &Connection, max_parallel: i64) -> super::super::Agent {
+        conn.execute_batch("INSERT OR IGNORE INTO accounts VALUES ('acc1');").unwrap();
+        super::super::save(
+            conn,
+            super::super::AgentInput {
+                id: None,
+                slug: "phone-dev".into(),
+                name: "Phone Dev".into(),
+                color: "#2dd4bf".into(),
+                account_id: Some("acc1".into()),
+                model: None,
+                effort: None,
+                role_prompt: String::new(),
+                skills: vec![],
+                dirs: vec![],
+                max_parallel,
+                domains: vec![],
+                remote_control: false,
+                heartbeat_minutes: 10,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_phone_board_carries_no_task_body_and_redacts_the_agents_words() {
+        use serde_json::json;
+        let conn = super::cards::tests::conn();
+        let dev = agent(&conn, 2);
+        let new = |id: &str| NewCard { task: super::cards::tests::task(id), branch: format!("feat/CU-{id}"), create: true, base_branch: None, notes: Some("token: abc123secret".into()), feature: None };
+        let card = cards::enqueue(&conn, &dev.id, "p1", &new("9")).unwrap();
+        let long = format!("Done. The key is sk-ant-{} and {}", "a".repeat(40), "x".repeat(3000));
+        conn.execute("UPDATE agent_cards SET last_message = ?2 WHERE id = ?1", rusqlite::params![card.id, long]).unwrap();
+        super::super::questions::record(&conn, "q1", "t1", Some(&card.id), &dev.id, &json!([{ "question": "api or core?" }])).unwrap();
+
+        let board = remote_board(&conn, Some("p1")).unwrap();
+        assert_eq!(board.agents.len(), 1);
+        assert_eq!(board.agents[0].name, "Phone Dev");
+        let c = &board.cards[0];
+        let text = c.last_message.clone().unwrap();
+        assert!(!text.contains("sk-ant-") && text.contains("[redacted]"), "secrets don't cross the bridge");
+        assert!(text.chars().count() <= REMOTE_TEXT + 1 && text.ends_with('…'), "cut to fit the channel");
+        assert_eq!(c.notes.as_deref(), Some("token: [redacted]"));
+        assert!(c.asking, "the card shows it's asking");
+        assert_eq!(board.questions.len(), 1);
+        let raw = serde_json::to_value(&board).unwrap();
+        assert!(raw["cards"][0].get("taskJson").is_none() && raw["cards"][0].get("terminalId").is_none(), "no task body, no terminal id");
+        // Another project sees none of it.
+        let other = remote_board(&conn, Some("p2")).unwrap();
+        assert!(other.cards.is_empty() && other.agents.is_empty() && other.questions.is_empty());
+    }
+
+    #[test]
+    fn pausing_and_resuming_by_id_is_what_the_desk_does() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = super::cards::tests::conn();
+        let dev = agent(&conn, 1);
+        let new = |id: &str| NewCard { task: super::cards::tests::task(id), branch: format!("feat/CU-{id}"), create: true, base_branch: None, notes: None, feature: None };
+        // One card holds the only slot (working, terminal open).
+        let busy = cards::enqueue(&conn, &dev.id, "p1", &new("1")).unwrap();
+        cards::set_state(&conn, &busy.id, "working", "agent", None, "").unwrap();
+        conn.execute("INSERT INTO open_terminals VALUES ('t1')", []).unwrap();
+        cards::attach(&conn, &busy.id, None, Some("t1"), None).unwrap();
+        let card = cards::enqueue(&conn, &dev.id, "p1", &new("2")).unwrap();
+        conn.execute("UPDATE agent_cards SET dep_paused = 1 WHERE id = ?1", rusqlite::params![card.id]).unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(DbConnection(Mutex::new(conn)));
+        let handle = app.handle().clone();
+
+        let said = pause_agent_card(handle.clone(), card.id.clone()).unwrap();
+        assert!(said.contains("CU-2 is paused"), "{said}");
+        let paused = with_conn(&handle, |c| cards::get(c, &card.id)).unwrap();
+        assert_eq!((paused.state.as_str(), paused.dep_paused), ("paused", false), "by hand: it doesn't come back by itself");
+        assert!(pause_agent_card(handle.clone(), card.id.clone()).unwrap().contains("already paused"));
+
+        let said = resume_agent_card(handle.clone(), card.id.clone()).unwrap();
+        assert!(said.contains("No free slot") && said.contains("first in the queue"), "{said}");
+        let back = with_conn(&handle, |c| cards::get(c, &card.id)).unwrap();
+        assert_eq!(back.state, "queued");
+        let listed = with_conn(&handle, |c| cards::list(c, Some(&dev.id), None)).unwrap();
+        assert_eq!(listed.iter().find(|c| c.id == card.id).unwrap().queue_position, Some(1), "first in the queue");
     }
 }

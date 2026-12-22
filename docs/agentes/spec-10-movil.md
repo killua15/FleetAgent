@@ -1,6 +1,6 @@
 # Spec 10 · Móvil
 
-Estado: **aprobada 22-12-2026** · pendiente de implementar · depende de la spec 5 · plan completo en `agentes-plan.html` (fase 4)
+Estado: **aprobada e implementada 22-12-2026** en la rama `feat/agents` (el lado de Hangar; las pantallas son del repo móvil, y la prueba con Remote Control y tu teléfono está pendiente) · depende de la spec 5 · plan completo en `agentes-plan.html` (fase 4)
 
 **Es opcional y por agente.** Nada de esto se enciende solo: cada agente tiene sus casillas en su ficha, apagadas por defecto. Sirve igual para cualquier proyecto, cuenta o gestor de tareas.
 

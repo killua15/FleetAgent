@@ -498,41 +498,17 @@ fn tell<R: Runtime>(app: &AppHandle<R>, grant: &Grant, project: &str, key: &str,
 
 fn pause<R: Runtime>(app: &AppHandle<R>, grant: &Grant, project: &str, key: &str) -> Result<String, String> {
     let card = with_conn(app, |c| cards::by_key(c, &grant.agent_id, project, key))?;
-    if matches!(card.state.as_str(), "done" | "paused") && card.terminal_id.is_none() {
-        return Ok(format!("{} is already {}.", card.key, card.state));
-    }
-    let said = super::board::pause_card(app, &card, "agent", "paused from the desk")?;
-    // Paused by hand: it doesn't come back by itself.
-    with_conn(app, |c| c.execute("UPDATE agent_cards SET dep_paused = 0 WHERE id = ?1", rusqlite::params![card.id]).map_err(|e| e.to_string()))?;
-    Ok(format!("{} is paused; its conversation is kept{}.", card.key, said.iter().map(|s| format!(", {s}")).collect::<String>()))
+    super::board::pause_by_hand(app, &card, "agent", "paused from the desk")
 }
 
 fn resume<R: Runtime>(app: &AppHandle<R>, grant: &Grant, project: &str, key: &str, message: Option<&str>) -> Result<String, String> {
     let card = with_conn(app, |c| cards::by_key(c, &grant.agent_id, project, key))?;
-    if card.terminal_id.as_deref().and_then(|id| crate::terminals::terminal_by_id(app, id)).is_some() {
-        return Ok(format!("{} is already open.", card.key));
-    }
     if let Some(text) = message {
-        if let Ok(mut pending) = PENDING.lock() {
-            pending.get_or_insert_with(HashMap::new).insert(card.id.clone(), text.split_whitespace().collect::<Vec<_>>().join(" "));
+        if card.terminal_id.as_deref().and_then(|id| crate::terminals::terminal_by_id(app, id)).is_none() {
+            leave_message(&card.id, text);
         }
     }
-    let starts_now = with_conn(app, |c| {
-        cards::queue_first(c, &card.id, "agent")?;
-        let max = super::get(c, &grant.agent_id)?.max_parallel;
-        Ok(cards::startable(c, &grant.agent_id, max)?.contains(&card.id))
-    })?;
-    let _ = app.emit("agent-cards-changed", ());
-    super::board::kick(app, &grant.agent_id);
-    let told = if message.is_some() { " with your message" } else { "" };
-    if let Some(why) = with_conn(app, |c| cards::get(c, &card.id))?.waiting {
-        return Ok(format!("{} is first in your queue, but it waits: {why}. It reopens{told} by itself when that allows it.", card.key));
-    }
-    Ok(if starts_now {
-        format!("{} is reopening in its own conversation{told}.", card.key)
-    } else {
-        format!("No free slot: {} is first in your queue and reopens{told} when one frees up.", card.key)
-    })
+    super::board::resume_by_hand(app, &card, "agent", if message.is_some() { " with your message" } else { "" })
 }
 
 // ---------------------------------------------------------------- commands

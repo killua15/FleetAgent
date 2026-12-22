@@ -229,6 +229,11 @@ pub(crate) fn ask_for<R: Runtime>(app: &AppHandle<R>, grant: &Grant, input: &Val
         None => format!("{} asks", grant.agent_name),
     };
     crate::notifications::record(app, crate::notifications::kind::QUESTION, |s| s.notify_session_waiting, &title, &describe(&questions), crate::notifications::Target::new("question", id.clone()));
+    // The whole question, for the phone (spec 10): answered there at once,
+    // without waiting for the terminal dialog.
+    if let Ok(question) = with_conn(app, |c| get(c, &id)) {
+        let _ = app.emit("agent-question", &question);
+    }
     changed(app);
 
     let answer = rx.recv_timeout(wait);

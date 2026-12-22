@@ -125,6 +125,26 @@ mod tests {
         }
     }
 
+    /// Spec 10: the phone reads the agents' board and answers their
+    /// questions, with no power the desktop doesn't give: nothing merges,
+    /// approves, moves tasks, decides dependencies, starts or removes cards.
+    #[test]
+    fn the_phone_gets_the_board_but_no_new_powers() {
+        for read in ["agent_board_remote", "list_agent_questions", "get_agent_question", "dependency_graph", "merge_verdict"] {
+            assert!(authorize(read, Level::Watch).is_ok(), "{read} is for watching");
+        }
+        for act in ["answer_agent_question", "pause_agent_card", "resume_agent_card", "check_card_now"] {
+            assert!(authorize(act, Level::Watch).is_err(), "watching can't {act}");
+            assert!(authorize(act, Level::Steer).is_ok(), "{act} is steering");
+        }
+        for never in ["merge_request_merge", "task_status", "decide_dependencies", "start_agent_cards", "remove_agent_card", "save_integration_policy", "save_dep_rules", "save_task_roles", "resolve_proposed_decision"] {
+            assert!(authorize(never, Level::Launch).is_err(), "`{never}` must stay out of a phone's reach");
+        }
+        for name in table().keys() {
+            assert!(!name.contains("approve") && !name.starts_with("save_"), "`{name}` would give the phone a new power");
+        }
+    }
+
     /// The raw terminal stream is for the user's own machines only.
     #[test]
     fn the_raw_terminal_is_out_of_a_phones_reach() {

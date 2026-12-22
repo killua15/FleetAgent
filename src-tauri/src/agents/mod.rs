@@ -477,4 +477,25 @@ mod tests {
         orphan.agent.account_id = None;
         assert!(orphan.account_id().unwrap_err().contains("no account"));
     }
+
+    /// Spec 10: with Remote Control on, a card and a desk show in the Claude
+    /// app as «<agent> · <task>» and «<agent> · Desk». The question hook is in
+    /// the terminal's settings either way (`mcp::hooks` takes only the port),
+    /// so the two live in the same session.
+    #[test]
+    fn remote_control_names_cards_and_desks_and_keeps_the_question_hook() {
+        let conn = conn();
+        let mut agent = save(&conn, input("dev-tms")).unwrap();
+        agent.remote_control = true;
+        let card = AgentLaunch { agent: agent.clone(), read_only: true, card: Some(CardTag { id: "c1".into(), key: "CU-102".into() }), desk: None };
+        let args = card.cli_args("tms-server");
+        let at = args.iter().position(|a| a == "--remote-control").expect("remote control on");
+        assert_eq!(args[at + 1], "Dev TMS · CU-102");
+        assert!(args.windows(2).any(|w| w[0] == "--name" && w[1] == "Dev TMS · CU-102"));
+        let desk = AgentLaunch { agent, read_only: true, card: None, desk: Some("p1".into()) };
+        let args = desk.cli_args("tms-server");
+        assert_eq!(args[args.iter().position(|a| a == "--remote-control").unwrap() + 1], "Dev TMS · Desk");
+        let hooks = mcp::hooks(4242);
+        assert_eq!(hooks["PreToolUse"][0]["matcher"], "AskUserQuestion");
+    }
 }
