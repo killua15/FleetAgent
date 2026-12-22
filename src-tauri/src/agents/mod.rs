@@ -16,6 +16,7 @@ pub mod activity;
 pub mod cli;
 pub mod commands;
 pub mod ipc;
+pub mod sandbox;
 pub mod workplace;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -48,6 +49,10 @@ pub struct Agent {
     pub dirs: Vec<String>,
     /// How many cards it may run at once. Stored now, used by the board.
     pub max_parallel: i64,
+    /// Hosts its commands may reach besides the package registries
+    /// (`sandbox::DEFAULT_DOMAINS`). Never a code host.
+    #[serde(default)]
+    pub domains: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -68,6 +73,8 @@ pub struct AgentInput {
     pub skills: Vec<String>,
     pub dirs: Vec<String>,
     pub max_parallel: i64,
+    #[serde(default)]
+    pub domains: Vec<String>,
 }
 
 /// The longest slug accepted. Long enough for `dev-tms-backend-review`, short
@@ -116,6 +123,9 @@ pub fn validate(input: &AgentInput) -> Result<(), String> {
     if !(1..=10).contains(&input.max_parallel) {
         return Err("parallel cards must be between 1 and 10".to_string());
     }
+    // The project's own remotes are checked again at every launch; here only
+    // the public code hosts are known.
+    sandbox::validate_domains(&input.domains, &[])?;
     Ok(())
 }
 
@@ -136,10 +146,11 @@ fn row_to_agent(row: &rusqlite::Row) -> rusqlite::Result<Agent> {
         max_parallel: row.get(10)?,
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
+        domains: serde_json::from_str(&row.get::<_, String>(13)?).unwrap_or_default(),
     })
 }
 
-const COLUMNS: &str = "id, slug, name, color, account_id, model, effort, role_prompt, skills_json, dirs_json, max_parallel, created_at, updated_at";
+const COLUMNS: &str = "id, slug, name, color, account_id, model, effort, role_prompt, skills_json, dirs_json, max_parallel, created_at, updated_at, domains_json";
 
 pub fn list(conn: &Connection) -> Result<Vec<Agent>, String> {
     let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM agents ORDER BY name COLLATE NOCASE")).map_err(|e| e.to_string())?;
@@ -171,6 +182,7 @@ pub fn save(conn: &Connection, input: AgentInput) -> Result<Agent, String> {
     let now = chrono::Utc::now().to_rfc3339();
     let skills = serde_json::to_string(&input.skills).map_err(|e| e.to_string())?;
     let dirs = serde_json::to_string(&input.dirs).map_err(|e| e.to_string())?;
+    let domains = serde_json::to_string(&sandbox::validate_domains(&input.domains, &[])?).map_err(|e| e.to_string())?;
     let (model, effort) = (clean(input.model), clean(input.effort));
     let account_id = clean(input.account_id);
     let id = match input.id {
@@ -178,8 +190,8 @@ pub fn save(conn: &Connection, input: AgentInput) -> Result<Agent, String> {
             let changed = conn
                 .execute(
                     "UPDATE agents SET slug = ?2, name = ?3, color = ?4, account_id = ?5, model = ?6, effort = ?7, role_prompt = ?8,
-                     skills_json = ?9, dirs_json = ?10, max_parallel = ?11, updated_at = ?12 WHERE id = ?1",
-                    params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now],
+                     skills_json = ?9, dirs_json = ?10, max_parallel = ?11, updated_at = ?12, domains_json = ?13 WHERE id = ?1",
+                    params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now, domains],
                 )
                 .map_err(|e| e.to_string())?;
             if changed == 0 {
@@ -190,8 +202,8 @@ pub fn save(conn: &Connection, input: AgentInput) -> Result<Agent, String> {
         None => {
             let id = uuid::Uuid::new_v4().to_string();
             conn.execute(
-                &format!("INSERT INTO agents ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)"),
-                params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now],
+                &format!("INSERT INTO agents ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13)"),
+                params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now, domains],
             )
             .map_err(|e| e.to_string())?;
             id
@@ -248,6 +260,9 @@ impl AgentLaunch {
             args.extend(["--effort".to_string(), effort.clone()]);
         }
         args.extend(["--name".to_string(), format!("{} · {place}", self.agent.name)]);
+        // Only the servers Hangar hands it: the account's own connectors
+        // (ClickUp, the forge, the wiki…) could write where the agent must not.
+        args.push("--strict-mcp-config".to_string());
         args
     }
 
@@ -285,6 +300,7 @@ mod tests {
             skills: vec!["archify".to_string()],
             dirs: vec![],
             max_parallel: 3,
+            domains: vec![],
         }
     }
 
@@ -331,7 +347,7 @@ mod tests {
         let conn = conn();
         let agent = save(&conn, input("dev-tms")).unwrap();
         let launch = AgentLaunch { agent, read_only: true };
-        assert_eq!(launch.cli_args("tms-server"), vec!["--model", "opus", "--name", "Dev TMS · tms-server"]);
+        assert_eq!(launch.cli_args("tms-server"), vec!["--model", "opus", "--name", "Dev TMS · tms-server", "--strict-mcp-config"]);
         assert!(launch.role_section().unwrap().contains("Implement tasks."));
         let mut no_role = launch.clone();
         no_role.agent.role_prompt = "  ".to_string();

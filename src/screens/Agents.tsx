@@ -37,6 +37,7 @@ function blank(accounts: Account[], used: number): AgentInput {
     skills: [],
     dirs: [],
     maxParallel: 3,
+    domains: [],
   };
 }
 
@@ -338,6 +339,20 @@ export function Agents() {
                   value={editing.dirs.join('\n')}
                   onChange={(e) => set('dirs', e.target.value.split('\n').map((d) => d.trim()).filter(Boolean))}
                 />
+              </label>
+              <label className={styles.field}>
+                <span className={styles.label}>RED: DOMINIOS EXTRA (separados por espacio o línea)</span>
+                <textarea
+                  key={editing.id ?? 'new'}
+                  className={styles.textarea}
+                  rows={2}
+                  placeholder="docs.example.org  *.cdn.example.net"
+                  defaultValue={(editing.domains ?? []).join('\n')}
+                  onBlur={(e) => set('domains', e.target.value.split(/[\s,]+/).map((d) => d.trim()).filter(Boolean))}
+                />
+                <span className={styles.hint}>
+                  Sus comandos corren en el sandbox de Claude Code: solo llegan a los registros de paquetes (npm, PyPI, crates…) y a estos dominios. Nunca a la forja: Hangar sube y abre la MR por él.
+                </span>
               </label>
               <div className={styles.formActions}>
                 <Button size="sm" variant="outline" onClick={() => setEditing(null)}>

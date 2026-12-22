@@ -1360,16 +1360,36 @@ pub(crate) fn prepare_launch<R: Runtime>(
     // terminal's own `--settings` file.
     let id = Uuid::new_v4().to_string();
     let status_root = crate::app_data::root(app).ok();
+    // An agent's walls: Claude Code's sandbox, through the same settings file.
+    let sandbox = agent.map(|launch| {
+        let (git_common_dir, remote_hosts) = crate::agents::sandbox::repo_facts(std::path::Path::new(&cwd));
+        let mut extra_denied_env: Vec<String> = context.agent_mcp.env.iter().map(|(name, _)| name.clone()).collect();
+        if let Some(spec) = account.as_ref().and_then(|a| crate::providers::spec(&a.provider)) {
+            extra_denied_env.push(spec.key_env.to_string());
+        }
+        crate::agents::sandbox::settings(&crate::agents::sandbox::SandboxInput {
+            git_common_dir,
+            extra_domains: launch.agent.domains.clone(),
+            remote_hosts,
+            extra_denied_env,
+        })
+    });
     if let (Some(account), Some(InitCommand::Start | InitCommand::Resume)) = (&account, init) {
         let is_claude = crate::providers::spec(&account.provider).is_some_and(|s| s.binary == "claude");
         if let (true, Some(root)) = (is_claude, status_root.as_ref()) {
-            match crate::auto_continue::write_terminal_settings(root, &id, auto_continue, std::path::Path::new(&account.config_dir_path)) {
+            match crate::auto_continue::write_terminal_settings(root, &id, auto_continue, std::path::Path::new(&account.config_dir_path), sandbox.clone()) {
                 Ok(path) => context.settings_file = Some(path),
                 // Without it Claude Code falls back to its own default (wait
                 // on) — worth a log line, not a terminal that won't open.
                 Err(e) => log::warn!("open_terminal: could not write the terminal's settings — {e}"),
             }
         }
+    }
+
+    // An agent never starts without its walls: a settings file that couldn't
+    // be written is a terminal that doesn't open, not one that opens open.
+    if sandbox.is_some() && context.settings_file.is_none() {
+        return Err("could not prepare the agent's sandbox, so it was not opened".to_string());
     }
 
     // Resolve the command before spawning anything: a missing CLI should
@@ -1423,7 +1443,18 @@ pub(crate) fn prepare_launch<R: Runtime>(
     // often here is the agent, in a shell whose environment can't be changed
     // once it's live.
     if let Some(project_id) = &project_id {
-        account_vars.extend(crate::git_identity::git_env_for_project(app, project_id));
+        let mut git_env = crate::git_identity::git_env_for_project(app, project_id);
+        // An agent gets who it commits as, never the push credential: Hangar
+        // pushes for it (`crate::agents::mcp`).
+        if agent.is_some() {
+            git_env.retain(|(name, _)| name.starts_with("GIT_AUTHOR_") || name.starts_with("GIT_COMMITTER_"));
+        }
+        account_vars.extend(git_env);
+    }
+    // The account's claude.ai connectors stay out too, with the configured
+    // servers (`--strict-mcp-config`).
+    if agent.is_some() {
+        account_vars.push(("ENABLE_CLAUDEAI_MCP_SERVERS".to_string(), "false".to_string()));
     }
     // The team wiki's tokens, named by the MCP config but never written into
     // it or onto the command line (`crate::agent_mcp`).

@@ -380,6 +380,12 @@ const MIGRATIONS: &[Migration] = &[
         run: open_terminals_agents,
         transactional: true,
     },
+    Migration {
+        version: 50,
+        name: "agents_domains",
+        run: agents_domains,
+        transactional: true,
+    },
 ];
 
 /// Whether `table` already has a column named `column`.
@@ -1254,8 +1260,18 @@ pub(crate) const AGENTS_DDL: &str = "CREATE TABLE IF NOT EXISTS agents (
   dirs_json    TEXT NOT NULL DEFAULT '[]',
   max_parallel INTEGER NOT NULL DEFAULT 3,
   created_at   TEXT NOT NULL,
-  updated_at   TEXT NOT NULL
+  updated_at   TEXT NOT NULL,
+  domains_json TEXT NOT NULL DEFAULT '[]'
 );";
+
+/// The hosts an agent's sandbox lets it reach (`crate::agents::sandbox`).
+fn agents_domains(conn: &Connection) -> Result<(), String> {
+    if has_column(conn, "agents", "domains_json")? {
+        return Ok(());
+    }
+    conn.execute_batch("ALTER TABLE agents ADD COLUMN domains_json TEXT NOT NULL DEFAULT '[]';")
+        .map_err(|e| format!("could not add agents.domains_json: {e}"))
+}
 
 /// Lets a restored terminal be an agent's, opened on any directory.
 ///

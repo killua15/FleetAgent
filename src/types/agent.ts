@@ -15,6 +15,9 @@ export interface Agent {
   /** Usual directories — a shortcut in the pickers, never a limit. */
   dirs: string[];
   maxParallel: number;
+  /** Hosts its commands may reach besides the package registries. Never a
+   * code host: Hangar pushes for it. */
+  domains: string[];
   createdAt: string;
   updatedAt: string;
 }

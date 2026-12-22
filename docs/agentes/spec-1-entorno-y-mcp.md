@@ -1,12 +1,31 @@
 # Spec 1 · Entorno bloqueado y MCP de Hangar
 
-Estado: **propuesta, sin aprobar** · 22-12-2026 · depende de la spec 0 · plan completo en `agentes-plan.html`
+Estado: **aprobada 22-12-2026 · en curso en la rama `feat/agents`** (parte A hecha) · depende de la spec 0 · plan completo en `agentes-plan.html`
 
 Todo es genérico: cualquier gestor de tareas (hoy ClickUp y GitHub Issues), cualquier forja (GitLab y GitHub) y cualquier fuente de documentación conectada a Hangar.
+
+## Decisiones (22-12-2026)
+
+- **Tus MCP fuera de Hangar:** el agente solo tiene los de Hangar. Una lista de servidores extra por agente, en solo lectura, queda para más adelante.
+- **Sin tarea:** `tareas.estado` solo mueve la tarea de la que nace el terminal. Como hasta la spec 4 ningún terminal de agente nace de una tarea, **`tareas.estado` y los 4 papeles de estado pasan a la spec 4**, donde tienen uso.
+- **La barrera es el sandbox de Claude Code, no las variables de entorno.** `GIT_ALLOW_PROTOCOL=none` y las carpetas vacías de `gh`/`glab` las deshace el propio agente con `env -u …`. El sandbox lo aplica el sistema (Seatbelt en macOS) a cada comando y a sus hijos. Ver «Parte A».
+- **Nombres de las herramientas en inglés** (`git_fetch`, `git_push`, `open_merge_request`): la API no admite puntos en el nombre de una herramienta.
 
 ## Problema
 
 Un agente de la spec 0 puede hacer todo lo que puede su cuenta: `git push` a cualquier rama, `glab`/`gh` (incluido fusionar) y los conectores de la cuenta (ClickUp, GitLab, Outline…), también para escribir. Pedirle en el prompt que no lo haga no basta. Se comprobó con el CLI real en la prueba de Cadenas: una regla que deniega `git push` deja pasar `git -C . push`.
+
+## Parte A · El sandbox (hecho)
+
+Cada terminal de agente arranca con un bloque `sandbox` en su archivo `--settings` (`src-tauri/src/agents/sandbox.rs`):
+
+- `enabled`, `allowUnsandboxedCommands: false` (no puede salir del sandbox), `failIfUnavailable` y `autoAllowBashIfSandboxed: false` (Bash sigue preguntando según el modo).
+- **Red:** `strictAllowlist` con solo los registros de paquetes (npm, PyPI, crates, Go, Maven, Gradle, RubyGems, NuGet) y los dominios extra de la ficha. `deniedDomains` con las forjas públicas y los hosts de los remotos del repo. La ficha rechaza un dominio que alcance una forja o un remoto, y se vuelve a comprobar en cada arranque.
+- **Escritura:** el `.git` común del repo (los commits de un worktree caen ahí) y las cachés de las herramientas de build.
+- **Credenciales:** `~/.config/gh`, `glab-cli`, `.git-credentials`, `.netrc` y `.npmrc` ilegibles (`~/.ssh` ya lo oculta Claude Code). Fuera del entorno de los comandos: tokens de forja, de Hangar, de la documentación y la clave de la cuenta.
+- Además: `--strict-mcp-config` y `ENABLE_CLAUDEAI_MCP_SERVERS=false`; el terminal ya no recibe la credencial de push del proyecto (solo el autor de los commits). Si el archivo de ajustes no se puede escribir, el agente no se abre.
+
+**Comprobado** con Claude Code 2.1.354 contra una API simulada (sin cuota), con el JSON que genera Hangar: `git fetch`/`git push` a la forja fallan también con `env -u …`; `curl` a GitHub, `git ls-remote` y `ssh` fallan; `registry.npmjs.org` responde; `dangerouslyDisableSandbox` no sale; los tokens no están; `~/.config/gh` no se lee; un commit en un worktree funciona; un MCP de la cuenta no aparece (`mcp_servers: []`).
 
 ## Objetivos
 
