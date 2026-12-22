@@ -1,6 +1,6 @@
 # Spec 13 · Herramientas de Hangar por agente
 
-**Estado:** publicada en Hangar 0.22.0 (22-12-2026). En 0.22.1, el agente recibe siempre la lista de bloques apagados y la indicación de pedir que los actives, en vez de pedirte comandos.
+**Estado:** publicada en Hangar 0.22.0 (22-12-2026). En 0.22.1, el agente recibe siempre la lista de bloques apagados y la indicación de pedir que los actives, en vez de pedirte comandos. Desde la rama `fix/toolbox-live`, todas las herramientas del catálogo se listan siempre y cada llamada consulta la ficha en ese momento: activar un bloque funciona sin reabrir la terminal, y el agente recibe un aviso del cambio en su siguiente mensaje.
 
 ## Por qué
 Hasta ahora un agente recibía un juego fijo de herramientas:
