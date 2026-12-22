@@ -437,6 +437,11 @@ pub fn set_state(conn: &Connection, id: &str, state: &str, by: &str, status: Opt
         params![id, by, before.state, state, status, note, now()],
     )
     .map_err(|e| e.to_string())?;
+    // A chain's next stage (the chief, spec 12): proposed once the card
+    // first reaches review or done.
+    if matches!(state, "review" | "done") && !matches!(before.state.as_str(), "review" | "done") {
+        super::chief::stage_reached(conn, &get(conn, id)?)?;
+    }
     Ok(())
 }
 
@@ -607,6 +612,8 @@ pub(crate) mod tests {
         conn.execute_batch(crate::db::AGENT_DESK_DDL).unwrap();
         conn.execute_batch(crate::db::AGENT_DEPS_DDL).unwrap();
         conn.execute_batch(crate::db::HEARTBEAT_DDL).unwrap();
+        // `set_state` looks for a chain's next stage (the chief).
+        conn.execute_batch(crate::db::CHIEF_DDL).unwrap();
         conn
     }
 

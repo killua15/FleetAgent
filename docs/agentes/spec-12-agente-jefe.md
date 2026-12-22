@@ -123,3 +123,27 @@ Estado: **aprobada e implementada 22-12-2026** en la rama `feat/agents` (la prue
   - El jefe se entera de lo que decidiste en su siguiente mensaje.
 - **El resumen** de «Agentes › JEFE» cuenta, por agente, las tarjetas por estado y las preguntas que te esperan.
 
+
+## Analizar y encadenar (22-12-2026, rama `feat/chief-analysis`)
+
+Antes de repartir una tarea, el jefe la lee entera y comprueba si ya está hecha. Puede proponer una cadena de agentes o dejar la tarea sin asignar.
+
+- **Herramientas nuevas, todas de solo lectura:**
+  - `task`: título, estado, enlace, la descripción (hasta 4 000 caracteres), sus dependencias aprobadas y las tarjetas que ya tiene.
+  - `evidence`: indicios de que ya está hecha. Reúne:
+    - las tarjetas de Hangar con su MR, y si Hangar la fusionó;
+    - el estado de tipo hecho o cerrado en el gestor;
+    - en git, las ramas y commits que mencionan la clave y si ya llegaron a la rama por defecto.
+
+    No hace fetch: trabaja «según lo último descargado».
+  - `search_code`: `git grep` sin distinguir mayúsculas, con un máximo de 40 líneas.
+- **`propose_assignments` acepta dos cosas nuevas:**
+  - `agent: "none"`: dejar la tarea sin asignar. En el panel sale como «no asignar», y aprobarla significa «entendido».
+  - `then: [...]`: las etapas siguientes en orden, por ejemplo PRD→TDD TMS y luego Dev TMS.
+- **Las etapas:**
+  - Solo se encola la primera, y la cadena se guarda en `card_stages`.
+  - Cuando esa tarjeta llega por primera vez a «en revisión» o «hecha» (`cards::set_state`), Hangar propone la siguiente (`kind = 'stage'`) y te avisa. No arranca sola.
+  - La tarjeta de la etapa siguiente va sobre la rama de la anterior (`base_branch`), en una rama propia (`<rama>-<agente>`), con una nota de lo que dejó la etapa anterior.
+  - Una propuesta nueva del jefe no borra una etapa pendiente.
+- **Agentes sin rol:** `agents` los marca y las reglas le dicen al jefe que te pregunte qué hacen antes de darles trabajo. La ficha avisa cuando hay un jefe y el agente no tiene rol.
+- **Datos:** la migración 62 reconstruye `chief_proposals`, porque su CHECK de `kind` admite ahora `skip` y `stage`; añade `then_json`, `base_branch` y `notes`, y la tabla `card_stages`.

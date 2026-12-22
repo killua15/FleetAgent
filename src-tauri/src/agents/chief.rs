@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 /// The chief's own tools.
-pub const TOOLS: [&str; 5] = ["agents", "backlog", "propose_assignments", "propose_reassign", "status"];
+pub const TOOLS: [&str; 8] = ["agents", "backlog", "task", "evidence", "search_code", "propose_assignments", "propose_reassign", "status"];
 /// The base tools it keeps: its memory. Everything else is taken away.
 pub const KEEPS: [&str; 4] = ["remember", "forget_note", "memory_status", "propose_decision"];
 /// How many backlog tasks one call lists.
@@ -31,8 +31,11 @@ pub const CHIEF_RULES: &str = "## You are the chief
 
 This session crosses the user's agents: you see what each one has running and what waits, and you propose how to split the work. You don't program, and you don't act on cards: you can't edit files, push, open or merge merge requests, move tasks, or write to a card's session.
 
-- `agents` lists the agents you see: their role, usual directories, \"in parallel\" limit, free slots, cards by state and what waits. Judge who fits a task by its role, its directories and what you remember about it.
+- `agents` lists the agents you see: their role, usual directories, \"in parallel\" limit, free slots, cards by state and what waits.
 - `backlog` lists the tasks assigned to the user that no agent has yet, with their dependencies.
+- Before you give a task to anyone, **read it and check it isn't done already**: `task` gives its whole description; `evidence` looks for branches, commits, merge requests and cards that mention it and whether they reached the default branch; `search_code` looks in the project's code for what the task asks (an endpoint, a table, a screen). All read-only.
+- Then decide, per task: **leave it** (`agent: \"none\"`, with the evidence as the reason — «looks done: branch feat/CU-12 merged into dev») ; **one agent**; or **a chain**, the first agent now and `then` the next ones in order — for example the one that writes the TDD from the PRD, then the one that implements it. A chain's next stage is proposed to the user when the previous card reaches review; it starts on top of that card's branch.
+- Judge who fits by each agent's role, its usual directories and what you remember. **If an agent has no role, don't guess: ask the user what it does** before giving it work.
 - `propose_assignments` proposes, in one go, which agent takes each task, with a short reason; `propose_reassign` proposes moving a card that hasn't started to another agent. **Nothing happens until the user approves it in Hangar** — never take a «yes» in this conversation as an approval. A new proposal replaces the one the user hadn't decided yet.
 - Approved tasks queue on each agent's board: they start in plan mode when their dependencies and the agent's \"in parallel\" limit allow, not before.
 - `status` sums up everything: running, in review, paused, questions waiting, conflicts, merge requests with threads or ready by the policy.
@@ -68,12 +71,28 @@ pub fn tool_defs() -> Vec<Value> {
         json!({ "name": "backlog", "description": "Tasks assigned to the user that no agent has a card for yet, per project, with the dependencies the user approved. Reads the trackers; changes nothing.",
             "inputSchema": { "type": "object", "properties": { "project": { "type": "string", "description": "A project's name; all the projects your agents touch when left out." } }, "additionalProperties": false },
             "annotations": { "title": "Backlog", "readOnlyHint": true, "destructiveHint": false, "openWorldHint": true } }),
-        json!({ "name": "propose_assignments", "description": "Proposes, in one go, which agent takes each task. Nothing moves until the user approves it in Hangar; this replaces your undecided proposal.",
+        json!({ "name": "task", "description": "One task whole: title, status, link, its description, the dependencies the user approved and the cards it already has. Reads the tracker; changes nothing.",
+            "inputSchema": { "type": "object", "properties": {
+                "task": { "type": "string", "description": "The task key." },
+                "project": { "type": "string", "description": "Its project's name, when the key could be in several." } }, "required": ["task"], "additionalProperties": false },
+            "annotations": { "title": "Read a task", "readOnlyHint": true, "destructiveHint": false, "openWorldHint": true } }),
+        json!({ "name": "evidence", "description": "Whether a task looks done already: cards and merge requests in Hangar, the tracker's status, and in the project's git the branches and commits that mention its key and whether they reached the default branch (as last fetched). Read-only.",
+            "inputSchema": { "type": "object", "properties": {
+                "task": { "type": "string", "description": "The task key." },
+                "project": { "type": "string" } }, "required": ["task"], "additionalProperties": false },
+            "annotations": { "title": "Is it done?", "readOnlyHint": true, "destructiveHint": false, "openWorldHint": true } }),
+        json!({ "name": "search_code", "description": "Searches the project's code (git grep, case-insensitive, at most 40 lines) for what a task asks: an endpoint, a table, a screen's name. Read-only.",
+            "inputSchema": { "type": "object", "properties": {
+                "project": { "type": "string", "description": "The project's name." },
+                "query": { "type": "string", "description": "Plain text to look for." } }, "required": ["project", "query"], "additionalProperties": false },
+            "annotations": read("Search the code") }),
+        json!({ "name": "propose_assignments", "description": "Proposes, in one go, what happens to each task: an agent takes it, a chain of agents takes it in turns (`then`), or nobody (`agent: \"none\"`, when it looks done or isn't for an agent). Nothing moves until the user approves it in Hangar; this replaces your undecided proposal.",
             "inputSchema": { "type": "object", "properties": { "assignments": { "type": "array", "items": { "type": "object", "properties": {
                 "task": { "type": "string", "description": "The task key, from `backlog`." },
                 "project": { "type": "string", "description": "Its project's name, when the key could be in several." },
-                "agent": { "type": "string", "description": "The agent's console name or name." },
-                "reason": { "type": "string", "description": "Why this agent, in a line." } }, "required": ["task", "agent", "reason"] } } },
+                "agent": { "type": "string", "description": "The agent's console name or name; \"none\" to leave the task to nobody." },
+                "then": { "type": "array", "items": { "type": "string" }, "description": "The next agents, in order, each after the previous one's card reaches review." },
+                "reason": { "type": "string", "description": "Why, in a line — for \"none\", the evidence." } }, "required": ["task", "agent", "reason"] } } },
                 "required": ["assignments"], "additionalProperties": false },
             "annotations": { "title": "Propose a split", "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false } }),
         json!({ "name": "propose_reassign", "description": "Proposes moving a card that hasn't started (queued, or paused before it ever opened) to another agent. Nothing moves until the user approves it.",
@@ -154,7 +173,9 @@ pub fn agents_text(conn: &Connection, chief: &Agent) -> Result<String, String> {
             line.push_str(&format!("; cards: {counts}"));
         }
         let role = clip(&a.role_prompt, 220);
-        if !role.is_empty() {
+        if role.is_empty() {
+            line.push_str("\n  role: (none — ask the user what this agent does before giving it work)");
+        } else {
             line.push_str(&format!("\n  role: {role}"));
         }
         if !a.dirs.is_empty() {
@@ -300,13 +321,25 @@ pub struct Proposal {
     pub state: String,
     pub note: Option<String>,
     pub created_at: String,
+    /// The next stages, by name, after this one.
+    #[serde(default)]
+    pub then: Vec<String>,
+    /// The branch a stage starts on (the previous stage's).
+    #[serde(default)]
+    pub base_branch: Option<String>,
+}
+
+/// Agent names for a `then_json` list of ids.
+fn names_of(conn: &Connection, then_json: Option<&str>) -> Vec<String> {
+    let ids: Vec<String> = then_json.and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
+    ids.iter().map(|id| super::get(conn, id).map(|a| a.name).unwrap_or_else(|_| "?".into())).collect()
 }
 
 /// The chief's proposals still to decide, oldest first.
 pub fn pending(conn: &Connection) -> Result<Vec<Proposal>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT p.id, p.kind, p.project_id, COALESCE(pr.name, ''), p.task_key, p.task_title, p.card_id, p.agent_id, COALESCE(a.name, ''), p.reason, p.state, p.note, p.created_at
+            "SELECT p.id, p.kind, p.project_id, COALESCE(pr.name, ''), p.task_key, p.task_title, p.card_id, p.agent_id, COALESCE(a.name, ''), p.reason, p.state, p.note, p.created_at, p.then_json, p.base_branch
              FROM chief_proposals p LEFT JOIN projects pr ON pr.id = p.project_id LEFT JOIN agents a ON a.id = p.agent_id
              WHERE p.state = 'proposed' ORDER BY p.created_at, p.rowid",
         )
@@ -327,10 +360,49 @@ pub fn pending(conn: &Connection) -> Result<Vec<Proposal>, String> {
                 state: r.get(10)?,
                 note: r.get(11)?,
                 created_at: r.get(12)?,
+                then: Vec::new(),
+                base_branch: r.get(14)?,
             })
+            .map(|p| (p, r.get::<_, Option<String>>(13).ok().flatten()))
         })
         .map_err(|e| e.to_string())?;
-    Ok(rows.filter_map(Result::ok).collect())
+    Ok(rows
+        .filter_map(Result::ok)
+        .map(|(mut p, then)| {
+            p.then = names_of(conn, then.as_deref());
+            if p.kind == "skip" {
+                p.agent_name = String::new();
+            }
+            p
+        })
+        .collect())
+}
+
+/// Whether `who` means «nobody».
+fn nobody(who: &str) -> bool {
+    matches!(who.trim().to_lowercase().as_str(), "none" | "nobody" | "nadie" | "-" | "")
+}
+
+/// Whether a task's existing cards leave room for `agent` to take it next:
+/// every card is another agent's and already reached review or done (an
+/// earlier stage). Returns the branch the next stage starts on.
+fn next_stage_base(existing: &[Card], agent_id: &str) -> Result<Option<String>, String> {
+    if existing.is_empty() {
+        return Ok(None);
+    }
+    if let Some(own) = existing.iter().find(|c| c.agent_id == agent_id) {
+        return Err(format!("already a card of this agent ({})", own.state));
+    }
+    if let Some(busy) = existing.iter().find(|c| !matches!(c.state.as_str(), "review" | "done")) {
+        return Err(format!("another agent has it {} — `propose_reassign` moves one that hasn't started", busy.state));
+    }
+    Ok(existing.iter().max_by(|a, b| a.queued_at.cmp(&b.queued_at)).map(|c| c.branch.clone()))
+}
+
+/// A stage's own branch: the previous one plus the agent, so two worktrees
+/// never want the same branch.
+pub fn stage_branch(base: &str, agent_slug: &str) -> String {
+    format!("{base}-{agent_slug}")
 }
 
 /// One assignment the chief asks for.
@@ -340,6 +412,8 @@ pub struct Ask {
     #[serde(default)]
     pub project: Option<String>,
     pub agent: String,
+    #[serde(default)]
+    pub then: Vec<String>,
     #[serde(default)]
     pub reason: String,
 }
@@ -355,13 +429,34 @@ pub fn propose_assignments(conn: &Connection, chief: &Agent, asks: &[Ask], tasks
     let mut rows = Vec::new();
     let mut refused = Vec::new();
     for ask in asks {
-        let agent = match resolve(&seen, &ask.agent) {
-            Ok(a) => a,
-            Err(e) => {
-                refused.push(format!("{}: {e}", ask.task));
-                continue;
+        let agent = if nobody(&ask.agent) {
+            None
+        } else {
+            match resolve(&seen, &ask.agent) {
+                Ok(a) => Some(a),
+                Err(e) => {
+                    refused.push(format!("{}: {e}", ask.task));
+                    continue;
+                }
             }
         };
+        let mut then = Vec::new();
+        let mut bad_then = None;
+        for who in &ask.then {
+            match resolve(&seen, who) {
+                Ok(a) if agent.as_ref().is_some_and(|first| first.id == a.id) || then.iter().any(|t: &Agent| t.id == a.id) => bad_then = Some(format!("{} appears twice in the chain", a.name)),
+                Ok(a) => then.push(a),
+                Err(e) => bad_then = Some(e),
+            }
+        }
+        if let Some(e) = bad_then {
+            refused.push(format!("{}: {e}", ask.task));
+            continue;
+        }
+        if agent.is_none() && !then.is_empty() {
+            refused.push(format!("{}: «none» can't have a `then`", ask.task));
+            continue;
+        }
         let key = ask.task.trim();
         let wanted_project = ask.project.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(str::to_lowercase);
         let found: Vec<(&(String, String), &crate::task_sources::Task)> = tasks
@@ -380,13 +475,18 @@ pub fn propose_assignments(conn: &Connection, chief: &Agent, asks: &[Ask], tasks
                 continue;
             }
         };
-        let carded = cards::list(conn, None, Some(&project.0))?.into_iter().find(|c| c.source_id == task.source_id && c.external_id == task.external_id);
-        if let Some(card) = carded {
-            let owner = super::get(conn, &card.agent_id).map(|a| a.name).unwrap_or_default();
-            refused.push(format!("{key}: already a card of {owner} — `propose_reassign` moves one that hasn't started"));
-            continue;
-        }
-        rows.push((project.clone(), task.clone(), agent, ask.reason.trim().to_string()));
+        let existing: Vec<Card> = cards::list(conn, None, Some(&project.0))?.into_iter().filter(|c| c.source_id == task.source_id && c.external_id == task.external_id).collect();
+        let base = match &agent {
+            None => None,
+            Some(a) => match next_stage_base(&existing, &a.id) {
+                Ok(b) => b,
+                Err(e) => {
+                    refused.push(format!("{key}: {e}"));
+                    continue;
+                }
+            },
+        };
+        rows.push((project.clone(), task.clone(), agent, then, base, ask.reason.trim().to_string()));
     }
     if rows.is_empty() {
         return Err(format!("nothing proposed:\n- {}", refused.join("\n- ")));
@@ -394,18 +494,36 @@ pub fn propose_assignments(conn: &Connection, chief: &Agent, asks: &[Ask], tasks
     replace_pending(conn, &chief.id)?;
     let at = now();
     let mut outlook: HashMap<String, (Agent, Vec<String>)> = HashMap::new();
-    for (project, task, agent, reason) in &rows {
+    let mut left = Vec::new();
+    for (project, task, agent, then, base, reason) in &rows {
+        let then_ids: Vec<&str> = then.iter().map(|a| a.id.as_str()).collect();
+        let then_json = (!then_ids.is_empty()).then(|| serde_json::to_string(&then_ids).unwrap_or_default());
+        let (kind, agent_id) = match agent {
+            Some(a) => ("assign", a.id.as_str()),
+            None => ("skip", chief.id.as_str()),
+        };
         conn.execute(
-            "INSERT INTO chief_proposals (id, chief_id, kind, project_id, source_id, external_id, task_key, task_title, task_json, agent_id, reason, created_at)
-             VALUES (?1, ?2, 'assign', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![uuid::Uuid::new_v4().to_string(), chief.id, project.0, task.source_id, task.external_id, task.key, task.title, serde_json::to_string(task).map_err(|e| e.to_string())?, agent.id, reason, at],
+            "INSERT INTO chief_proposals (id, chief_id, kind, project_id, source_id, external_id, task_key, task_title, task_json, agent_id, reason, created_at, then_json, base_branch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![uuid::Uuid::new_v4().to_string(), chief.id, kind, project.0, task.source_id, task.external_id, task.key, task.title, serde_json::to_string(task).map_err(|e| e.to_string())?, agent_id, reason, at, then_json, base],
         )
         .map_err(|e| e.to_string())?;
+        let Some(agent) = agent else {
+            left.push(task.key.clone());
+            continue;
+        };
         let waits: Vec<String> = super::deps::edges(conn, &project.0)?.into_iter().filter(|e| e.state == "approved" && e.source_id == task.source_id && e.task_id == task.external_id).map(|e| e.depends_on).collect();
         let entry = outlook.entry(agent.id.clone()).or_insert_with(|| (agent.clone(), Vec::new()));
-        entry.1.push(if waits.is_empty() { task.key.clone() } else { format!("{} (waits on a dependency)", task.key) });
+        let mut label = if waits.is_empty() { task.key.clone() } else { format!("{} (waits on a dependency)", task.key) };
+        if !then.is_empty() {
+            label.push_str(&format!(" (then {})", then.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(" → ")));
+        }
+        entry.1.push(label);
     }
-    let mut out = vec![format!("Proposed {} assignment(s). The user approves or rejects them in Hangar › Agents; nothing moves before.", rows.len())];
+    let mut out = vec![format!("Proposed {} decision(s). The user approves or rejects them in Hangar › Agents; nothing moves before.", rows.len())];
+    if !left.is_empty() {
+        out.push(format!("- left to nobody: {}", left.join(", ")));
+    }
     for (agent, keys) in outlook.values() {
         let free = (agent.max_parallel - cards::slots_used(conn, &agent.id)?).max(0) as usize;
         let queued = cards::list(conn, Some(&agent.id), None)?.into_iter().filter(|c| c.state == "queued" && c.waiting.is_none()).count();
@@ -451,7 +569,7 @@ pub fn propose_reassign(conn: &Connection, chief: &Agent, key: &str, who: &str, 
 
 /// A new proposal replaces the one the user hadn't decided.
 fn replace_pending(conn: &Connection, chief_id: &str) -> Result<(), String> {
-    conn.execute("UPDATE chief_proposals SET state = 'stale', note = 'replaced by a newer proposal', decided_at = ?2 WHERE chief_id = ?1 AND state = 'proposed'", params![chief_id, now()])
+    conn.execute("UPDATE chief_proposals SET state = 'stale', note = 'replaced by a newer proposal', decided_at = ?2 WHERE chief_id = ?1 AND state = 'proposed' AND kind != 'stage'", params![chief_id, now()])
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
@@ -489,6 +607,11 @@ pub fn decide(conn: &Connection, approve: &[String], reject: &[String]) -> Resul
         if !approve.contains(&p.id) {
             continue;
         }
+        if p.kind == "skip" {
+            set_state(conn, &p.id, "approved", None)?;
+            out.approved.push(format!("{} → nobody", p.task_key));
+            continue;
+        }
         let agent = match super::get(conn, &p.agent_id) {
             Ok(a) if !a.is_chief() => a,
             _ => {
@@ -498,15 +621,30 @@ pub fn decide(conn: &Connection, approve: &[String], reject: &[String]) -> Resul
             }
         };
         let done = match p.kind.as_str() {
-            "assign" => {
-                let task_json: Option<String> = conn.query_row("SELECT task_json FROM chief_proposals WHERE id = ?1", params![p.id], |r| r.get(0)).map_err(|e| e.to_string())?;
+            "assign" | "stage" => {
+                let (task_json, then_json, notes): (Option<String>, Option<String>, Option<String>) =
+                    conn.query_row("SELECT task_json, then_json, notes FROM chief_proposals WHERE id = ?1", params![p.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(|e| e.to_string())?;
                 let task: crate::task_sources::Task = serde_json::from_str(task_json.as_deref().unwrap_or_default()).map_err(|e| format!("{}: {e}", p.task_key))?;
-                let taken = cards::list(conn, None, Some(&p.project_id))?.into_iter().find(|c| c.source_id == task.source_id && c.external_id == task.external_id);
-                match taken {
-                    Some(c) => Err(format!("already a card of {}", super::get(conn, &c.agent_id).map(|a| a.name).unwrap_or_default())),
-                    None => {
-                        let new = NewCard { branch: task.suggested_branch.clone(), task, create: true, base_branch: None, notes: None, feature: None };
-                        cards::enqueue(conn, &agent.id, &p.project_id, &new).map(|_| ())
+                let existing: Vec<Card> = cards::list(conn, None, Some(&p.project_id))?.into_iter().filter(|c| c.source_id == task.source_id && c.external_id == task.external_id).collect();
+                match next_stage_base(&existing, &agent.id) {
+                    Err(e) => Err(e),
+                    Ok(base) => {
+                        let base = base.or(p.base_branch.clone());
+                        let branch = match &base {
+                            Some(b) => stage_branch(b, &agent.slug),
+                            None => task.suggested_branch.clone(),
+                        };
+                        let new = NewCard { branch, task, create: true, base_branch: base, notes, feature: None };
+                        cards::enqueue(conn, &agent.id, &p.project_id, &new).and_then(|card| match then_json.as_deref() {
+                            Some(next) if next != "[]" => conn
+                                .execute(
+                                    "INSERT OR REPLACE INTO card_stages (card_id, chief_id, next_json, created_at) VALUES (?1, (SELECT chief_id FROM chief_proposals WHERE id = ?2), ?3, ?4)",
+                                    params![card.id, p.id, next, now()],
+                                )
+                                .map(|_| ())
+                                .map_err(|e| e.to_string()),
+                            _ => Ok(()),
+                        })
                     }
                 }
             }
@@ -544,12 +682,13 @@ pub fn decide(conn: &Connection, approve: &[String], reject: &[String]) -> Resul
 pub fn news(conn: &Connection, chief_id: &str) -> Result<Vec<String>, String> {
     let seen_at: String = conn.query_row("SELECT seen_at FROM chief_sessions WHERE agent_id = ?1", params![chief_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?.unwrap_or_default();
     let mut stmt = conn
-        .prepare("SELECT task_key, state, COALESCE(note, ''), COALESCE((SELECT name FROM agents WHERE id = agent_id), '') FROM chief_proposals WHERE chief_id = ?1 AND state IN ('approved', 'rejected', 'stale') AND decided_at > ?2 AND COALESCE(note, '') != 'replaced by a newer proposal' ORDER BY decided_at")
+        .prepare("SELECT task_key, state, COALESCE(note, ''), CASE WHEN kind = 'skip' THEN '' ELSE COALESCE((SELECT name FROM agents WHERE id = agent_id), '') END FROM chief_proposals WHERE chief_id = ?1 AND state IN ('approved', 'rejected', 'stale') AND decided_at > ?2 AND COALESCE(note, '') != 'replaced by a newer proposal' ORDER BY decided_at")
         .map_err(|e| e.to_string())?;
     let rows: Vec<(String, String, String, String)> = stmt.query_map(params![chief_id, seen_at], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
     let mut lines: Vec<String> = rows
         .into_iter()
         .map(|(key, state, note, agent)| match state.as_str() {
+            "approved" if agent.is_empty() => format!("the user agreed to leave {key} to nobody"),
             "approved" => format!("the user approved {key} → {agent}"),
             "rejected" => format!("the user rejected {key} → {agent}"),
             _ => format!("{key} → {agent} couldn't be done: {note}"),
@@ -571,6 +710,220 @@ pub fn notice<R: Runtime>(app: &AppHandle<R>, grant: &Grant) -> Option<String> {
     (!lines.is_empty()).then(|| format!("Hangar — since you last heard:\n- {}", lines.join("\n- ")))
 }
 
+// ---------------------------------------------------------------- stages
+
+/// A card's merge request: number, link, state.
+fn mr_of(conn: &Connection, card_id: &str) -> Option<(i64, String, String)> {
+    conn.query_row("SELECT number, url, state FROM card_mrs WHERE card_id = ?1", params![card_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().ok().flatten()
+}
+
+/// Set when a stage was proposed and nobody has been told yet.
+static STAGE_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A card reached review or done: if it carries next stages, the next one is
+/// proposed to the user — on top of this card's branch, with what it left.
+/// Called from `cards::set_state`, inside its transaction of sorts.
+pub fn stage_reached(conn: &Connection, card: &Card) -> Result<(), String> {
+    let row: Option<(String, String)> = conn
+        .query_row("SELECT chief_id, next_json FROM card_stages WHERE card_id = ?1", params![card.id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((chief_id, next_json)) = row else { return Ok(()) };
+    conn.execute("DELETE FROM card_stages WHERE card_id = ?1", params![card.id]).map_err(|e| e.to_string())?;
+    let next: Vec<String> = serde_json::from_str(&next_json).unwrap_or_default();
+    let Some((first, rest)) = next.split_first() else { return Ok(()) };
+    let before = super::get(conn, &card.agent_id).map(|a| a.name).unwrap_or_default();
+    let mut left = format!("{before} worked on this before you, on branch {}", card.branch);
+    if let Some((number, url, _)) = mr_of(conn, &card.id) {
+        left.push_str(&format!(" (merge request !{number} {url})"));
+    }
+    left.push_str(". Start from what it left there.");
+    let rest_json = (!rest.is_empty()).then(|| serde_json::to_string(rest).unwrap_or_default());
+    conn.execute(
+        "INSERT INTO chief_proposals (id, chief_id, kind, project_id, source_id, external_id, task_key, task_title, task_json, agent_id, reason, created_at, then_json, base_branch, notes)
+         VALUES (?1, ?2, 'stage', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            uuid::Uuid::new_v4().to_string(),
+            chief_id,
+            card.project_id,
+            card.source_id,
+            card.external_id,
+            card.key,
+            card.title,
+            card.task_json,
+            first,
+            format!("next stage, after {before} ({})", card.state),
+            now(),
+            rest_json,
+            card.branch,
+            left
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    STAGE_TOLD.store(true, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+/// Tells the user, once, that a next stage waits for approval.
+pub fn tell_stages<R: Runtime>(app: &AppHandle<R>) {
+    if STAGE_TOLD.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        let _ = app.emit("chief-proposals-changed", ());
+        crate::notifications::record(app, crate::notifications::kind::TASK, |_| true, "Next stage to approve", "A card reached review: approve who takes the task next, in Agents.", crate::notifications::Target::new("agents", "chief"));
+    }
+}
+
+// ---------------------------------------------------------------- reading a task
+
+fn project_path(conn: &Connection, project_id: &str) -> Option<std::path::PathBuf> {
+    conn.query_row("SELECT path FROM projects WHERE id = ?1", params![project_id], |r| r.get::<_, String>(0)).ok().map(std::path::PathBuf::from).filter(|p| p.is_dir())
+}
+
+/// Finds one task among the projects the chief can see (or the one named).
+fn find_task<R: Runtime>(app: &AppHandle<R>, chief: &Agent, key: &str, project: Option<&str>) -> Result<((String, String), crate::task_sources::Task), String> {
+    let wanted = with_conn(app, |c| match project.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(name) => Ok(vec![project_named(c, name)?]),
+        None => projects(c, &visible(c, chief)?),
+    })?;
+    if wanted.is_empty() {
+        return Err("your agents touch no project yet: name one with `project`".into());
+    }
+    let mut found = Vec::new();
+    for p in wanted {
+        let fetched = fetch(app, &p.0)?;
+        for t in fetched.tasks.into_iter().filter(|t| t.key.eq_ignore_ascii_case(key.trim()) || t.external_id == key.trim()) {
+            found.push((p.clone(), t));
+        }
+    }
+    match found.len() {
+        0 => Err(format!("no task {key} assigned to the user in those projects")),
+        1 => Ok(found.remove(0)),
+        _ => Err(format!("{key} is in several projects — say which with `project`")),
+    }
+}
+
+/// `task`.
+pub fn task_text(conn: &Connection, project: &(String, String), t: &crate::task_sources::Task) -> Result<String, String> {
+    let mut out = vec![format!("{} · {} «{}»", project.1, t.key, t.title)];
+    if let Some(s) = &t.status {
+        out.push(format!("status: {s}"));
+    }
+    if !t.url.is_empty() {
+        out.push(format!("link: {}", t.url));
+    }
+    let waits: Vec<String> = super::deps::edges(conn, &project.0)?.into_iter().filter(|e| e.state == "approved" && e.source_id == t.source_id && e.task_id == t.external_id).map(|e| e.depends_on).collect();
+    if !waits.is_empty() {
+        out.push(format!("waits on: {}", waits.join(", ")));
+    }
+    for c in cards::list(conn, None, Some(&project.0))?.into_iter().filter(|c| c.source_id == t.source_id && c.external_id == t.external_id) {
+        let who = super::get(conn, &c.agent_id).map(|a| a.name).unwrap_or_default();
+        out.push(format!("card of {who}: {} on {}", c.state, c.branch));
+    }
+    let description = t.description.trim();
+    let mut body: String = description.chars().take(TASK_TEXT_MAX).collect();
+    if description.chars().count() > TASK_TEXT_MAX {
+        body.push_str("\n…(cut)");
+    }
+    out.push(if body.is_empty() { "description: (empty)".to_string() } else { format!("description:\n{body}") });
+    Ok(out.join("\n"))
+}
+
+const TASK_TEXT_MAX: usize = 4000;
+const CODE_LINES_MAX: usize = 40;
+
+fn git_read(dir: &std::path::Path, args: &[&str]) -> Option<String> {
+    crate::commands::pull_requests::git_capture_with_env(dir, args, &[]).ok()
+}
+
+/// The branch the project lands on, as last fetched: `origin/HEAD`, else the
+/// usual names.
+fn default_ref(dir: &std::path::Path) -> Option<String> {
+    if let Some(head) = git_read(dir, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).filter(|h| !h.is_empty()) {
+        return Some(head);
+    }
+    ["origin/main", "origin/master", "origin/dev", "origin/develop", "main", "master", "dev"]
+        .into_iter()
+        .find(|r| git_read(dir, &["rev-parse", "--verify", "--quiet", r]).is_some())
+        .map(str::to_string)
+}
+
+/// `evidence`: what says a task is done or under way. Read-only, no fetch.
+pub fn evidence_text(conn: &Connection, project: &(String, String), t: &crate::task_sources::Task) -> Result<String, String> {
+    let mut found = Vec::new();
+    for c in cards::list(conn, None, Some(&project.0))?.into_iter().filter(|c| c.source_id == t.source_id && c.external_id == t.external_id) {
+        let who = super::get(conn, &c.agent_id).map(|a| a.name).unwrap_or_default();
+        let mut line = format!("Hangar: card of {who}, {}, branch {}", c.state, c.branch);
+        if let Some((number, _, state)) = mr_of(conn, &c.id) {
+            line.push_str(&format!(", merge request !{number} ({state})"));
+        }
+        let merged: bool = conn.query_row("SELECT COUNT(*) FROM card_merges WHERE card_id = ?1", params![c.id], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0;
+        if merged {
+            line.push_str(", merged by Hangar");
+        }
+        found.push(line);
+    }
+    if matches!(t.status_kind.as_deref(), Some("done" | "closed")) {
+        found.push(format!("tracker: its status is «{}» ({})", t.status.clone().unwrap_or_default(), t.status_kind.clone().unwrap_or_default()));
+    }
+    let key = t.key.trim();
+    match project_path(conn, &project.0) {
+        None => found.push("git: the project's folder isn't on this machine — no git evidence".into()),
+        Some(dir) if key.len() >= 2 => {
+            let default = default_ref(&dir);
+            let lower = key.to_lowercase();
+            let refs: Vec<String> = git_read(&dir, &["for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes"])
+                .unwrap_or_default()
+                .lines()
+                .filter(|r| r.to_lowercase().contains(&lower))
+                .take(10)
+                .map(str::to_string)
+                .collect();
+            for r in &refs {
+                let into = default.as_deref().filter(|d| git_read(&dir, &["merge-base", "--is-ancestor", r, d]).is_some());
+                found.push(match into {
+                    Some(d) => format!("git: branch {r} — already in {d}"),
+                    None => format!("git: branch {r} — not in the default branch"),
+                });
+            }
+            let log = git_read(&dir, &["log", "--all", "-i", "--fixed-strings", &format!("--grep={key}"), "-n", "10", "--format=%h %ad %s", "--date=short"]).unwrap_or_default();
+            for line in log.lines().filter(|l| !l.trim().is_empty()) {
+                found.push(format!("git: commit {line}"));
+            }
+            if let Some(d) = &default {
+                let landed = git_read(&dir, &["log", d, "-i", "--fixed-strings", &format!("--grep={key}"), "-n", "1", "--format=%h"]).unwrap_or_default();
+                if !landed.is_empty() {
+                    found.push(format!("git: a commit mentioning {key} is in {d} ({landed})"));
+                }
+            }
+        }
+        Some(_) => {}
+    }
+    if found.iter().all(|f| f.starts_with("git: the project's folder")) {
+        found.push(format!("no evidence: nothing in Hangar, the tracker or git mentions {key}"));
+    }
+    found.insert(0, format!("{} · {} — as last fetched (no fetch was done):", project.1, key));
+    Ok(found.join("\n- "))
+}
+
+/// `search_code`: `git grep`, case-insensitive, plain text, at most 40 lines.
+pub fn search_code_text(conn: &Connection, project: &(String, String), query: &str) -> Result<String, String> {
+    let query = query.trim();
+    if query.chars().count() < 3 {
+        return Err("give at least 3 characters to look for".into());
+    }
+    let dir = project_path(conn, &project.0).ok_or_else(|| format!("{}'s folder isn't on this machine", project.1))?;
+    let out = git_read(&dir, &["grep", "-n", "-i", "-I", "-F", "-e", query]).unwrap_or_default();
+    let lines: Vec<String> = out.lines().take(CODE_LINES_MAX).map(|l| clip(l, 220)).collect();
+    if lines.is_empty() {
+        return Ok(format!("nothing in {}'s code matches «{query}»", project.1));
+    }
+    let total = out.lines().count();
+    let mut text = lines.join("\n");
+    if total > CODE_LINES_MAX {
+        text.push_str(&format!("\n…and {} more line(s): narrow the search", total - CODE_LINES_MAX));
+    }
+    Ok(text)
+}
+
 // ---------------------------------------------------------------- tools
 
 /// A chief tool call. `None` when `name` isn't one.
@@ -588,6 +941,17 @@ pub fn call<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &str, args: &Va
         "agents" => with_conn(app, |c| agents_text(c, &chief)),
         "status" => with_conn(app, |c| status_text(c, &chief)),
         "backlog" => backlog(app, &chief, text("project").as_deref()),
+        "task" | "evidence" => match text("task") {
+            None => Err("give the task's key".into()),
+            Some(key) => find_task(app, &chief, &key, text("project").as_deref()).and_then(|(p, t)| with_conn(app, |c| if name == "task" { task_text(c, &p, &t) } else { evidence_text(c, &p, &t) })),
+        },
+        "search_code" => match (text("project"), text("query")) {
+            (Some(project), Some(query)) => with_conn(app, |c| {
+                let p = project_named(c, &project)?;
+                search_code_text(c, &p, &query)
+            }),
+            _ => Err("give the project and what to look for".into()),
+        },
         "propose_assignments" => {
             let asks: Vec<Ask> = match args.get("assignments").cloned().map(serde_json::from_value) {
                 Some(Ok(a)) => a,
@@ -740,7 +1104,7 @@ mod tests {
     }
 
     fn ask(task: &str, agent: &str) -> Ask {
-        Ask { task: task.into(), project: None, agent: agent.into(), reason: "fits".into() }
+        Ask { task: task.into(), project: None, agent: agent.into(), then: Vec::new(), reason: "fits".into() }
     }
 
     #[test]
@@ -810,7 +1174,7 @@ mod tests {
         assert!(super::news(&conn, &chief.id).unwrap().is_empty());
         // Approving it twice can't make a second card.
         let again = propose_assignments(&conn, &chief, &[ask("CU-1", "docs")], &tasks).unwrap_err();
-        assert!(again.contains("already a card of dev-tms"), "{again}");
+        assert!(again.contains("another agent has it queued"), "{again}");
     }
 
     #[test]
@@ -896,5 +1260,112 @@ mod tests {
         assert!(launch.badge().chief);
         let denied = super::super::desk::permissions();
         assert!(denied.to_string().contains("Edit") && denied.to_string().contains("Write"));
+    }
+
+    fn with_then(task: &str, agent: &str, then: &[&str]) -> Ask {
+        Ask { task: task.into(), project: None, agent: agent.into(), then: then.iter().map(|t| t.to_string()).collect(), reason: "no TDD yet".into() }
+    }
+
+    #[test]
+    fn a_chain_queues_its_first_stage_and_proposes_the_next_at_review() {
+        let conn = conn();
+        let chief = agent(&conn, "boss", "chief", 3, "");
+        let prd = agent(&conn, "prd-tms", "worker", 2, "Writes the TDD from the PRD");
+        let dev = agent(&conn, "dev-tms", "worker", 2, "Implements from the TDD");
+        let tasks = vec![(p1(), vec![task("12"), task("13")])];
+
+        let said = propose_assignments(&conn, &chief, &[with_then("CU-12", "prd-tms", &["dev-tms"]), with_then("CU-13", "none", &[])], &tasks).unwrap();
+        assert!(said.contains("then dev-tms") && said.contains("left to nobody: CU-13"), "{said}");
+        let props = pending(&conn).unwrap();
+        let chain = props.iter().find(|p| p.task_key == "CU-12").unwrap();
+        assert_eq!(chain.then, vec!["dev-tms".to_string()]);
+        let skip = props.iter().find(|p| p.task_key == "CU-13").unwrap();
+        assert_eq!((skip.kind.as_str(), skip.agent_name.as_str()), ("skip", ""));
+        assert!(with_then("CU-13", "none", &["dev-tms"]).then.len() == 1 && propose_assignments(&conn, &chief, &[with_then("CU-13", "none", &["dev-tms"])], &tasks).is_err(), "«none» takes no chain");
+
+        let ids: Vec<String> = pending(&conn).unwrap().iter().map(|p| p.id.clone()).collect();
+        let decided = decide(&conn, &ids, &[]).unwrap();
+        assert!(decided.approved.contains(&"CU-13 → nobody".to_string()), "{decided:?}");
+        let all = cards::list(&conn, None, None).unwrap();
+        assert_eq!(all.len(), 1, "only the first stage queues; nobody gets CU-13");
+        let first = &all[0];
+        assert_eq!((first.agent_id.as_str(), first.branch.as_str()), (prd.id.as_str(), "feat/CU-12"));
+
+        // While the first stage works, the next one can't be proposed by hand.
+        cards::set_state(&conn, &first.id, "working", "hangar", None, "").unwrap();
+        assert!(pending(&conn).unwrap().is_empty());
+        assert!(propose_assignments(&conn, &chief, &[ask("CU-12", "dev-tms")], &tasks).unwrap_err().contains("another agent has it working"));
+
+        // At review, Hangar proposes the next stage on top of its branch.
+        cards::set_state(&conn, &first.id, "review", "hangar", None, "merge request opened").unwrap();
+        let stage = pending(&conn).unwrap();
+        assert_eq!(stage.len(), 1);
+        assert_eq!((stage[0].kind.as_str(), stage[0].agent_name.as_str(), stage[0].base_branch.as_deref()), ("stage", "dev-tms", Some("feat/CU-12")));
+        // A new proposal from the chief doesn't wipe a stage out.
+        propose_assignments(&conn, &chief, &[ask("CU-13", "dev-tms")], &tasks).unwrap();
+        assert!(pending(&conn).unwrap().iter().any(|p| p.kind == "stage"));
+        // Going back and forth doesn't propose it twice.
+        cards::set_state(&conn, &first.id, "working", "hangar", None, "").unwrap();
+        cards::set_state(&conn, &first.id, "review", "hangar", None, "").unwrap();
+        assert_eq!(pending(&conn).unwrap().iter().filter(|p| p.kind == "stage").count(), 1);
+
+        let stage_id = pending(&conn).unwrap().into_iter().find(|p| p.kind == "stage").unwrap().id;
+        decide(&conn, &[stage_id], &[]).unwrap();
+        let next = cards::list(&conn, Some(&dev.id), None).unwrap().into_iter().find(|c| c.key == "CU-12").unwrap();
+        assert_eq!(next.branch, "feat/CU-12-dev-tms", "its own branch, so two worktrees never want the same one");
+        assert_eq!(next.base_branch.as_deref(), Some("feat/CU-12"));
+        assert!(next.notes.as_deref().unwrap_or_default().contains("prd-tms worked on this before you"), "{:?}", next.notes);
+    }
+
+    fn git_repo() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("hangar-chief-evidence-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(&dir).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("api.rs"), "fn login_endpoint() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "first"]);
+        git(&["switch", "-q", "-c", "feat/CU-12"]);
+        std::fs::write(dir.join("auth.rs"), "// CU-12 login\nfn check_password() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "CU-12 login screen"]);
+        git(&["switch", "-q", "main"]);
+        git(&["merge", "-q", "--no-ff", "feat/CU-12", "-m", "Merge feat/CU-12"]);
+        dir
+    }
+
+    #[test]
+    fn evidence_finds_a_merged_branch_and_its_commits_and_says_so_when_nothing_is_there() {
+        let conn = conn();
+        let dir = git_repo();
+        conn.execute("UPDATE projects SET path = ?1 WHERE id = 'p1'", params![dir.to_string_lossy()]).unwrap();
+        let said = evidence_text(&conn, &p1(), &task("12")).unwrap();
+        assert!(said.contains("branch feat/CU-12 — already in main"), "{said}");
+        assert!(said.contains("CU-12 login screen"), "{said}");
+        assert!(said.contains("no fetch was done"), "{said}");
+        let none = evidence_text(&conn, &p1(), &task("77")).unwrap();
+        assert!(none.contains("no evidence"), "{none}");
+
+        let code = search_code_text(&conn, &p1(), "check_password").unwrap();
+        assert!(code.contains("auth.rs:2:"), "{code}");
+        assert!(search_code_text(&conn, &p1(), "nowhere_at_all").unwrap().starts_with("nothing"));
+        assert!(search_code_text(&conn, &p1(), "ab").is_err(), "too short");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_chief_reads_a_task_whole_and_sees_agents_without_a_role() {
+        let conn = conn();
+        let chief = agent(&conn, "boss", "chief", 3, "");
+        agent(&conn, "dev-tms", "worker", 2, "");
+        let mut t = task("12");
+        t.description = "As a user I want to log in.".into();
+        let text = task_text(&conn, &p1(), &t).unwrap();
+        assert!(text.contains("description:\nAs a user I want to log in."), "{text}");
+        assert!(agents_text(&conn, &chief).unwrap().contains("role: (none — ask the user"));
+        assert!(TOOLS.contains(&"evidence") && TOOLS.contains(&"search_code") && TOOLS.contains(&"task"));
     }
 }

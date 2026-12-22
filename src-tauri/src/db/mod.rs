@@ -454,6 +454,12 @@ const MIGRATIONS: &[Migration] = &[
         run: chief_agent_tables,
         transactional: true,
     },
+    Migration {
+        version: 62,
+        name: "chief_stages",
+        run: chief_stages,
+        transactional: true,
+    },
 ];
 
 /// Whether `table` already has a column named `column`.
@@ -1647,7 +1653,7 @@ CREATE TABLE IF NOT EXISTS chief_sessions (
 CREATE TABLE IF NOT EXISTS chief_proposals (
   id          TEXT PRIMARY KEY,
   chief_id    TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
-  kind        TEXT NOT NULL CHECK (kind IN ('assign', 'reassign')),
+  kind        TEXT NOT NULL CHECK (kind IN ('assign', 'reassign', 'skip', 'stage')),
   project_id  TEXT NOT NULL,
   source_id   TEXT,
   external_id TEXT,
@@ -1660,10 +1666,40 @@ CREATE TABLE IF NOT EXISTS chief_proposals (
   state       TEXT NOT NULL DEFAULT 'proposed' CHECK (state IN ('proposed', 'approved', 'rejected', 'stale')),
   note        TEXT,
   created_at  TEXT NOT NULL,
-  decided_at  TEXT
+  decided_at  TEXT,
+  then_json   TEXT,
+  base_branch TEXT,
+  notes       TEXT
 );
 CREATE INDEX IF NOT EXISTS chief_proposals_state ON chief_proposals(chief_id, state);
+CREATE TABLE IF NOT EXISTS card_stages (
+  card_id    TEXT PRIMARY KEY REFERENCES agent_cards(id) ON DELETE CASCADE,
+  chief_id   TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  next_json  TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 ";
+
+/// The chief that analyzes (spec 12, second part): proposals that skip a task
+/// («looks done») or chain stages (PRD→TDD, then Dev), and the next stages a
+/// card carries. `kind` has a CHECK, so the table is rebuilt once.
+fn chief_stages(conn: &Connection) -> Result<(), String> {
+    if !has_column(conn, "chief_proposals", "then_json")? {
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS chief_proposals_state;
+             ALTER TABLE chief_proposals RENAME TO chief_proposals_before_stages;",
+        )
+        .map_err(|e| format!("could not set chief_proposals aside: {e}"))?;
+        conn.execute_batch(CHIEF_DDL).map_err(|e| format!("could not rebuild chief_proposals: {e}"))?;
+        conn.execute_batch(
+            "INSERT INTO chief_proposals (id, chief_id, kind, project_id, source_id, external_id, task_key, task_title, task_json, card_id, agent_id, reason, state, note, created_at, decided_at)
+               SELECT id, chief_id, kind, project_id, source_id, external_id, task_key, task_title, task_json, card_id, agent_id, reason, state, note, created_at, decided_at FROM chief_proposals_before_stages;
+             DROP TABLE chief_proposals_before_stages;",
+        )
+        .map_err(|e| format!("could not copy the chief's proposals: {e}"))?;
+    }
+    conn.execute_batch(CHIEF_DDL).map_err(|e| format!("could not create card_stages: {e}"))
+}
 
 fn chief_agent_tables(conn: &Connection) -> Result<(), String> {
     for (column, ddl) in [("kind", "ALTER TABLE agents ADD COLUMN kind TEXT NOT NULL DEFAULT 'worker';"), ("sees_json", "ALTER TABLE agents ADD COLUMN sees_json TEXT;")] {
