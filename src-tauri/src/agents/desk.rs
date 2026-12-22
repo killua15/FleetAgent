@@ -225,7 +225,7 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, agent_id: &str, project_id: &str, co
     // Its own conversation when the CLI still has it, else a fresh one.
     let resume = desk.conversation_id.clone().filter(|uuid| config_dir.as_deref().is_some_and(|dir| crate::terminals::session_is_resumable(app, &account_id, dir, uuid)));
     let target = TerminalTarget { kind: TargetKind::Project, id: project_id.to_string() };
-    let launch = super::AgentLaunch { agent, read_only: false, card: None, desk: Some(project_id.to_string()) };
+    let launch = super::AgentLaunch { agent, read_only: false, card: None, desk: Some(project_id.to_string()), remote: None };
     let info = match resume {
         Some(uuid) => crate::terminals::open_agent_terminal_with(app.clone(), target, launch, InitCommand::Resume, Some(uuid), None, cols, rows)?,
         None => crate::terminals::open_agent_terminal_with(app.clone(), target, launch, InitCommand::Start, None, None, cols, rows)?,

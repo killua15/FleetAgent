@@ -1439,6 +1439,7 @@ pub(crate) fn prepare_launch<R: Runtime>(
             project_id: project_id.clone(),
             card_id: launch.card.as_ref().map(|c| c.id.clone()),
             desk: launch.desk.clone(),
+            main: launch.remote.as_ref().map(|r| r.link.clone()),
             ..Default::default()
         };
         if let Some((token, port)) = crate::agents::mcp::grant(app, grant) {
@@ -1461,21 +1462,29 @@ pub(crate) fn prepare_launch<R: Runtime>(
     if let (Some(launch), Some(root), Some(base)) = (agent, status_root.as_ref(), context.instructions.clone()) {
         let repo = crate::commands::pull_requests::git_capture(std::path::Path::new(&cwd), &["rev-parse", "--show-toplevel"]).ok().map(std::path::PathBuf::from);
         let db = app.state::<DbConnection>();
-        let inputs = {
-            let conn = db.0.lock().map_err(|e| e.to_string())?;
-            let mut inputs = crate::agents::recall::inputs(&conn, &launch.agent.id, project_id.as_deref(), repo);
-            inputs.card = launch.card.as_ref().and_then(|tag| crate::agents::cards::get(&conn, &tag.id).ok()).map(|card| crate::agents::recall::CardMemory {
-                key: card.key,
-                title: card.title,
-                url: card.url,
-                feature: card.feature,
-            });
-            inputs
+        // A card from another machine (spec 11): its main machine composed
+        // the memory; this machine's database knows nothing of the agent.
+        let recall = match &launch.remote {
+            Some(remote) => crate::agents::recall::Recall { text: remote.memory.clone(), loads: Vec::new(), ..Default::default() },
+            None => {
+                let inputs = {
+                    let conn = db.0.lock().map_err(|e| e.to_string())?;
+                    let mut inputs = crate::agents::recall::inputs(&conn, &launch.agent.id, project_id.as_deref(), repo);
+                    inputs.card = launch.card.as_ref().and_then(|tag| crate::agents::cards::get(&conn, &tag.id).ok()).map(|card| crate::agents::recall::CardMemory {
+                        key: card.key,
+                        title: card.title,
+                        url: card.url,
+                        feature: card.feature,
+                    });
+                    inputs
+                };
+                let recall = crate::agents::recall::compose(&inputs, &crate::agents::recall::OutlineReader, Some(&*db as &dyn crate::agents::recall::Store));
+                if let Ok(conn) = db.0.lock() {
+                    crate::agents::recall::record_loads(&conn, &id, &recall.loads);
+                }
+                recall
+            }
         };
-        let recall = crate::agents::recall::compose(&inputs, &crate::agents::recall::OutlineReader, Some(&*db as &dyn crate::agents::recall::Store));
-        if let Ok(conn) = db.0.lock() {
-            crate::agents::recall::record_loads(&conn, &id, &recall.loads);
-        }
         let mut text = std::fs::read_to_string(&base.file).unwrap_or_default();
         text.push_str("\n\n---\n\n");
         text.push_str(&recall.text);
@@ -1819,7 +1828,8 @@ fn open_terminal_with<R: Runtime>(
     // registered terminal is persisted, so this can't outlive the shell.
     persist_terminal(&app, &info);
     // A card's terminal: the card holds it (and its conversation) from now on.
-    if let Some(card) = info.agent.as_ref().and_then(|a| a.card.as_ref()) {
+    // A card from another machine is held there (spec 11).
+    if let Some(card) = info.agent.as_ref().filter(|a| !a.remote).and_then(|a| a.card.as_ref()) {
         if let Some(db) = app.try_state::<DbConnection>() {
             if let Ok(conn) = db.0.lock() {
                 let session = (info.kind == TargetKind::Session).then_some(info.source_id.as_str());
@@ -1866,13 +1876,18 @@ fn persisted_agent<R: Runtime>(app: &AppHandle<R>, agent_id: Option<&str>, read_
     let db = app.try_state::<DbConnection>()?;
     let conn = db.0.lock().ok()?;
     let card = card_id.and_then(|c| crate::agents::cards::get(&conn, c).ok()).map(|c| crate::agents::CardTag { id: c.id, key: c.key });
-    crate::agents::get(&conn, id).ok().map(|agent| crate::agents::AgentLaunch { agent, read_only, card, desk: desk.map(str::to_string) })
+    crate::agents::get(&conn, id).ok().map(|agent| crate::agents::AgentLaunch { agent, read_only, card, desk: desk.map(str::to_string), remote: None })
 }
 
 /// Records an open terminal in `open_terminals` so a restart can reopen it.
 /// Best-effort: a persistence miss costs a terminal that won't come back next
 /// launch, never a broken open.
 fn persist_terminal<R: Runtime>(app: &AppHandle<R>, info: &TerminalInfo) {
+    // Another machine's card (spec 11) is never reopened from here: its agent
+    // isn't in this database, so it would come back without its walls.
+    if info.agent.as_ref().is_some_and(|a| a.remote) {
+        return;
+    }
     let Some(db) = app.try_state::<DbConnection>() else { return };
     let Ok(conn) = db.0.lock() else { return };
     let kind = kind_name(info.kind);
@@ -2118,6 +2133,7 @@ pub fn close_terminal<R: Runtime>(app: AppHandle<R>, id: String) -> Result<(), S
     // A card lets go of its terminal and its slot: the next queued one starts.
     crate::agents::board::terminal_closed(&app, &id);
     crate::agents::questions::terminal_closed(&app, &id);
+    crate::agents::remote::terminal_closed(&app, &id);
     crate::agents::desk::terminal_closed(&app, &id);
     if let Ok(root) = crate::app_data::root(&app) {
         crate::auto_continue::forget_terminal(&root, &id);

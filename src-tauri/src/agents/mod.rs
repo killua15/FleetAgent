@@ -270,6 +270,17 @@ pub struct AgentLaunch {
     /// The project whose desk this is (`desk`, spec 5): hands out and follows
     /// the cards, and edits nothing.
     pub desk: Option<String>,
+    /// Spec 11: a card sent here by its main machine. Its memory comes ready
+    /// made and nothing about it is read from this machine's database.
+    pub remote: Option<RemoteLaunch>,
+}
+
+/// What the main machine sends with a card that runs here (spec 11).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteLaunch {
+    pub link: mcp::MainLink,
+    /// The memory the main machine composed (`recall::compose`).
+    pub memory: String,
 }
 
 /// The card a terminal works: its id, and the task key the chip shows.
@@ -326,6 +337,11 @@ pub struct AgentBadge {
     pub card: Option<CardTag>,
     /// A desk's terminal (spec 5).
     pub desk: bool,
+    /// Spec 11: a card of another machine's agent. Not reopened on restart
+    /// (its agent isn't in this database, and it must never come back
+    /// without its walls); its main machine resumes it.
+    #[serde(default)]
+    pub remote: bool,
 }
 
 impl AgentLaunch {
@@ -337,6 +353,7 @@ impl AgentLaunch {
             read_only: self.read_only,
             card: self.card.clone(),
             desk: self.desk.is_some(),
+            remote: self.remote.is_some(),
         }
     }
 
@@ -466,7 +483,7 @@ mod tests {
     fn launch_flags_and_role() {
         let conn = conn();
         let agent = save(&conn, input("dev-tms")).unwrap();
-        let launch = AgentLaunch { agent, read_only: true, card: None, desk: None };
+        let launch = AgentLaunch { agent, read_only: true, card: None, desk: None, remote: None };
         assert_eq!(launch.cli_args("tms-server"), vec!["--model", "opus", "--name", "Dev TMS · tms-server", "--strict-mcp-config"]);
         let section = launch.role_section().unwrap();
         assert!(section.contains("Implement tasks.") && section.contains("git_push"));
@@ -488,12 +505,12 @@ mod tests {
         let conn = conn();
         let mut agent = save(&conn, input("dev-tms")).unwrap();
         agent.remote_control = true;
-        let card = AgentLaunch { agent: agent.clone(), read_only: true, card: Some(CardTag { id: "c1".into(), key: "CU-102".into() }), desk: None };
+        let card = AgentLaunch { agent: agent.clone(), read_only: true, card: Some(CardTag { id: "c1".into(), key: "CU-102".into() }), desk: None, remote: None };
         let args = card.cli_args("tms-server");
         let at = args.iter().position(|a| a == "--remote-control").expect("remote control on");
         assert_eq!(args[at + 1], "Dev TMS · CU-102");
         assert!(args.windows(2).any(|w| w[0] == "--name" && w[1] == "Dev TMS · CU-102"));
-        let desk = AgentLaunch { agent, read_only: true, card: None, desk: Some("p1".into()) };
+        let desk = AgentLaunch { agent, read_only: true, card: None, desk: Some("p1".into()), remote: None };
         let args = desk.cli_args("tms-server");
         assert_eq!(args[args.iter().position(|a| a == "--remote-control").unwrap() + 1], "Dev TMS · Desk");
         let hooks = mcp::hooks(4242);

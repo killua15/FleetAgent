@@ -108,5 +108,7 @@
   "remote_detach_terminal": "machine",
 
   "_comment_remote_agents": "Spec 11 of the agents: a card on another machine of the account asks its main machine (`remote_agent_call`), and the main machine starts and stops it there. `machine` level, `peer` set by dispatch from the authenticated sender; the main machine also checks the card runs on that machine.",
-  "remote_agent_call": "machine"
+  "remote_agent_call": "machine",
+  "remote_agent_start": "machine",
+  "remote_agent_stop": "machine"
 }

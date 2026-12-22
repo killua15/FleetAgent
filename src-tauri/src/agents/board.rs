@@ -82,7 +82,7 @@ pub async fn start<R: Runtime>(app: AppHandle<R>, card_id: String, cols: u16, ro
         if let Some(conversation) = resume {
             // Back to its conversation, out of plan mode: the plan was its
             // first exchange already.
-            let launch = super::AgentLaunch { agent: agent.clone(), read_only: false, card: Some(tag.clone()), desk: None };
+            let launch = super::AgentLaunch { agent: agent.clone(), read_only: false, card: Some(tag.clone()), desk: None, remote: None };
             match crate::terminals::open_agent_terminal_with(app2.clone(), target.clone(), launch, InitCommand::Resume, Some(conversation), message.clone(), cols, rows) {
                 Ok(info) => return Ok(info),
                 Err(e) => log::warn!("cards: could not resume {}: {e}", card2.key),
@@ -100,7 +100,7 @@ pub async fn start<R: Runtime>(app: AppHandle<R>, card_id: String, cols: u16, ro
             (Some(p), Some(n)) => Some(format!("{p} — {n}")),
             (p, n) => p.or(n),
         };
-        let launch = super::AgentLaunch { agent, read_only: true, card: Some(tag), desk: None };
+        let launch = super::AgentLaunch { agent, read_only: true, card: Some(tag), desk: None, remote: None };
         crate::terminals::open_agent_terminal_with(app2, target, launch, InitCommand::Start, None, prompt, cols, rows)
     })
     .await??;

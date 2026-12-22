@@ -177,7 +177,7 @@ async fn agent_target<R: Runtime>(
             _ => format!("{mode:?} is not available in {}", place.path),
         });
     }
-    let launch = AgentLaunch { agent, read_only: mode == WorkMode::Read, card: None, desk: None };
+    let launch = AgentLaunch { agent, read_only: mode == WorkMode::Read, card: None, desk: None, remote: None };
     let account_id = launch.account_id()?;
 
     let target = match mode {

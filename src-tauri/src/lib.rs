@@ -540,6 +540,8 @@ pub fn run() {
             agents::board::resume_agent_card,
             agents::board::agent_board_remote,
             agents::remote::remote_agent_call,
+            agents::remote::remote_agent_start,
+            agents::remote::remote_agent_stop,
             agents::board::set_card_feature,
             agents::board::get_task_roles,
             agents::board::save_task_roles,

@@ -76,6 +76,9 @@ pub struct MainLink {
     pub default_branch: Option<String>,
     /// Pushed by a Hangar agent before, as the main machine knows it.
     pub owned: Vec<String>,
+    /// The documentation tools' definitions; their calls go to the main
+    /// machine, which has the tokens.
+    pub docs: Vec<Value>,
 }
 
 /// The running server: its port and the live tokens.
@@ -419,6 +422,19 @@ fn serve_connection<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) -> Re
     let Some(grant) = request.bearer.as_deref().and_then(|t| server.grant_for(t)) else {
         return respond(&mut stream, "401 Unauthorized", Some(&json!({ "error": "unknown or expired token: reopen the agent from Hangar" })));
     };
+    // A card from another machine (spec 11): its hooks are its main
+    // machine's business.
+    if let (Some(link), true) = (grant.main.as_ref(), path != "/mcp") {
+        let input: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        return match super::remote::hook_on_main(app, link, &path, &input) {
+            super::remote::HookAnswer::Json(Some(output)) => respond(&mut stream, "200 OK", Some(&output)),
+            super::remote::HookAnswer::Json(None) => respond(&mut stream, "200 OK", None),
+            super::remote::HookAnswer::Text(text) => {
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", text.len());
+                stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(text.as_bytes())).map_err(|e| e.to_string())
+            }
+        };
+    }
     // The hooks of spec 5 (`hooks`): the body is the hook's own input.
     if matches!(path.as_str(), "/ask" | "/asked" | "/turn-end") {
         let input: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
@@ -454,7 +470,9 @@ fn serve_connection<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) -> Re
         single => vec![single],
     };
     let wants_list = messages.iter().any(|m| m.get("method").and_then(Value::as_str) == Some("tools/list"));
-    let docs = docs_for(app, &server, &grant, wants_list);
+    // From another machine (spec 11) the docs are the main machine's: their
+    // definitions came with the card, their calls go back there.
+    let docs = if grant.main.is_some() { Vec::new() } else { docs_for(app, &server, &grant, wants_list) };
     let mut tools = tools();
     if let Some(list) = tools.as_array_mut() {
         if grant.card_id.is_some() {
@@ -466,8 +484,15 @@ fn serve_connection<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) -> Re
             list.extend(super::desk::tool_defs());
         }
         list.extend(docs.iter().map(|d| d.def.clone()));
+        if let Some(link) = &grant.main {
+            list.extend(link.docs.iter().cloned());
+        }
     }
     let mut call = |name: &str, args: &Value| match docs.iter().find(|d| d.exposed == name) {
+        None if grant.main.is_some() && name.starts_with(super::remote::DOCS_PREFIX) => {
+            let link = grant.main.as_ref().expect("checked");
+            super::remote::call_main(app, link, name, json!({ "arguments": args })).map(|v| v.get("result").cloned().unwrap_or(Value::Null))
+        }
         Some(doc) => {
             log::info!("agents mcp: {} reads {} through {name}", grant.agent_name, doc.url);
             crate::knowledge_sources::mcp::call_tool(&doc.url, doc.token.as_deref(), &doc.tool, args)
@@ -603,6 +628,14 @@ pub(crate) fn call_tool<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &st
     } else if super::desk::TOOLS.contains(&name) {
         return Err(format!("`{name}` is a desk tool: open the agent's desk for this project"));
     }
+    // A card from another machine (spec 11): only git runs here, with this
+    // machine's worktree and credential; the rest is its main machine's.
+    if let Some(link) = &grant.main {
+        if !matches!(name, "git_fetch" | "git_push") {
+            let answer = super::remote::call_main(app, link, name, json!({ "arguments": args }))?;
+            return Ok(answer.get("text").and_then(Value::as_str).unwrap_or_default().to_string());
+        }
+    }
     match name {
         "git_fetch" => {
             let out = git_tools::fetch(cwd, arg(args, "branch"), &git_env(app, grant))?;
@@ -625,9 +658,32 @@ pub(crate) fn call_tool<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &st
             if let Some(project) = grant.project_id.as_deref() {
                 protected.extend(with_conn(app, |c| Ok(super::policy::extra_protected(c, project)))?);
             }
-            let is_owned = with_conn(app, |c| owned(c, &key, &branch))?;
+            // From another machine (spec 11): the main machine's view counts
+            // too — its default branch, its protected list, what agents pushed.
+            let mut default_branch = default_branch;
+            let mut is_owned = with_conn(app, |c| owned(c, &key, &branch))?;
+            if let Some(link) = &grant.main {
+                protected.extend(link.protected.iter().cloned());
+                if let Some(main_default) = &link.default_branch {
+                    if &branch == main_default {
+                        default_branch = main_default.clone();
+                    }
+                }
+                is_owned = is_owned || link.owned.iter().any(|b| b == &branch);
+            }
             let pushed = git_tools::push(cwd, &branch, &git_env(app, grant), Some(&default_branch), &protected, is_owned)?;
             with_conn(app, |c| record_push(c, &key, &branch, &grant.agent_id))?;
+            if let Some(link) = &grant.main {
+                // The main machine records it and moves the stacked parts.
+                if let Err(e) = super::remote::call_main(app, link, "pushed", json!({ "branch": branch })) {
+                    log::warn!("agents mcp: pushed {branch} but couldn't tell the main machine — {e}");
+                }
+                return Ok(if pushed.created {
+                    format!("Pushed new branch '{branch}' to origin. Open a merge request with open_merge_request when it's ready.")
+                } else {
+                    format!("Pushed '{branch}' to origin.")
+                });
+            }
             // Spec 8: the card's chip says whether it caught up, and the parts
             // stacked on it come up to date.
             if let Some(card_id) = grant.card_id.as_deref() {
