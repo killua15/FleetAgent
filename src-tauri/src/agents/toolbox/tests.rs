@@ -63,7 +63,9 @@ fn a_block_off_gives_no_tools_and_read_gives_no_proposals() {
     let conn = conn();
     let none = agent(&conn, "plain", &[], None);
     assert!(tool_names(&none).is_empty());
-    assert!(rules(&none).is_none());
+    let told = rules(&none).unwrap();
+    assert!(told.contains("none of Hangar's tool blocks") && told.contains("HERRAMIENTAS DE HANGAR") && told.contains("reopen this terminal"), "{told}");
+    assert!(BLOCKS.iter().all(|b| told.contains(b.label)), "every block it lacks is named");
     assert!(allowed(&none, "mrs").unwrap_err().contains("doesn't give you"));
 
     let reader = agent(&conn, "reader", &[("mrs_tasks", "read"), ("code", "propose"), ("bogus", "read")], None);
@@ -73,7 +75,10 @@ fn a_block_off_gives_no_tools_and_read_gives_no_proposals() {
     assert!(!reader.tools.contains_key("bogus"));
     assert!(allowed(&reader, "propose_mr_comment").unwrap_err().contains("not propose"));
     assert!(propose(&conn, &reader, "propose_mr_comment", Some("p1"), "x", "y", json!({})).is_err());
-    assert!(rules(&reader).unwrap().contains("MRs y tareas (read)"));
+    let told = rules(&reader).unwrap();
+    assert!(told.contains("- MRs y tareas (read only): `mrs`") && told.contains("- Código y repos (read only)"), "{told}");
+    let off = told.split("Off in your profile:").nth(1).unwrap();
+    assert!(off.contains("Coordinación") && off.contains("Uso y avisos") && !off.contains("MRs y tareas"), "{told}");
 
     let writer = agent(&conn, "writer", &[("mrs_tasks", "propose")], None);
     assert!(tool_names(&writer).contains(&"propose_task_comment"));

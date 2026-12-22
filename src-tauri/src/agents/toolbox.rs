@@ -34,6 +34,8 @@ pub struct Block {
     pub id: &'static str,
     pub label: &'static str,
     pub about: &'static str,
+    /// The same, for the agent's instructions.
+    pub brief: &'static str,
     /// What `propose` adds, when the block writes anything.
     pub proposes: Option<&'static str>,
     pub read: &'static [&'static str],
@@ -45,6 +47,7 @@ pub const BLOCKS: [Block; 4] = [
         id: "mrs_tasks",
         label: "MRs y tareas",
         about: "Las merge requests abiertas de sus proyectos (suyas, las que te piden revisar y las de otros): descripción, hilos, diff y checks. Y las tareas del gestor de sus proyectos.",
+        brief: "read any open merge request of your projects (description, threads, diff, checks) and their tasks; propose comments, replies and task changes",
         proposes: Some("Proponer comentarios o respuestas en una MR, y cambios de estado o comentarios en una tarea."),
         read: &["mrs", "mr", "mr_diff", "tasks", "task_detail"],
         propose: &["propose_mr_comment", "propose_task_status", "propose_task_comment"],
@@ -53,6 +56,7 @@ pub const BLOCKS: [Block; 4] = [
         id: "code",
         label: "Código y repos",
         about: "El historial de git de sus proyectos: ramas, commits y sus diffs, los cambios sin commitear, y los diagramas del proyecto.",
+        brief: "read your projects' git history, branches, commits and their diffs, uncommitted changes and diagrams",
         proposes: None,
         read: &["git_log", "git_branches", "commit_files", "commit_diff", "worktree_changes", "diagrams"],
         propose: &[],
@@ -61,6 +65,7 @@ pub const BLOCKS: [Block; 4] = [
         id: "coordination",
         label: "Coordinación",
         about: "Las terminales abiertas en sus proyectos y lo último que muestran, y el tablero de los agentes con sus preguntas pendientes.",
+        brief: "see the terminals open in your projects and their last output, and the agents' board; propose a message for another terminal",
         proposes: Some("Proponer un mensaje para otra terminal."),
         read: &["sessions", "terminal_tail", "agents_board"],
         propose: &["propose_message"],
@@ -69,6 +74,7 @@ pub const BLOCKS: [Block; 4] = [
         id: "usage",
         label: "Uso y avisos",
         about: "Las cuotas de tus cuentas y el gasto y presupuesto de cada proyecto.",
+        brief: "read the accounts' quotas and each project's budget; propose a notice for the user",
         proposes: Some("Proponer un aviso para ti (notificación y tu chat conectado)."),
         read: &["usage"],
         propose: &["propose_notify"],
@@ -169,22 +175,37 @@ fn def(name: &str) -> Value {
 
 /// The lines its instructions get: which blocks it has, and the rule that
 /// proposals wait for the user.
+/// Always present: the blocks it has, and the ones it hasn't — so an agent
+/// that needs one asks the user to turn it on instead of asking the user to
+/// run commands its sandbox blocks on purpose.
 pub fn rules(agent: &Agent) -> Option<String> {
-    let lines: Vec<String> = BLOCKS
-        .iter()
-        .filter_map(|b| {
-            let lvl = level(agent, b.id)?;
-            let tools: Vec<&str> = b.read.iter().chain(if lvl == PROPOSE { b.propose.iter() } else { [].iter() }).copied().collect();
-            Some(format!("- {} ({}): {}", b.label, if lvl == PROPOSE { "read and propose" } else { "read" }, tools.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(", ")))
-        })
-        .collect();
-    if lines.is_empty() {
-        return None;
+    let mut on = Vec::new();
+    let mut off = Vec::new();
+    for b in BLOCKS.iter() {
+        match level(agent, b.id) {
+            Some(lvl) => {
+                let tools: Vec<&str> = b.read.iter().chain(if lvl == PROPOSE { b.propose.iter() } else { [].iter() }).copied().collect();
+                on.push(format!("- {} ({}): {}", b.label, if lvl == PROPOSE { "read and propose" } else { "read only" }, tools.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(", ")));
+            }
+            None => off.push(format!("- {}: {}", b.label, b.brief)),
+        }
     }
-    Some(format!(
-        "## Hangar's tools\n\nYour profile gives you these blocks of Hangar's features, scoped to your projects:\n{}\n\nA `propose_*` tool does nothing by itself: the user approves or rejects it in Hangar, and you hear what happened in a later message. Never say it is done before that.\n",
-        lines.join("\n")
-    ))
+    let mut text = String::from("## Hangar's tools\n\n");
+    if on.is_empty() {
+        text.push_str("Your profile gives you none of Hangar's tool blocks yet.\n");
+    } else {
+        text.push_str(&format!(
+            "Your profile gives you these blocks of Hangar's features, scoped to your projects:\n{}\n\nA `propose_*` tool does nothing by itself: the user approves or rejects it in Hangar, and you hear what happened in a later message. Never say it is done before that.\n",
+            on.join("\n")
+        ));
+    }
+    if !off.is_empty() {
+        text.push_str(&format!(
+            "\nOff in your profile:\n{}\n\nIf your task needs one of these (for example reading a merge request's threads), tell the user to turn that block on in Hangar › Agents › your profile › HERRAMIENTAS DE HANGAR and to reopen this terminal. Don't ask the user to run commands to get around your sandbox.\n",
+            off.join("\n")
+        ));
+    }
+    Some(text)
 }
 
 // ---------------------------------------------------------------- scope
