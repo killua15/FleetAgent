@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CHAT_META, DEFAULT_EVENTS, EVENT_LABEL, canReply } from './chat';
+import { CHAT_META, DEFAULT_EVENTS, EVENT_LABEL, agentsCanRead, canReply } from './chat';
 
 describe('CHAT_META', () => {
   it('explains every mode each service offers', () => {
@@ -28,5 +28,14 @@ describe('canReply', () => {
     expect(canReply('slack', 'webhook')).toBe(false);
     expect(canReply('teams', 'webhook')).toBe(false);
     expect(canReply('google_chat', 'webhook')).toBe(false);
+  });
+});
+
+describe('agentsCanRead', () => {
+  it('is only Slack and Discord bots', () => {
+    expect(agentsCanRead('slack', 'bot')).toBe(true);
+    expect(agentsCanRead('discord', 'bot')).toBe(true);
+    expect(agentsCanRead('telegram', 'bot')).toBe(false);
+    expect(agentsCanRead('slack', 'webhook')).toBe(false);
   });
 });
