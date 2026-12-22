@@ -353,6 +353,10 @@ pub fn describe_card(card: &Card, question: Option<&str>) -> String {
         line.push_str(&format!(" · stacked on {below}"));
     }
     line.push_str(&format!(" · branch {}", card.branch));
+    if let Some((v, at)) = super::policy::last_verdict(&card.id) {
+        let missing: Vec<&str> = v.conditions.iter().filter(|c| c.ok != Some(true)).map(|c| c.kind).collect();
+        line.push_str(&if missing.is_empty() { format!(" · MR !{} meets the policy ({at})", v.number) } else { format!(" · MR !{} still needs: {} ({at})", v.number, missing.join(", ")) });
+    }
     line.push_str(if card.terminal_id.is_some() { " · session open" } else { " · session closed" });
     if let Some(q) = question {
         line.push_str(&format!("\n  waits for the user's answer: {}", q.replace('\n', " · ")));

@@ -1,10 +1,17 @@
 # Spec 2 · Política de integración por proyecto
 
-Estado: **escrita 22-12-2026 · por aprobar** · depende de la spec 1 · plan completo en `agentes-plan.html` (sección 8, «Política del proyecto: llegar a una rama protegida»)
+Estado: **implementada 22-12-2026 · por probar** (rama `feat/agents`) · depende de la spec 1 · plan completo en `agentes-plan.html` (sección 8, «Política del proyecto: llegar a una rama protegida»)
 
 Todo es genérico: cualquier proyecto, en GitLab o GitHub. Technomar con TMS solo sirve de ejemplo.
 
 **Esta spec no fusiona nada.** Guarda la política, la valida contra la forja y comprueba, solo leyendo, si una MR la cumpliría. Fusionar llega con la spec 9, y solo donde tú lo configures. Por defecto, en todo proyecto: **nunca fusionar, nunca tags**.
+
+## Decisiones (22-12-2026)
+
+- **Sin modo «libre»:** cada regla es «nunca» o «con condiciones».
+- **Aprobadores:** una lista para todo el proyecto, y cada regla marca si hacen falta.
+- **En las ramas que publican una build**, «aprobadores» y «pipeline en verde» son obligatorias, sin excepción.
+- **Si la forja y la política no coinciden**, el comprobador exige la más estricta de las dos.
 
 ## Problema
 
@@ -165,3 +172,55 @@ tags: "never"
 4. **Si la forja y la política no coinciden** (por ejemplo, la forja pide 2 aprobaciones y la política 1):
    - el comprobador exige la más estricta de las dos (lo que recomiendo: de todos modos la forja bloquearía el merge);
    - solo avisa en «Comprobar con la forja» y el comprobador usa la de Hangar.
+
+## Hecho
+
+- **Datos:** migración 56, `integration_policies` (proyecto, política en JSON con versión, fecha). Sin fila, la política por defecto: nunca fusionar, nunca tags.
+- **`agents/policy.rs`:**
+  - el modelo (sin modo «libre»; aprobadores por proyecto; tags: nunca);
+  - las validaciones;
+  - qué ramas publican una build (las fijas de Hangar, la rama por defecto y `*`): ahí «aprobadores» y «pipeline» son obligatorias;
+  - la regla de un destino (gana el nombre exacto, si no el patrón más largo);
+  - la comparación con la forja (`compare`);
+  - el comprobador (`check`), una función pura que exige la más estricta de la forja y la política y que usará la spec 9;
+  - `describe`, el texto para el agente.
+- **`forges/merge.rs`** (solo lectura):
+  - `merge_facts` lee aprobaciones, pipeline, conflictos, borrador, etiquetas y hilos sin resolver;
+  - `branch_rules` lee las protegidas, las aprobaciones obligatorias, el pipeline y los hilos obligatorios, los métodos de merge y los miembros;
+  - `find_open` busca la MR abierta de una rama;
+  - GitLab va con `glab api` y GitHub con `gh` (más GraphQL para los hilos).
+- **`git_push`** suma las protegidas del proyecto (por ejemplo `feat/*/base`) a la lista fija y a las de la forja. El rechazo dice que a esa rama «solo se llega por MR».
+- **Herramienta `merge_check`** en la tarjeta, de solo lectura. La regla de la tarjeta dice cuándo usarla. La prueba «nada fusiona» ahora exige que toda herramienta con «merge» o «approve» en el nombre, salvo `open_merge_request`, sea de solo lectura.
+- **Mesa:** `cards` añade «MR !N still needs: …» con la última comprobación, sin volver a leer la forja.
+- **Pantallas:**
+  - «Ajustes del proyecto › Integración» con:
+    - ramas protegidas (las fijas, la por defecto y las de la forja, con candado);
+    - reglas por destino con sus condiciones (las obligatorias, con candado);
+    - aprobadores con autocompletado de miembros;
+    - cómo fusionaría, quién resuelve los hilos, y tags: nunca;
+    - «Comprobar con la forja», «Guardar» y «Descartar».
+  - En Agentes, cada tarjeta en revisión tiene «¿Se podría fusionar?», con cada condición en ✓ / ✗ / ?.
+
+## Comprobado
+
+- `cargo test --lib`: 989 en verde. Tests nuevos de:
+  - las validaciones;
+  - las ramas que publican build;
+  - la regla de destino;
+  - el comprobador (todas las condiciones, «no se puede leer», la más estricta);
+  - la comparación con la forja;
+  - guardar y cargar;
+  - la lectura de GitLab y de GitHub con datos de prueba;
+  - el rechazo de `git_push` a `feat/*/base`.
+- Clippy no da avisos en el código nuevo. `tsc` no da errores y `npm test` da 220 en verde (con los textos en español).
+- **Lectura real, solo lectura** (test ignorado `reads_a_real_merge_request`, con el repo por variables de entorno):
+  - **un PR de GitHub ya fusionado:** estado, destino, pipeline fallido (cuadra con `gh`), hilos, métodos de merge y colaboradores;
+  - **una MR abierta de GitLab:** destino, sin conflictos, hilos, protegidas, métodos y miembros. Las reglas de aprobación no existen en ese plan de GitLab, y Hangar lo dice en lugar de darlas por buenas.
+  - En los dos casos, con la política por defecto, el veredicto es «este proyecto no fusiona a …». En la forja no se escribió nada.
+- Hangar en modo dev sobre datos de prueba: aplica la migración 56 y arranca.
+
+## Sin comprobar todavía, o fuera
+
+- **La pantalla de «Integración» y «¿Se podría fusionar?», a mano.** Están compiladas y probadas en sus textos, pero nadie las ha usado todavía en la app.
+- **`merge_check` desde una tarjeta real con una MR abierta.** La lectura está probada, pero no a través de una sesión de agente.
+- **Fusionar:** spec 9. **Contestar y resolver hilos, y llevar la cuenta de los comentarios:** spec 7. Hasta entonces, «comentarios contestados» se comprueba con los hilos resueltos de la forja.

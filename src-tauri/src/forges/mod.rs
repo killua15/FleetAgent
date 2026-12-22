@@ -24,6 +24,7 @@
 
 pub mod github;
 pub mod gitlab;
+pub mod merge;
 
 use std::collections::HashSet;
 use std::path::Path;

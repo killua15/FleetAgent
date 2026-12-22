@@ -34,7 +34,7 @@ pub fn check_push(branch: &str, default_branch: Option<&str>, forge_protected: &
         return Err(format!("'{branch}' is the repository's default branch: agents never push to it"));
     }
     if let Some(pattern) = ALWAYS_PROTECTED.iter().map(|p| p.to_string()).chain(forge_protected.iter().cloned()).find(|p| matches_pattern(p, branch)) {
-        return Err(format!("'{branch}' is protected ({pattern}): agents never push to it"));
+        return Err(format!("'{branch}' is protected ({pattern}): agents never push to it, it is only reached through a merge request"));
     }
     if on_remote && !owned {
         return Err(format!("'{branch}' already exists on the remote and no Hangar agent pushed it: it may be someone else's, so it is left alone"));
@@ -125,6 +125,15 @@ pub fn fetch(cwd: &Path, branch: Option<&str>, env: &[(String, String)]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_branch_the_project_protects_is_only_reached_by_merge_request() {
+        // `git_push` adds the project's policy (spec 2) to the forge's list.
+        let protected = vec!["feat/*/base".to_string()];
+        let err = check_push("feat/editor/base", Some("main"), &protected, true, true).unwrap_err();
+        assert!(err.contains("feat/*/base") && err.contains("merge request"), "{err}");
+        assert!(check_push("feat/editor/CU-1-model", Some("main"), &protected, false, false).is_ok());
+    }
     use std::path::PathBuf;
 
     #[test]

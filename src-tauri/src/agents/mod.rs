@@ -16,6 +16,7 @@ pub mod activity;
 pub mod board;
 pub mod cards;
 pub mod deps;
+pub mod policy;
 pub mod desk;
 pub mod questions;
 pub mod check;
@@ -264,6 +265,7 @@ pub const AGENT_RULES: &str = "Your shell commands run in a sandbox: they reach 
 - Fetch, push and open merge requests with the `hangar` MCP tools: `git_fetch`, `git_push`, `open_merge_request`. Plain `git push`, `glab` and `gh` won't work; don't try to get around it.
 - `git_push` refuses protected branches (the default branch, main, dev, release/*…), branches someone else pushed, and anything that needs a force push. Work on a branch of your own.
 - Nothing lets you merge or approve: people review and merge.
+- Once your merge request is open, `merge_check` tells what it still needs by the project's policy (approvals, threads, pipeline…). It only reads.
 ";
 
 /// What an agent working a board card is told on top (spec 4).

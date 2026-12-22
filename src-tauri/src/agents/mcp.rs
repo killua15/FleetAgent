@@ -192,6 +192,12 @@ pub fn tools() -> Value {
             "annotations": { "title": "Open a merge request", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true }
         },
         {
+            "name": "merge_check",
+            "description": "What your card's open merge request still needs before it could be merged, by the project's policy and the forge's own rules: approvals, threads, pipeline, conflicts, draft, labels. Read only. You can never merge or approve.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": { "title": "What the merge request still needs", "readOnlyHint": true, "openWorldHint": true }
+        },
+        {
             "name": "remember",
             "description": "Save a short working note you'll need again: how to run something, a gotcha, a preference the user stated. It comes back in your instructions next time. Never use it to record something that contradicts the team's documentation, or a decision: propose those with propose_decision.",
             "inputSchema": {
@@ -530,7 +536,11 @@ fn call_tool<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &str, args: &V
                 .as_ref()
                 .and_then(|r| crate::forges::default_branch(r, cwd))
                 .unwrap_or_else(|| crate::commands::pull_requests::detect_default_branch(cwd));
-            let protected = repo.as_ref().and_then(crate::forges::protected_branches).unwrap_or_default();
+            let mut protected = repo.as_ref().and_then(crate::forges::protected_branches).unwrap_or_default();
+            // The project's own protected branches (spec 2), such as `feat/*/base`.
+            if let Some(project) = grant.project_id.as_deref() {
+                protected.extend(with_conn(app, |c| Ok(super::policy::extra_protected(c, project)))?);
+            }
             let is_owned = with_conn(app, |c| owned(c, &key, &branch))?;
             let pushed = git_tools::push(cwd, &branch, &git_env(app, grant), Some(&default_branch), &protected, is_owned)?;
             with_conn(app, |c| record_push(c, &key, &branch, &grant.agent_id))?;
@@ -539,6 +549,10 @@ fn call_tool<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &str, args: &V
             } else {
                 format!("Pushed '{branch}' to origin.")
             })
+        }
+        "merge_check" => {
+            let card = grant.card_id.as_deref().ok_or("this terminal works no card: merge_check reads your card's merge request")?;
+            super::policy::verdict_for_card(app, card).map(|v| super::policy::describe(&v))
         }
         "open_merge_request" => {
             let title = arg(args, "title").ok_or("a title is required")?;
@@ -734,8 +748,15 @@ mod tests {
         assert!(handle_rpc(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), &tools, &mut call).is_none());
         let list = handle_rpc(&rpc("tools/list", json!({})), &tools, &mut call).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["git_fetch", "git_push", "open_merge_request", "remember", "forget_note", "propose_decision", "memory_status"]);
-        assert!(!names.iter().any(|n| n.contains("merge") && *n != "open_merge_request"), "nothing merges");
+        assert_eq!(names, vec!["git_fetch", "git_push", "open_merge_request", "merge_check", "remember", "forget_note", "propose_decision", "memory_status"]);
+        // Nothing merges or approves: a tool named so, other than opening a
+        // merge request, may only read (spec 2's `merge_check`).
+        for t in list["result"]["tools"].as_array().unwrap() {
+            let n = t["name"].as_str().unwrap();
+            if (n.contains("merge") || n.contains("approve")) && n != "open_merge_request" {
+                assert_eq!(t["annotations"]["readOnlyHint"], true, "{n} must only read: nothing merges");
+            }
+        }
         let ok = handle_rpc(&rpc("tools/call", json!({ "name": "git_fetch", "arguments": {} })), &tools, &mut call).unwrap();
         assert_eq!(ok["result"]["isError"], false);
         let refused = handle_rpc(&rpc("tools/call", json!({ "name": "git_push", "arguments": { "branch": "main" } })), &tools, &mut call).unwrap();

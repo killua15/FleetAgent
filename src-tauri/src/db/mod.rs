@@ -416,6 +416,12 @@ const MIGRATIONS: &[Migration] = &[
         run: agent_deps_tables,
         transactional: true,
     },
+    Migration {
+        version: 56,
+        name: "integration_policies",
+        run: integration_policy_table,
+        transactional: true,
+    },
 ];
 
 /// Whether `table` already has a column named `column`.
@@ -1493,6 +1499,20 @@ CREATE TABLE IF NOT EXISTS task_status_seen (
   PRIMARY KEY (project_id, source_id, external_id)
 );
 ";
+
+/// A project's integration policy (spec 2), as versioned JSON. No row: the
+/// default, which merges nothing.
+pub(crate) const INTEGRATION_POLICY_DDL: &str = "
+CREATE TABLE IF NOT EXISTS integration_policies (
+  project_id TEXT PRIMARY KEY,
+  policy     TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+";
+
+fn integration_policy_table(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(INTEGRATION_POLICY_DDL).map_err(|e| format!("could not create the integration policy table: {e}"))
+}
 
 fn agent_deps_tables(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(AGENT_DEPS_DDL).map_err(|e| format!("could not create the dependency tables: {e}"))?;

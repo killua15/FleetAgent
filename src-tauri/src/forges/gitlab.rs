@@ -31,6 +31,11 @@ fn glab_output(host: &str, args: &[&str]) -> Result<std::process::Output, String
 }
 
 /// A `GET` against the instance's REST API, parsed.
+/// `glab` with this host, for `super::merge`.
+pub(crate) fn glab_output_for(host: &str, args: &[&str]) -> Result<std::process::Output, String> {
+    glab_output(host, args)
+}
+
 fn glab_api_json(host: &str, endpoint: &str) -> Result<Value, String> {
     let output = glab_output(host, &["api", endpoint])?;
     if !output.status.success() {
