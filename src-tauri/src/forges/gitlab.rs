@@ -393,6 +393,32 @@ pub fn fetch_head_branch(repo: &RepoRef, number: i64) -> Result<String, String> 
         .ok_or_else(|| "glab did not return a source_branch".to_string())
 }
 
+/// A merge request's description.
+pub fn fetch_body(repo: &RepoRef, number: i64) -> Result<String, String> {
+    let json = glab_api_json(&repo.host, &format!("projects/{}/merge_requests/{number}", encoded_path(repo)))?;
+    Ok(json.get("description").and_then(|v| v.as_str()).unwrap_or_default().to_string())
+}
+
+/// A merge request's changes, as one unified diff.
+pub fn fetch_diff(repo: &RepoRef, number: i64) -> Result<String, String> {
+    let json = glab_api_json(&repo.host, &format!("projects/{}/merge_requests/{number}/changes", encoded_path(repo)))?;
+    Ok(changes_as_diff(&json))
+}
+
+pub(crate) fn changes_as_diff(json: &Value) -> String {
+    let mut out = String::new();
+    for change in json.get("changes").and_then(Value::as_array).into_iter().flatten() {
+        let old = change.get("old_path").and_then(Value::as_str).unwrap_or_default();
+        let new = change.get("new_path").and_then(Value::as_str).unwrap_or(old);
+        out.push_str(&format!("diff --git a/{old} b/{new}\n--- a/{old}\n+++ b/{new}\n"));
+        out.push_str(change.get("diff").and_then(Value::as_str).unwrap_or_default());
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
 pub fn default_branch(repo: &RepoRef) -> Option<String> {
     let json = glab_api_json(&repo.host, &format!("projects/{}", encoded_path(repo))).ok()?;
     json.get("default_branch").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string())

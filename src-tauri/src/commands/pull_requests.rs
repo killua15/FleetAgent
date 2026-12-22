@@ -166,7 +166,7 @@ pub(crate) fn row_to_pull_request(row: &rusqlite::Row) -> rusqlite::Result<PullR
 
 /// The repository a tracked change request belongs to — the single place that
 /// reconstructs a [`RepoRef`] from a persisted row.
-fn repo_ref_for_pr(pr: &PullRequestInfo) -> RepoRef {
+pub(crate) fn repo_ref_for_pr(pr: &PullRequestInfo) -> RepoRef {
     RepoRef {
         forge: Forge::from_column(&pr.forge),
         host: pr.host.clone(),

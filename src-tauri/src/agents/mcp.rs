@@ -479,6 +479,10 @@ fn serve_connection<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) -> Re
     let mut tools = listed_tools(&grant);
     if let Some(list) = tools.as_array_mut() {
         list.extend(docs.iter().map(|d| d.def.clone()));
+        // Hangar's own features its profile gives it (spec 13).
+        if let Ok(agent) = with_conn(app, |c| super::get(c, &grant.agent_id)) {
+            list.extend(super::toolbox::tool_defs(&agent));
+        }
         if let Some(link) = &grant.main {
             list.extend(link.docs.iter().cloned());
         }
@@ -650,6 +654,12 @@ pub(crate) fn call_tool<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &st
     use super::git_tools;
     let cwd = grant.cwd.as_path();
     log::info!("agents mcp: {} ({}) calls {name}", grant.agent_name, grant.terminal_id);
+    // Hangar's tool blocks: the profile decides, whatever the terminal is.
+    if grant.main.is_none() {
+        if let Some(result) = super::toolbox::call(app, grant, name, args) {
+            return result;
+        }
+    }
     if grant.chief {
         if let Some(result) = super::chief::call(app, grant, name, args) {
             return result;
@@ -947,8 +957,9 @@ pub(crate) fn memory_notice<R: Runtime>(app: &AppHandle<R>, server: &HangarMcp, 
     // A desk hears about its cards on every message: it's a database read.
     let desk = super::desk::notice(app, grant);
     let chief = super::chief::notice(app, grant);
+    let toolbox = super::toolbox::notice(app, grant);
     let rest = throttled_notice(app, server, grant);
-    [desk, chief, (!rest.is_empty()).then_some(rest)].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
+    [desk, chief, toolbox, (!rest.is_empty()).then_some(rest)].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
 }
 
 /// `Stop`: what the agent said at the end of its turn, kept on its card.

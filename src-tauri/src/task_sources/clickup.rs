@@ -115,6 +115,22 @@ pub fn set_status(api: &str, token: &str, task_id: &str, status: &str) -> Result
     Ok(())
 }
 
+/// Adds a comment to a task.
+pub fn add_comment(api: &str, token: &str, task_id: &str, text: &str) -> Result<(), String> {
+    let client = reqwest::blocking::Client::builder().timeout(TIMEOUT).build().map_err(|e| format!("could not start an HTTP client: {e}"))?;
+    let response = client
+        .post(format!("{api}/task/{task_id}/comment"))
+        .header("Authorization", token)
+        .json(&serde_json::json!({ "comment_text": text, "notify_all": false }))
+        .send()
+        .map_err(|e| format!("request to ClickUp failed: {e}"))?;
+    let code = response.status();
+    if !code.is_success() {
+        return Err(format!("ClickUp answered {} when commenting: {}", code.as_u16(), response.text().unwrap_or_default().trim()));
+    }
+    Ok(())
+}
+
 /// Creates a task in one list, assigned to whoever owns the token, and
 /// returns its id and url. The description is markdown.
 pub fn create_task(list_id: &str, token: &str, user_id: Option<i64>, name: &str, description: &str) -> Result<(String, String), String> {

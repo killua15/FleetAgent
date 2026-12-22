@@ -466,6 +466,12 @@ const MIGRATIONS: &[Migration] = &[
         run: agent_projects_docs,
         transactional: true,
     },
+    Migration {
+        version: 64,
+        name: "agent_toolbox",
+        run: agent_toolbox,
+        transactional: true,
+    },
 ];
 
 /// Whether `table` already has a column named `column`.
@@ -1348,8 +1354,28 @@ pub(crate) const AGENTS_DDL: &str = "CREATE TABLE IF NOT EXISTS agents (
   kind         TEXT NOT NULL DEFAULT 'worker',
   sees_json    TEXT,
   projects_json TEXT,
-  docs_json    TEXT
+  docs_json    TEXT,
+  tools_json   TEXT NOT NULL DEFAULT '{}'
 );";
+
+/// What an agent proposed with one of Hangar's tools (`toolbox`) and the user
+/// decides: nothing runs until approved.
+pub(crate) const AGENT_ACTIONS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_actions (
+  id           TEXT PRIMARY KEY,
+  agent_id     TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  block        TEXT NOT NULL,
+  tool         TEXT NOT NULL,
+  project_id   TEXT,
+  target       TEXT NOT NULL DEFAULT '',
+  summary      TEXT NOT NULL,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  state        TEXT NOT NULL DEFAULT 'proposed' CHECK (state IN ('proposed','rejected','done','failed')),
+  note         TEXT,
+  told         INTEGER NOT NULL DEFAULT 0,
+  created_at   TEXT NOT NULL,
+  decided_at   TEXT
+);
+CREATE INDEX IF NOT EXISTS agent_actions_state ON agent_actions(state, created_at);";
 
 /// Branches an agent of Hangar pushed, so it may push them again — and only
 /// them (`crate::agents::git_tools`). Keyed by the remote repository, not the
@@ -1716,6 +1742,13 @@ fn chief_agent_tables(conn: &Connection) -> Result<(), String> {
         }
     }
     conn.execute_batch(CHIEF_DDL).map_err(|e| format!("could not create the chief's tables: {e}"))
+}
+
+fn agent_toolbox(conn: &Connection) -> Result<(), String> {
+    if !has_column(conn, "agents", "tools_json")? {
+        conn.execute_batch("ALTER TABLE agents ADD COLUMN tools_json TEXT NOT NULL DEFAULT '{}';").map_err(|e| format!("could not add agents.tools_json: {e}"))?;
+    }
+    conn.execute_batch(AGENT_ACTIONS_DDL).map_err(|e| format!("could not create agent_actions: {e}"))
 }
 
 fn agent_projects_docs(conn: &Connection) -> Result<(), String> {
