@@ -212,7 +212,7 @@ pub fn mcp_config_args(provider: &str, config_path: &str) -> Vec<String> {
 pub(crate) fn agent_mcp_args(provider: &str, mcp: &crate::agent_mcp::AgentMcp) -> Vec<String> {
     match provider {
         "claude" | "kimi" | "grok" | "custom" => mcp.config.as_ref().map(|c| mcp_config_args(provider, &c.to_string_lossy())).unwrap_or_default(),
-        "codex" => crate::agent_mcp::codex_args(&mcp.remote),
+        "codex" => crate::agent_mcp::codex_args_with(&mcp.remote, &mcp.stdio),
         _ => Vec::new(),
     }
 }

@@ -14,6 +14,7 @@ import { GeneralSettings } from './screens/GeneralSettings';
 import { ForgeSettings } from './screens/ForgeSettings';
 import { TaskSettings } from './screens/TaskSettings';
 import { DocsSettings } from './screens/DocsSettings';
+import { ConnectionsSettings } from './screens/ConnectionsSettings';
 import { TaskBoard } from './screens/TaskBoard';
 import { UpdateBanner } from './components/UpdateBanner';
 import { ReloginBanner } from './components/ReloginBanner';
@@ -134,6 +135,8 @@ function Screens() {
       return <TaskSettings />;
     case 'docs-settings':
       return <DocsSettings />;
+    case 'connections-settings':
+      return <ConnectionsSettings />;
     case 'task-board':
       return <TaskBoard />;
     case 'shared-memory':

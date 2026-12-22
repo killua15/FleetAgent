@@ -17,6 +17,7 @@ mod git_identity;
 mod graph;
 mod handoff;
 mod knowledge_sources;
+mod chat;
 mod login_manager;
 mod memory_pressure;
 mod models;
@@ -93,6 +94,16 @@ fn heartbeat(name: &'static str, body: impl Fn() + Send + 'static) {
             log::error!("background loop '{name}' panicked — it keeps running, but something in it is broken");
         }
     });
+}
+
+/// `hangar --chat-mcp …`: the chat MCP for agents (`chat::mcp`), before and
+/// instead of the app.
+pub fn chat_mcp_main(argv: &[String]) -> bool {
+    if !argv.iter().any(|a| a == chat::mcp::FLAG) {
+        return false;
+    }
+    chat::mcp::main(argv);
+    true
 }
 
 pub fn run() {
@@ -206,6 +217,11 @@ pub fn run() {
             // Agents waiting on you, summed up every half hour — instead of a
             // notification per finished turn, which with twenty panels was a
             // stream nobody could read.
+            // Answers from the chat connections (approve, deny, answer an
+            // agent): only while a message waits for one.
+            let replies_handle = app.handle().clone();
+            heartbeat("chat-replies", move || chat::replies::pass(&replies_handle));
+
             let digest_handle = app.handle().clone();
             heartbeat("agent-digest", move || {
                 std::thread::sleep(terminals::AGENT_DIGEST_EVERY);
@@ -677,6 +693,14 @@ pub fn run() {
             factory::prepare::factory_prepare,
             factory::prepare::factory_brain_cleanup_order,
             knowledge_sources::list_knowledge_sources,
+            chat::list_chat_connections,
+            chat::save_chat_connection,
+            chat::set_chat_connection_enabled,
+            chat::delete_chat_connection,
+            chat::test_chat_connection,
+            chat::discover_telegram_chat,
+            chat::link_chat_connection,
+            chat::unlink_chat_connection,
             knowledge_sources::save_knowledge_source,
             knowledge_sources::delete_knowledge_source,
             terminals::list_terminal_states,
