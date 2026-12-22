@@ -13,6 +13,7 @@
 //! the appended file survives with or without it.
 
 pub mod activity;
+pub mod check;
 pub mod cli;
 pub mod commands;
 pub mod docs;

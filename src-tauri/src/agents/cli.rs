@@ -14,13 +14,15 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "usage:
   hangar agents                                   list your agents
   hangar agent <name> [dir] [--edit|--worktree]   open it inside Hangar (read-only unless told otherwise)
-  hangar agent <name> [dir] --here [--edit]       run it in this terminal";
+  hangar agent <name> [dir] --here [--edit]       run it in this terminal
+  hangar agent <name> --check                     prove its sandbox and tools (no quota spent)";
 
 /// What the words on the command line ask for.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     List,
     Open { slug: String, dir: PathBuf, mode: WorkMode, here: bool },
+    Check { slug: String },
     Help,
 }
 
@@ -39,9 +41,11 @@ fn parse_agent(args: &[String], cwd: &Path) -> Result<Command, String> {
     let mut dir = None;
     let mut mode = WorkMode::Read;
     let mut here = false;
+    let mut check = false;
     for arg in args {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
+            "--check" => check = true,
             "--here" => here = true,
             "--edit" => mode = WorkMode::Edit,
             "--worktree" => mode = WorkMode::Worktree,
@@ -55,6 +59,9 @@ fn parse_agent(args: &[String], cwd: &Path) -> Result<Command, String> {
         return Err("--here runs in this directory; a worktree opens inside Hangar (drop --here)".to_string());
     }
     let slug = slug.ok_or_else(|| USAGE.to_string())?;
+    if check {
+        return Ok(Command::Check { slug });
+    }
     let dir = match dir {
         Some(d) => {
             let p = PathBuf::from(&d);
@@ -107,6 +114,21 @@ fn execute(command: Command) -> Result<(), String> {
             Ok(())
         }
         Command::List => list(&root),
+        Command::Check { slug } => {
+            ensure_running(&root, false)?;
+            println!("checking '{slug}' (no quota spent: a stand-in API answers)…");
+            let response = ask(&root, &Request::Check { slug })?;
+            let report = response.report.ok_or("Hangar sent no report")?;
+            for item in &report.items {
+                println!("  {} {:<20} {}", if item.ok { "✓" } else { "✗" }, item.name, item.detail);
+            }
+            if report.ok {
+                println!("all walls hold");
+                Ok(())
+            } else {
+                Err("some checks failed".to_string())
+            }
+        }
         Command::Open { slug, dir, mode, here } => {
             let dir = std::fs::canonicalize(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             let path = dir.to_string_lossy().to_string();

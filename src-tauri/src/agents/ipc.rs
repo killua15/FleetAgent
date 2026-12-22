@@ -24,6 +24,8 @@ pub enum Request {
     Open { slug: String, path: String, mode: WorkMode },
     /// Build the agent's command for the console to run itself (`--here`).
     Prepare { slug: String, path: String, mode: WorkMode },
+    /// Prove the agent's walls without spending quota (`super::check`).
+    Check { slug: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -37,6 +39,9 @@ pub struct Response {
     pub cwd: Option<String>,
     pub script: Option<String>,
     pub env: Vec<(String, String)>,
+    /// `Check`: the verdicts.
+    #[serde(default)]
+    pub report: Option<super::check::CheckReport>,
 }
 
 impl Response {
@@ -127,6 +132,11 @@ async fn answer<R: Runtime>(app: AppHandle<R>, request: Request) -> Result<Respo
                 env: prepared.account_vars,
                 ..Default::default()
             })
+        }
+        Request::Check { slug } => {
+            let agent_id = agent_id(&app, &slug)?;
+            let report = super::check::check_agent(app, agent_id).await?;
+            Ok(Response { ok: true, report: Some(report), ..Default::default() })
         }
     }
 }

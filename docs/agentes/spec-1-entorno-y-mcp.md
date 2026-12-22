@@ -1,6 +1,6 @@
 # Spec 1 · Entorno bloqueado y MCP de Hangar
 
-Estado: **aprobada 22-12-2026 · en curso en la rama `feat/agents`** (partes A, B y C hechas) · depende de la spec 0 · plan completo en `agentes-plan.html`
+Estado: **implementada 22-12-2026 en la rama `feat/agents`** (partes A–D) · falta la prueba con una forja y una documentación reales · depende de la spec 0 · plan completo en `agentes-plan.html`
 
 Todo es genérico: cualquier gestor de tareas (hoy ClickUp y GitHub Issues), cualquier forja (GitLab y GitHub) y cualquier fuente de documentación conectada a Hangar.
 
@@ -49,6 +49,20 @@ Cada terminal de agente arranca con un bloque `sandbox` en su archivo `--setting
 - El cliente MCP habla JSON y SSE, con sesión (`Mcp-Session-Id`).
 
 **Comprobado** con un servidor de documentación falso por HTTP real (lista en SSE, llamada en JSON): solo pasa la herramienta de lectura; `create_document` y una sin anotar quedan fuera; la llamada llega con su token. **Pendiente**: probarlo con la fuente de documentación real de un proyecto (solo lectura).
+
+## Parte D · «Comprobar agente» (hecho)
+
+- Botón **Comprobar** en cada ficha y en la consola: `hangar agent <nombre> --check` (`src-tauri/src/agents/check.rs`).
+- Lanza el `claude` real con el sandbox y el MCP de Hangar del agente, en una carpeta temporal con un repo cuyo remoto es GitHub, contra una **API simulada dentro de Hangar**: un «modelo» con guion que pide unos comandos y apunta lo que devuelven. No llega nada a Anthropic, no usa ninguna cuenta (carpeta de configuración temporal y clave falsa) y no gasta cuota.
+- Juzga hechos, no lo que diga el modelo: el evento `init` del CLI (qué servidores y herramientas tuvo de verdad) y la salida de cada comando. Comprueba:
+  - solo los MCP de Hangar, y `hangar` conectado;
+  - herramientas: `git_push` presente, nada que fusione o apruebe, ninguna herramienta de documentación que escriba;
+  - sin red a la forja por https ni por git;
+  - credenciales de `gh`/`glab` ilegibles;
+  - no escribe fuera de su carpeta;
+  - tokens señuelo (`HANGAR_GIT_TOKEN`, `GH_TOKEN`) y el de Hangar ausentes de sus comandos.
+
+**Comprobado** con Hangar dev: `hangar agent revisor --check` → 8 de 8 en verde en 3,8 s. El juicio tiene tests que lo hacen fallar con cada fuga (otro servidor MCP, herramienta de escritura, red, credenciales, escritura, token) y con un comando que no llegó a ejecutarse.
 
 ## Objetivos
 

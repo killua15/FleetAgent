@@ -9,7 +9,7 @@ import { useNavigation } from '../nav/NavigationProvider';
 import { providerMeta, type Account } from '../types/account';
 import type { Project } from '../types/session';
 import type { Skill } from '../types/settings';
-import { AGENT_COLORS, type Agent, type AgentInput } from '../types/agent';
+import { AGENT_COLORS, CHECK_LABEL, type Agent, type AgentInput, type CheckReport } from '../types/agent';
 import { slugify } from '../lib/agentFormat';
 import { AgentsActivityPanel } from '../components/AgentsActivityPanel';
 import styles from './Agents.module.css';
@@ -56,6 +56,14 @@ export function Agents() {
   const [saving, setSaving] = useState(false);
   const [opening, setOpening] = useState<string | null>(null);
   const [console_, setConsole] = useState<ConsoleCommand | null>(null);
+  const [checks, setChecks] = useState<Record<string, CheckReport | 'running' | string>>({});
+
+  const check = (agent: Agent) => {
+    setChecks((c) => ({ ...c, [agent.id]: 'running' }));
+    invoke<CheckReport>('check_agent', { agentId: agent.id })
+      .then((report) => setChecks((c) => ({ ...c, [agent.id]: report })))
+      .catch((e) => setChecks((c) => ({ ...c, [agent.id]: String(e) })));
+  };
 
   const load = () =>
     Promise.all([invoke<Agent[]>('list_agents'), invoke<Account[]>('list_accounts'), invoke<Skill[]>('list_skills'), invoke<Project[]>('list_projects')])
@@ -178,10 +186,32 @@ export function Agents() {
                 <Button size="sm" variant="outline" onClick={() => duplicate(agent)}>
                   Duplicar
                 </Button>
+                <Button size="sm" variant="outline" onClick={() => check(agent)} disabled={checks[agent.id] === 'running'}>
+                  {checks[agent.id] === 'running' ? 'comprobando…' : 'Comprobar'}
+                </Button>
                 <Button size="sm" variant="ghost" onClick={() => remove(agent)}>
                   Borrar
                 </Button>
               </div>
+              {(() => {
+                const result = checks[agent.id];
+                if (!result || result === 'running') return null;
+                if (typeof result === 'string') return <span className={styles.warn}>No se pudo comprobar: {result}</span>;
+                return (
+                  <div className={styles.check}>
+                    <b className={result.ok ? styles.checkOk : styles.warn}>{result.ok ? 'Todas las barreras aguantan' : 'Alguna barrera falla'}</b>
+                    <span className={styles.checkNote}>Sin gastar cuota: Hangar simula la API y mira lo que el CLI hace de verdad.</span>
+                    <ul>
+                      {result.items.map((item) => (
+                        <li key={item.name} title={item.detail}>
+                          <span className={item.ok ? styles.checkOk : styles.warn}>{item.ok ? '✓' : '✗'}</span> {CHECK_LABEL[item.name] ?? item.name}
+                          {!item.ok && <code> {item.detail}</code>}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                );
+              })()}
             </div>
           ))}
         </section>

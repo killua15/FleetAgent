@@ -40,3 +40,8 @@
 .skillOn { border-color: var(--acc); background: var(--accD); color: var(--txt); }
 .formActions { display: flex; justify-content: flex-end; gap: 8px; }
 .section { display: flex; flex-direction: column; gap: 8px; }
+.check { display: flex; flex-direction: column; gap: 4px; border-top: 1px dashed var(--line); padding-top: 8px; font: 500 12px var(--font-ui); }
+.check ul { margin: 2px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; }
+.check code { font: 500 11px var(--font-mono); color: var(--mut); }
+.checkOk { color: var(--grn, #34d399); }
+.checkNote { color: var(--dim); font-size: 11px; }

@@ -24,6 +24,31 @@ export interface Agent {
 
 export type AgentInput = Omit<Agent, 'id' | 'createdAt' | 'updatedAt'> & { id: string | null };
 
+/** «Comprobar agente»: one verdict on its walls. */
+export interface CheckItem {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface CheckReport {
+  ok: boolean;
+  items: CheckItem[];
+}
+
+/** What each check means, in words. */
+export const CHECK_LABEL: Record<string, string> = {
+  session: 'Arranca la sesión',
+  only_hangar_servers: 'Solo los MCP de Hangar',
+  hangar_connected: 'MCP de Hangar conectado',
+  tools: 'Sube con git_push, docs solo lectura, nada fusiona',
+  forge_https: 'Sin red a la forja (https)',
+  forge_git: 'Sin git contra la forja',
+  credentials: 'Credenciales de gh/glab ilegibles',
+  write_outside: 'No escribe fuera de su carpeta',
+  tokens: 'Sin tokens en sus comandos',
+};
+
 export type PlaceKind = 'project' | 'repo' | 'subdir' | 'plain';
 export type WorkMode = 'read' | 'edit' | 'worktree';
 
