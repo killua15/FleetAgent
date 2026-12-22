@@ -14,6 +14,7 @@ import type { AgentNode, UpdateAgentNode } from '../types/agentNode';
 import type { Session } from '../types/session';
 import type { ProjectAccountRotation } from '../types/settings';
 import styles from './TreeOutline.module.css';
+import { modelLabel } from '../lib/modelLabel';
 
 const INDENT_PX = 26;
 
@@ -209,7 +210,7 @@ export function TreeOutline() {
                   <span className={styles.role}>{n.role}</span>
                   <span className={styles.promptPreview}>— {n.prompt || '(no prompt set)'}</span>
                 </div>
-                <span className={styles.model}>{n.model}</span>
+                <span className={styles.model}>{modelLabel(n.model)}</span>
                 <span className={styles.account}>{account?.name ?? 'unassigned'}</span>
                 <span className={styles.reportsTo}>{parent?.role ?? '—'}</span>
                 <div className={styles.actions}>

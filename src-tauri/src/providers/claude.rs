@@ -166,16 +166,82 @@ pub fn env_for_account(config_dir: &str, api_key: Option<&str>) -> Vec<(String, 
     env
 }
 
-/// Model aliases Claude Code CLI accepts for `--model`. Used directly for
-/// subscription accounts (no raw API key to query the live catalog with)
-/// and as a fallback if the live `/v1/models` fetch fails for any reason.
+/// The families, in the order the picker shows them.
+const FAMILIES: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
+
+/// Pinned versions Claude Code accepts for `--model`, newest first per family
+/// (platform.claude.com/docs/en/models/overview, 2026-12-22). Not the whole
+/// truth for long: what Claude Code actually answers with is added from the
+/// usage log (`claude_catalog`'s `seen`), so a new model shows up after its
+/// first turn without waiting for a Hangar release.
+const PINNED: &[&str] = &["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2", "claude-fable-5-1"];
+
+/// `claude-opus-5-6` → `("opus", [5, 6])`; a trailing date (`-20250929`) is
+/// not part of the version. `None` for anything else.
+pub fn parse_model_id(id: &str) -> Option<(&str, Vec<u32>)> {
+    let rest = id.strip_prefix("claude-")?;
+    let mut parts = rest.split('-');
+    let family = parts.next()?;
+    if !FAMILIES.contains(&family) {
+        return None;
+    }
+    let version: Vec<u32> = parts.filter(|p| p.len() < 8).map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    (!version.is_empty()).then_some((family, version))
+}
+
+fn capitalized(family: &str) -> String {
+    let mut c = family.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// What a person reads for a model id: `claude-opus-5-6` → «Opus 5.6».
+/// An alias or an unknown id comes back as it is.
+pub fn label_for(id: &str) -> String {
+    match parse_model_id(id) {
+        Some((family, version)) => format!("{} {}", capitalized(family), version.iter().map(u32::to_string).collect::<Vec<_>>().join(".")),
+        None => id.to_string(),
+    }
+}
+
+/// The picker's list for a Claude account: each alias first, saying which
+/// version it is today («Opus · la última (5.6)»), then every pinned version,
+/// newest first. `seen` are model ids Claude Code really answered with (the
+/// usage log); one Hangar doesn't know joins the list, and moves «la última»
+/// when it is newer.
+pub fn claude_catalog(seen: &[String]) -> Vec<crate::models::ModelOption> {
+    let mut known: Vec<(String, Vec<u32>, String)> = Vec::new();
+    for id in PINNED.iter().map(|s| s.to_string()).chain(seen.iter().cloned()) {
+        if known.iter().any(|(k, _, _)| *k == id) {
+            continue;
+        }
+        if let Some((family, version)) = parse_model_id(&id) {
+            // A dated id of a version already listed adds nothing.
+            if known.iter().any(|(_, v, f)| *f == family && *v == version) {
+                continue;
+            }
+            known.push((id.clone(), version, family.to_string()));
+        }
+    }
+    let mut out = Vec::new();
+    let mut pinned = Vec::new();
+    for family in FAMILIES {
+        let mut versions: Vec<&(String, Vec<u32>, String)> = known.iter().filter(|(_, _, f)| f == family).collect();
+        versions.sort_by(|a, b| b.1.cmp(&a.1));
+        let latest = versions.first().map(|(id, _, _)| label_for(id).split_once(' ').map(|(_, v)| v.to_string()).unwrap_or_default());
+        let label = match latest {
+            Some(v) => format!("{} · la última ({v})", capitalized(family)),
+            None => capitalized(family),
+        };
+        out.push(crate::models::ModelOption { id: family.to_string(), label });
+        pinned.extend(versions.into_iter().map(|(id, _, _)| crate::models::ModelOption { id: id.clone(), label: label_for(id) }));
+    }
+    out.extend(pinned);
+    out
+}
+
+/// The catalog with nothing seen yet.
 pub fn known_model_aliases() -> Vec<crate::models::ModelOption> {
-    vec![
-        crate::models::ModelOption { id: "opus".to_string(), label: "Opus 4.8".to_string() },
-        crate::models::ModelOption { id: "sonnet".to_string(), label: "Sonnet 5".to_string() },
-        crate::models::ModelOption { id: "haiku".to_string(), label: "Haiku 4.5".to_string() },
-        crate::models::ModelOption { id: "fable".to_string(), label: "Fable 5".to_string() },
-    ]
+    claude_catalog(&[])
 }
 
 const EXHAUSTION_MARKERS: &[&str] = &[
@@ -311,6 +377,39 @@ mod tests {
         assert_eq!(args[tool_index + 1], "stdio");
         let format_index = args.iter().position(|a| a == "--input-format").expect("must include --input-format");
         assert_eq!(args[format_index + 1], "stream-json");
+    }
+
+    #[test]
+    fn the_catalog_says_which_version_each_alias_is_and_lists_pinned_ones() {
+        let list = claude_catalog(&[]);
+        assert_eq!(list[0].id, "opus");
+        assert_eq!(list[0].label, "Opus · la última (5.6)");
+        assert_eq!(list[1].label, "Sonnet · la última (5.6)");
+        assert_eq!(list[2].label, "Haiku · la última (5.5)");
+        assert_eq!(list[3].label, "Fable · la última (5.2)");
+        let opus: Vec<(&str, &str)> = list.iter().filter(|m| m.id.starts_with("claude-opus")).map(|m| (m.id.as_str(), m.label.as_str())).collect();
+        assert_eq!(opus, vec![("claude-opus-5-6", "Opus 5.6"), ("claude-opus-5-5", "Opus 5.5")]);
+    }
+
+    #[test]
+    fn a_model_seen_in_use_joins_the_list_and_moves_the_latest() {
+        let seen = vec!["claude-opus-5-7".to_string(), "claude-opus-5-6".to_string(), "claude-sonnet-5-6-20261201".to_string(), "gpt-5".to_string()];
+        let list = claude_catalog(&seen);
+        assert_eq!(list[0].label, "Opus · la última (5.7)");
+        let ids: Vec<&str> = list.iter().map(|m| m.id.as_str()).collect();
+        assert!(ids.contains(&"claude-opus-5-7"));
+        assert_eq!(ids.iter().filter(|i| i.starts_with("claude-opus-5-6")).count(), 1, "no duplicates");
+        assert!(!ids.contains(&"claude-sonnet-5-6-20261201"), "a dated id of a listed version adds nothing");
+        assert!(!ids.contains(&"gpt-5"));
+    }
+
+    #[test]
+    fn labels_read_like_the_product_names() {
+        assert_eq!(label_for("claude-opus-5-6"), "Opus 5.6");
+        assert_eq!(label_for("claude-sonnet-5"), "Sonnet 5");
+        assert_eq!(label_for("claude-haiku-4-5-20251001"), "Haiku 4.5");
+        assert_eq!(label_for("opus"), "opus");
+        assert_eq!(label_for("gpt-5-codex"), "gpt-5-codex");
     }
 
     #[test]

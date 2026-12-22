@@ -354,18 +354,32 @@ pub async fn list_provider_models(app: AppHandle, account_id: String) -> Result<
         if provider != "claude" {
             return Ok(vec![]);
         }
+        let seen = {
+            let conn = db.0.lock().map_err(|e| e.to_string())?;
+            models_seen(&conn)
+        };
+        let catalog = providers::claude::claude_catalog(&seen);
 
         if billing == "key" {
             if let Ok(key) = credential_vault::get(&account_id) {
-                if let Some(models) = fetch_claude_models_from_api(&key) {
-                    return Ok(models);
+                if let Some(live) = fetch_claude_models_from_api(&key) {
+                    // The aliases first, saying which version each is; then
+                    // exactly what the API offers this key.
+                    let aliases = catalog.into_iter().filter(|m| !m.id.starts_with("claude-"));
+                    return Ok(aliases.chain(live).collect());
                 }
             }
         }
 
-        Ok(providers::claude::known_model_aliases())
+        Ok(catalog)
     })
     .await?
+}
+
+/// The Claude model ids Claude Code has really answered with on this machine.
+pub(crate) fn models_seen(conn: &rusqlite::Connection) -> Vec<String> {
+    let Ok(mut stmt) = conn.prepare("SELECT DISTINCT model FROM turn_usage WHERE model LIKE 'claude-%'") else { return Vec::new() };
+    stmt.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
 }
 
 fn fetch_claude_models_from_api(api_key: &str) -> Option<Vec<ModelOption>> {

@@ -8,6 +8,7 @@ import { GatePanel, type CheckAction } from './GatePanel';
 import { Timeline } from './Timeline';
 import { Preparation } from './Preparation';
 import styles from '../Factory.module.css';
+import { modelLabel } from '../../lib/modelLabel';
 
 type Big = 'ing' | 'fab' | 'cal' | 'ent';
 const BIG: { id: Big; name: string; stations: Station[] }[] = [
@@ -201,7 +202,7 @@ export function LiveView({
     const a = team.find((x) => roles.includes(x.role));
     if (!a) return '';
     const u = usage.find((x) => x.accountId === a.accountId);
-    return `${name(a.accountId)} · ${a.model}${u?.session != null ? ` · ${u.session.toFixed(0)} %` : ''}`;
+    return `${name(a.accountId)} · ${modelLabel(a.model)}${u?.session != null ? ` · ${u.session.toFixed(0)} %` : ''}`;
   };
   const stationBrain = (b: Big) => {
     const roles: string[] = { ing: ['spec'], fab: ['builder'], cal: ['tester'], ent: ['approver'] }[b];
@@ -470,10 +471,10 @@ export function LiveView({
             </div>
             <div className={styles.layers}>
               {[
-                [1, `Testers ×${testers.length}`, testers.map((a) => `${a.short} · ${a.model}`).join('  ·  '), layerState(['test'])],
+                [1, `Testers ×${testers.length}`, testers.map((a) => `${a.short} · ${modelLabel(a.model)}`).join('  ·  '), layerState(['test'])],
                 [2, '¿Tests en verde? · obligatorio', `${testers.map((a) => a.command).join(' · ')} · sin IA`, layerState(['test'], '¿Suite en verde?')],
-                [3, `Revisores ×${reviewers.length} · en paralelo`, reviewers.map((a) => `${a.short} · ${a.model}`).join('  ·  '), layerState(['rev'])],
-                [4, 'Verificador → Aprobador', deciders.map((a) => `${a.short} · ${a.model}`).join('  ·  '), layerState(['dec'])],
+                [3, `Revisores ×${reviewers.length} · en paralelo`, reviewers.map((a) => `${a.short} · ${modelLabel(a.model)}`).join('  ·  '), layerState(['rev'])],
+                [4, 'Verificador → Aprobador', deciders.map((a) => `${a.short} · ${modelLabel(a.model)}`).join('  ·  '), layerState(['dec'])],
               ].map(([n, title, sub, state]) => (
                 <div key={n as number} className={styles.layer}>
                   <span className={`${styles.dimTxt} ${styles.mono}`}>{n}</span>

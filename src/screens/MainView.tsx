@@ -36,6 +36,7 @@ import type {
 import { EFFORT_OPTIONS, MODE_LABEL } from '../types/session';
 import type { ProjectAccountRotation } from '../types/settings';
 import styles from './MainView.module.css';
+import { modelLabel } from '../lib/modelLabel';
 
 const MODE_OPTIONS: SessionMode[] = ['plan', 'ask_edits', 'auto_edit', 'yolo'];
 
@@ -637,7 +638,7 @@ function SessionPanelCard({
       <div className={styles.cardFooter}>
         <span className={styles.actDot} style={hasError ? { background: 'var(--red)', animation: 'none' } : undefined} />
         <span className={styles.activity} style={hasError ? { color: 'var(--red)' } : undefined}>{lastActivity}</span>
-        <span className={styles.meta}>{session.model}</span>
+        <span className={styles.meta}>{modelLabel(session.model)}</span>
       </div>
     </div>
   );

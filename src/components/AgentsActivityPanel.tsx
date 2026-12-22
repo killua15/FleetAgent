@@ -6,6 +6,7 @@ import { clockIn, clockOf, formatElapsed, formatTokens } from '../lib/agentForma
 import type { AccountQuota } from '../types/account';
 import { ACTION_VERB, type Agent, type AgentActivity, type SessionActivity } from '../types/agent';
 import styles from './AgentsActivityPanel.module.css';
+import { modelLabel } from '../lib/modelLabel';
 
 /** How often the panel re-reads while it is on screen. The state dots move on
  * events; tokens and actions come from transcripts, which this re-reads. */
@@ -116,7 +117,7 @@ export function AgentsActivityPanel({ agents, accountName }: { agents: Agent[]; 
                   <b>{agent.name}</b>
                   <span className={styles.sub}>
                     {accountName(agent.accountId) ?? 'sin cuenta'}
-                    {agent.model ? ` · ${agent.model}` : ''}
+                    {agent.model ? ` · ${modelLabel(agent.model)}` : ''}
                   </span>
                 </span>
               </span>

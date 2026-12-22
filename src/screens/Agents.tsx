@@ -7,7 +7,8 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { toastError } from '../components/ErrorOverlay';
 import { useNavigation } from '../nav/NavigationProvider';
 import { providerMeta, type Account } from '../types/account';
-import type { Project } from '../types/session';
+import type { ModelOption, Project } from '../types/session';
+import { modelLabel } from '../lib/modelLabel';
 import type { Skill } from '../types/settings';
 import type { TerminalInfo } from '../types/terminal';
 import { AgentNotes } from '../components/AgentNotes';
@@ -61,6 +62,19 @@ export function Agents() {
   const [skills, setSkills] = useState<Skill[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [editing, setEditing] = useState<AgentInput | null>(null);
+  // The models the chosen account offers, with their versions.
+  const [models, setModels] = useState<ModelOption[]>([]);
+  const [otherModel, setOtherModel] = useState(false);
+  const editingAccount = editing?.accountId ?? null;
+  useEffect(() => {
+    if (!editingAccount) {
+      setModels([]);
+      return;
+    }
+    invoke<ModelOption[]>('list_provider_models', { accountId: editingAccount })
+      .then(setModels)
+      .catch(() => setModels([]));
+  }, [editingAccount]);
   const [slugTouched, setSlugTouched] = useState(false);
   const [saving, setSaving] = useState(false);
   const [opening, setOpening] = useState<string | null>(null);
@@ -412,7 +426,31 @@ export function Agents() {
               <div className={styles.row2}>
                 <label className={styles.field}>
                   <span className={styles.label}>MODELO</span>
-                  <input className={styles.input} value={editing.model ?? ''} placeholder="el de la cuenta (opus, sonnet…)" onChange={(e) => set('model', e.target.value || null)} />
+                  {otherModel || (models.length === 0 && editing.model) ? (
+                    <input
+                      className={styles.input}
+                      value={editing.model ?? ''}
+                      placeholder="id del modelo, p. ej. claude-opus-5-6"
+                      autoFocus={otherModel}
+                      onChange={(e) => set('model', e.target.value || null)}
+                      onBlur={() => setOtherModel(false)}
+                    />
+                  ) : (
+                    <select
+                      className={styles.input}
+                      value={editing.model ?? ''}
+                      onChange={(e) => (e.target.value === '__other' ? setOtherModel(true) : set('model', e.target.value || null))}
+                    >
+                      <option value="">el de la cuenta</option>
+                      {editing.model && !models.some((m) => m.id === editing.model) && <option value={editing.model}>{modelLabel(editing.model)}</option>}
+                      {models.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label}
+                        </option>
+                      ))}
+                      <option value="__other">otro…</option>
+                    </select>
+                  )}
                 </label>
                 <label className={styles.field}>
                   <span className={styles.label}>ESFUERZO</span>

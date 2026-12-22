@@ -54,6 +54,7 @@ import {
 import { groupBlocksIntoTurns } from '../lib/turns';
 import { useRealUsage } from '../lib/useRealUsage';
 import styles from './AgentPanel.module.css';
+import { modelLabel } from '../lib/modelLabel';
 
 interface Attachment {
   id: string;
@@ -860,7 +861,7 @@ export function AgentPanelBody({
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            {models.length === 0 && session.model && <SelectItem value={session.model}>{session.model}</SelectItem>}
+            {models.length === 0 && session.model && <SelectItem value={session.model}>{modelLabel(session.model)}</SelectItem>}
             {models.map((m) => (
               <SelectItem key={m.id} value={m.id}>
                 {m.label}
