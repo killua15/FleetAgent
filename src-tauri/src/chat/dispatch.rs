@@ -26,6 +26,10 @@ pub fn category(kind: &str, target: Option<&Target>) -> Option<&'static str> {
     if target.is_some_and(|t| t.kind == "factory") {
         return Some("factory");
     }
+    // An agent's question or a decision it proposes: an agent waiting on you.
+    if matches!(kind, "question" | "decision") {
+        return Some("agent");
+    }
     super::CATEGORIES.iter().find(|c| **c == kind).copied()
 }
 
