@@ -4,6 +4,7 @@ import { toastError } from '../../components/ErrorOverlay';
 import type { Account } from '../../types/account';
 import { brainLabel, EXTRA_TESTERS, GROUP_HINT, type FactoryAgent, type TeamView, type TesterSuggestion } from '../../types/factory';
 import styles from '../Factory.module.css';
+import { modelLabel } from '../../lib/modelLabel';
 
 /**
  * The team, as wizard step 2 and the Equipo tab both show it: each agent with
@@ -167,10 +168,10 @@ export function TeamEditor({ projectId, onChange }: { projectId: string; onChang
                     ))}
                   </select>
                   <select className={styles.select} value={a.model} title="modelo" onChange={(e) => patch(a.id, { model: e.target.value })}>
-                    {!list.includes(a.model) && <option value={a.model}>{a.model}</option>}
+                    {!list.includes(a.model) && <option value={a.model}>{modelLabel(a.model)}</option>}
                     {list.map((m) => (
                       <option key={m} value={m}>
-                        {m}
+                        {modelLabel(m)}
                       </option>
                     ))}
                   </select>
@@ -186,7 +187,7 @@ export function TeamEditor({ projectId, onChange }: { projectId: string; onChang
                       <option value="">sin escalado</option>
                       {list.map((m) => (
                         <option key={m} value={m}>
-                          si falla: escala a {m}
+                          si falla: escala a {modelLabel(m)}
                         </option>
                       ))}
                     </select>

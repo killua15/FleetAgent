@@ -5,6 +5,7 @@ import { toastError } from './ErrorOverlay';
 import { Button } from './ui/button';
 import { compactTokens, money } from '../lib/formatUsage';
 import styles from './UsageModal.module.css';
+import { modelLabel } from '../lib/modelLabel';
 
 interface TokenTotals {
   inputTokens: number;
@@ -342,7 +343,7 @@ export function UsageModal({ onClose }: { onClose: () => void }) {
               {report.rows.map((row) => (
                 <div key={row.label} className={styles.tableRow}>
                   <span className={styles.colProject}>
-                    {row.label}
+                    {group === 'model' ? modelLabel(row.label) : row.label}
                     {row.archived && <span className={styles.archived}>archived</span>}
                     {row.provider && <span className={styles.dim}> {row.provider}</span>}
                   </span>

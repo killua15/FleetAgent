@@ -15,6 +15,7 @@ import type { AgentNode, UpdateAgentNode } from '../types/agentNode';
 import type { Session } from '../types/session';
 import type { ProjectAccountRotation } from '../types/settings';
 import styles from './TreeColumns.module.css';
+import { modelLabel } from '../lib/modelLabel';
 
 const CARD_W = 300;
 const CARD_H = 92;
@@ -254,7 +255,7 @@ export function TreeColumns() {
                 </div>
                 <div className={styles.nodePromptPreview}>{n.prompt || '(no prompt set)'}</div>
                 <div className={styles.nodeBadgesRow}>
-                  <span className={`${styles.nodeBadge} ${styles.nodeBadgeModel}`}>{n.model}</span>
+                  <span className={`${styles.nodeBadge} ${styles.nodeBadgeModel}`}>{modelLabel(n.model)}</span>
                   <span className={`${styles.nodeBadge} ${account ? styles.nodeBadgeAccount : styles.nodeBadgeUnassigned}`}>
                     {account?.name ?? 'unassigned'}
                   </span>

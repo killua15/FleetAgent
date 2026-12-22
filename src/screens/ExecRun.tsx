@@ -8,6 +8,7 @@ import { providerMeta, type Account } from '../types/account';
 import type { AgentNode } from '../types/agentNode';
 import { BLOCK_TAG, type Project, type Session, type SessionBlock } from '../types/session';
 import styles from './ExecRun.module.css';
+import { modelLabel } from '../lib/modelLabel';
 
 interface OutputEventPayload {
   sessionId: string;
@@ -296,7 +297,7 @@ export function ExecRun() {
                   {session && (
                     <>
                       <span className={styles.badgeSmall} style={{ background: 'var(--accD)', color: 'var(--acc)' }}>
-                        {session.model}
+                        {modelLabel(session.model)}
                       </span>
                       <span className={styles.badgeSmall} style={{ background: 'var(--tealD)', color: 'var(--teal)' }}>
                         {account?.name ?? session.accountId}
@@ -327,7 +328,7 @@ export function ExecRun() {
                   <span className={styles.activity}>
                     {!session ? 'not started' : lastBlock ? lastBlock.text.slice(0, 80) : 'starting…'}
                   </span>
-                  {session && <span className={styles.modelMeta}>{session.model}</span>}
+                  {session && <span className={styles.modelMeta}>{modelLabel(session.model)}</span>}
                 </div>
               </div>
             );
