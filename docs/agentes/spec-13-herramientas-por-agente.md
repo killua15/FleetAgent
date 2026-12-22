@@ -1,6 +1,6 @@
 # Spec 13 · Herramientas de Hangar por agente
 
-**Estado:** hecha en la rama `feat/agent-toolbox` (22-12-2026).
+**Estado:** publicada en Hangar 0.22.0 (22-12-2026). En 0.22.1, el agente recibe siempre la lista de bloques apagados y la indicación de pedir que los actives, en vez de pedirte comandos.
 
 ## Por qué
 Hasta ahora un agente recibía un juego fijo de herramientas:

@@ -28,6 +28,7 @@ export function AgentToolsField({ value, onChange }: { value: Record<string, str
         Lo que Hangar ya sabe hacer, sobre los proyectos de su ficha. Lo que escribe nunca se hace solo: lo propone y tú lo apruebas en «PENDIENTE DE
         APROBAR».
       </span>
+      <span className={styles.warn}>Las terminales del agente que ya estén abiertas no ven el cambio: ciérralas y ábrelas de nuevo.</span>
       {blocks.map((b) => {
         const level = (value[b.id] as ToolLevel | undefined) ?? null;
         return (
