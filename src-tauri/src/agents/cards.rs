@@ -355,6 +355,8 @@ pub fn enqueue(conn: &Connection, agent_id: &str, project_id: &str, new: &NewCar
         ],
     )
     .map_err(|e| e.to_string())?;
+    // Where the agent works by default (spec 11): this machine, or another.
+    conn.execute("UPDATE agent_cards SET machine_id = (SELECT default_machine_id FROM agents WHERE id = ?2) WHERE id = ?1", params![id, agent_id]).map_err(|e| e.to_string())?;
     get(conn, &id)
 }
 

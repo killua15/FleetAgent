@@ -7,6 +7,7 @@ import { toastError } from "./ErrorOverlay";
 import { useNavigation } from "../nav/NavigationProvider";
 import type { AgentCard } from "../types/cards";
 import type { TerminalInfo } from "../types/terminal";
+import { machineChip, useAccountMachines } from "../lib/accountMachines";
 import styles from "./AgentNotes.module.css";
 
 /** An agent's board cards (spec 4): state, queue place, open, pause or
@@ -15,6 +16,7 @@ export function AgentCards({ agentId }: { agentId: string }) {
   const { navigate } = useNavigation();
   const [cards, setCards] = useState<AgentCard[]>([]);
   const [open, setOpen] = useState(true);
+  const machines = useAccountMachines();
 
   const load = useCallback(() => {
     invoke<AgentCard[]>("list_agent_cards", { projectId: null, agentId })
@@ -49,6 +51,12 @@ export function AgentCards({ agentId }: { agentId: string }) {
               >
                 {cardChip(c)}
                 {c.queuePosition ? ` ${c.queuePosition}.º` : ""}
+                {(() => {
+                  const chip = machineChip(c, machines);
+                  return chip ? (
+                    <span style={chip.quiet ? { color: "var(--amber)" } : { opacity: 0.7 }}> · {chip.text}</span>
+                  ) : null;
+                })()}
               </span>
               <span
                 className={styles.text}
@@ -56,7 +64,15 @@ export function AgentCards({ agentId }: { agentId: string }) {
                 tabIndex={0}
                 style={{ cursor: "pointer" }}
                 title={`${c.branch}${c.lastStatus ? ` · ${c.lastStatus}` : ""}${c.lastMessage ? `\n\nÚltimo mensaje: ${c.lastMessage.slice(0, 400)}` : ""}\n\nabrir su terminal`}
-                onClick={() =>
+                onClick={() => {
+                  // On another machine (spec 11): its terminal is there.
+                  if (c.machineId) {
+                    navigate("machines", {
+                      peerId: c.machineId,
+                      terminalId: c.terminalId?.startsWith("starting:") ? undefined : (c.terminalId ?? undefined),
+                    });
+                    return;
+                  }
                   invoke<TerminalInfo>("open_agent_card", {
                     cardId: c.id,
                     cols: 80,
@@ -65,12 +81,31 @@ export function AgentCards({ agentId }: { agentId: string }) {
                     .then((info) =>
                       navigate("terminals", { focusTerminalId: info.id }),
                     )
-                    .catch((e) => toastError(String(e)))
-                }
+                    .catch((e) => toastError(String(e)));
+                }}
               >
                 {c.key} · {c.title}
               </span>
               <span style={{ display: "flex" }}>
+                {machines.length > 0 && c.terminalId === null && c.state !== "done" && (
+                  <select
+                    className={styles.remove}
+                    title="Trabajar en…: la máquina donde se abrirá (la cuenta de cada máquina se elige en la ficha)"
+                    value={c.machineId ?? ""}
+                    onChange={(e) =>
+                      invoke("set_agent_card_machine", { cardId: c.id, machineId: e.target.value || null }).catch((err) =>
+                        toastError(String(err)),
+                      )
+                    }
+                  >
+                    <option value="">esta máquina</option>
+                    {machines.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
                 {c.state === "paused" ? (
                   <button
                     className={styles.remove}

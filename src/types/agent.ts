@@ -81,6 +81,8 @@ export interface AgentBadge {
   card?: { id: string; key: string } | null;
   /** The terminal is the agent's desk for its project (spec 5). */
   desk?: boolean;
+  /** A card sent here by another machine of the account (spec 11). */
+  remote?: boolean;
 }
 
 export const PLACE_LABEL: Record<PlaceKind, string> = {

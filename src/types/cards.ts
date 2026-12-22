@@ -55,6 +55,17 @@ export interface AgentCard {
   stackBaseSha: string | null;
   syncState: 'updating' | 'current' | 'behind' | 'conflict' | 'failed' | null;
   syncNote: string | null;
+  /** Spec 11: the machine of the account it works on (null: this one), when
+   * that machine last spoke for it, and whether it was paused for going quiet. */
+  machineId: string | null;
+  remoteSeenAt: string | null;
+  remotePaused: boolean;
+}
+
+/** Spec 11: where an agent works by default, and its account on each machine. */
+export interface AgentMachines {
+  defaultMachineId: string | null;
+  accounts: { machineId: string; accountId: string }[];
 }
 
 export interface NewCard {

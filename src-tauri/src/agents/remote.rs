@@ -385,6 +385,87 @@ pub fn watch<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
+// ---------------------------------------------------------------- main: where an agent works
+
+/// Where an agent works by default, and the account it uses on each of the
+/// account's other machines (chosen once, remembered).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentMachines {
+    pub default_machine_id: Option<String>,
+    pub accounts: Vec<MachineAccount>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineAccount {
+    pub machine_id: String,
+    pub account_id: String,
+}
+
+pub fn machines_of(conn: &Connection, agent_id: &str) -> Result<AgentMachines, String> {
+    let default_machine_id = conn.query_row("SELECT default_machine_id FROM agents WHERE id = ?1", params![agent_id], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare("SELECT machine_id, account_id FROM agent_machine_accounts WHERE agent_id = ?1 ORDER BY machine_id").map_err(|e| e.to_string())?;
+    let accounts = stmt.query_map(params![agent_id], |r| Ok(MachineAccount { machine_id: r.get(0)?, account_id: r.get(1)? })).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
+    Ok(AgentMachines { default_machine_id, accounts })
+}
+
+/// Saves where it works. A default machine needs an account chosen there.
+pub fn save_machines(conn: &Connection, agent_id: &str, machines: &AgentMachines) -> Result<(), String> {
+    let default = machines.default_machine_id.as_deref().map(str::trim).filter(|m| !m.is_empty());
+    if let Some(m) = default {
+        if !machines.accounts.iter().any(|a| a.machine_id == m && !a.account_id.trim().is_empty()) {
+            return Err("choose the account it uses on that machine first".into());
+        }
+    }
+    conn.execute("UPDATE agents SET default_machine_id = ?2 WHERE id = ?1", params![agent_id, default]).map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM agent_machine_accounts WHERE agent_id = ?1", params![agent_id]).map_err(|e| e.to_string())?;
+    for a in machines.accounts.iter().filter(|a| !a.account_id.trim().is_empty()) {
+        conn.execute("INSERT INTO agent_machine_accounts (agent_id, machine_id, account_id) VALUES (?1, ?2, ?3)", params![agent_id, a.machine_id, a.account_id.trim()]).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Moves a card to another machine (or back here, with `None`) while it
+/// isn't running. Its conversation stays where it ran: it starts afresh there.
+pub fn move_card(conn: &Connection, card_id: &str, machine: Option<&str>) -> Result<Card, String> {
+    let card = cards::get(conn, card_id)?;
+    if card.terminal_id.is_some() {
+        return Err(format!("{} is running: pause it before giving it to another machine", card.key));
+    }
+    let machine = machine.map(str::trim).filter(|m| !m.is_empty());
+    if let Some(m) = machine {
+        if machine_account(conn, &card.agent_id, m).is_none() {
+            return Err("choose, in the agent's profile, the account it uses on that machine".into());
+        }
+    }
+    if machine == card.machine_id.as_deref() {
+        return Ok(card);
+    }
+    conn.execute("UPDATE agent_cards SET machine_id = ?2, conversation_id = NULL, remote_paused = 0, remote_seen_at = NULL, updated_at = ?3 WHERE id = ?1", params![card.id, machine, now()]).map_err(|e| e.to_string())?;
+    cards::get(conn, card_id)
+}
+
+#[tauri::command]
+pub fn agent_machines(app: AppHandle, agent_id: String) -> Result<AgentMachines, String> {
+    with_conn(&app, |c| machines_of(c, &agent_id))
+}
+
+#[tauri::command]
+pub fn save_agent_machines(app: AppHandle, agent_id: String, machines: AgentMachines) -> Result<AgentMachines, String> {
+    with_conn(&app, |c| {
+        save_machines(c, &agent_id, &machines)?;
+        machines_of(c, &agent_id)
+    })
+}
+
+#[tauri::command]
+pub fn set_agent_card_machine(app: AppHandle, card_id: String, machine_id: Option<String>) -> Result<Card, String> {
+    let card = with_conn(&app, |c| move_card(c, &card_id, machine_id.as_deref()))?;
+    let _ = app.emit("agent-cards-changed", ());
+    Ok(card)
+}
+
 /// The other machine asks the main machine (spec 11). `peer` is set by the
 /// bridge from the authenticated sender, never by the caller.
 #[tauri::command]
@@ -958,5 +1039,25 @@ mod tests {
         assert_eq!(now.terminal_id, Some(starting_marker(&card.id)), "it holds its slot while starting");
         assert_eq!(started.lock().unwrap().as_ref().unwrap()["payload"]["cardId"], card.id);
         let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn a_card_goes_to_a_machine_only_with_an_account_there_and_only_while_stopped() {
+        let conn = cards::tests::conn();
+        conn.execute_batch(crate::db::REMOTE_AGENTS_DDL).ok();
+        let none = AgentMachines { default_machine_id: Some("m2".into()), accounts: vec![] };
+        assert!(save_machines(&conn, "a1", &none).unwrap_err().contains("account"));
+        let card = card_on(&conn, None);
+        assert!(move_card(&conn, &card.id, Some("m2")).unwrap_err().contains("account"));
+        let set = AgentMachines { default_machine_id: Some("m2".into()), accounts: vec![MachineAccount { machine_id: "m2".into(), account_id: "acc-there".into() }] };
+        save_machines(&conn, "a1", &set).unwrap();
+        assert_eq!(machines_of(&conn, "a1").unwrap(), set);
+        // New cards go where it works by default.
+        let new = cards::NewCard { task: cards::tests::task("8"), branch: "feat/CU-8".into(), create: true, base_branch: None, notes: None, feature: None };
+        assert_eq!(cards::enqueue(&conn, "a1", "p1", &new).unwrap().machine_id.as_deref(), Some("m2"));
+        let moved = move_card(&conn, &card.id, Some("m2")).unwrap();
+        assert_eq!(moved.machine_id.as_deref(), Some("m2"));
+        assert!(move_card(&conn, &card.id, None).unwrap().machine_id.is_none(), "back here");
+        conn.execute("UPDATE agent_cards SET terminal_id = 't' WHERE id = ?1", params![card.id]).unwrap();
+        assert!(move_card(&conn, &card.id, Some("m2")).unwrap_err().contains("pause it"));
     }
 }

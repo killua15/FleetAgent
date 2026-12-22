@@ -12,6 +12,7 @@ import type { Skill } from '../types/settings';
 import type { TerminalInfo } from '../types/terminal';
 import { AgentNotes } from '../components/AgentNotes';
 import { AgentCards } from '../components/AgentCards';
+import { AgentMachinesField } from '../components/AgentMachinesField';
 import { AGENT_COLORS, CHECK_LABEL, type Agent, type AgentInput, type CheckReport } from '../types/agent';
 import { slugify } from '../lib/agentFormat';
 import { AgentsActivityPanel } from '../components/AgentsActivityPanel';
@@ -236,6 +237,7 @@ export function Agents() {
                   </div>
                 );
               })()}
+              <AgentMachinesField agentId={agent.id} />
               <AgentCards agentId={agent.id} />
               <AgentNotes agentId={agent.id} />
             </div>

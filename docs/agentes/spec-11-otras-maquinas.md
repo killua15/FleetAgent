@@ -1,6 +1,6 @@
 # Spec 11 · Agentes en otras máquinas
 
-Estado: **aprobada 22-12-2026** · pendiente de implementar · depende de las specs 0, 1, 3 y 4 · plan completo en `agentes-plan.html` (sección 11)
+Estado: **aprobada e implementada 22-12-2026** en la rama `feat/agents` (falta `hangar agent … --on`, ver al final; la prueba con tus dos máquinas está pendiente) · depende de las specs 0, 1, 3 y 4 · plan completo en `agentes-plan.html` (sección 11)
 
 **Es opcional.** Solo aparece si tienes más de una máquina con Hangar en tu cuenta y el acceso remoto encendido en ellas (0.10: «Máquinas», apagado por defecto en cada una). Con una sola máquina nada cambia. Vale para cualquier proyecto, forja o gestor de tareas.
 
@@ -129,3 +129,31 @@ Estado: **aprobada 22-12-2026** · pendiente de implementar · depende de las sp
 4. **El repo no está clonado en la otra máquina:**
    - decirlo y no arrancar (lo que recomiendo);
    - ofrecer clonarlo en la carpeta que elijas.
+
+## Cómo quedó (implementación, 22-12-2026)
+
+**Nombres finales.** Los comandos son `remote_agent_start`, `remote_agent_stop` y `remote_agent_call`. Llevan el prefijo `remote_` porque el receptor solo inyecta el `peer` en esos comandos, y su nivel es `machine`. Rust llama a otra máquina con `bridge/outbound.rs`: emite `bridge-peer-call`, el webview hace la llamada cifrada y contesta con `bridge_peer_call_done`.
+
+**En la otra máquina** (`agents/remote.rs`, mitad «la otra máquina»):
+- encuentra el proyecto por `repo_key`;
+- hace `git fetch` y crea el worktree desde `origin/<base>`; una tarjeta apilada exige que la parte de abajo esté subida;
+- escribe el brief y abre la terminal con la cuenta elegida y con la memoria que compuso la principal; de su base de datos no lee nada del agente;
+- esa terminal no se guarda para reabrirla al reiniciar, así que nunca vuelve sin sus barreras;
+- solo `git_fetch` y `git_push` corren allí, y además se rechazan las ramas que protege la principal; todo lo demás, las herramientas de docs y los hooks van a la principal;
+- las preguntas se consultan cada 3 s; hay un ping cada 60 s, y a los 10 min sin respuesta la terminal se cierra y la conversación queda allí;
+- al cerrarse, avisa (`closed`) y la principal libera el hueco.
+
+**En la principal:**
+- `start_remote` ocupa el hueco antes de pedir el arranque, con el marcador `starting:<tarjeta>`;
+- el payload no lleva tokens;
+- pausar pide el cierre a la otra máquina, y si esa petición se pierde, el siguiente ping oye `run: false`;
+- el latido de MRs y la cascada escriben en su sesión allí con `write_terminal`;
+- el watcher pausa una tarjeta a los 10 min en silencio (`remote_paused`) y la reanuda sola cuando su máquina vuelve a saludar.
+
+**Pantallas:**
+- en la ficha, la sección «TRABAJA EN»: la máquina por defecto, y la cuenta en cada máquina, leída de esa máquina por el puente;
+- en la tarjeta, el selector «trabajar en…» mientras no corre, y el chip «en <máquina>» o «<máquina> sin conexión»;
+- al pulsar la tarjeta se abre «Máquinas» con esa máquina y esa terminal.
+
+**Pendiente:** `hangar agent <slug> --on <máquina>`. Hoy una sesión remota existe solo como tarjeta: el reenvío de herramientas y la autorización van por tarjeta. Una sesión de consola sin tarjeta necesita su propio registro en la principal. Queda para una iteración aparte.
+
