@@ -375,33 +375,27 @@ fn permission_key(terminal_id: &str, request_id: &str) -> String {
     format!("chan:{terminal_id}:{request_id}")
 }
 
-/// A session asks permission: it goes to the inbox and the chats, and the
-/// answer back to the session. Never approved by itself.
-fn ask_permission<R: Runtime>(app: &AppHandle<R>, grant: &Grant, input: &Value) -> Result<(), String> {
-    let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
-    let request_id = s("request_id");
-    if request_id.is_empty() {
-        return Err("no request_id".into());
-    }
-    let key = permission_key(&grant.terminal_id, &request_id);
+/// A permission waiting for the user: in the inbox and the chats (with
+/// ✅/❌), answered through `permission_bridge` — never by an agent.
+fn register_permission<R: Runtime>(app: &AppHandle<R>, grant: &Grant, key: &str, tool_name: &str, description: &str, preview: &str) -> std::sync::mpsc::Receiver<bool> {
     let pending = PendingPermission {
-        key: key.clone(),
+        key: key.to_string(),
         terminal_id: grant.terminal_id.clone(),
         agent_id: grant.agent_id.clone(),
         agent_name: grant.agent_name.clone(),
-        tool_name: s("tool_name"),
-        description: s("description"),
-        preview: s("input_preview").chars().take(600).collect(),
+        tool_name: tool_name.to_string(),
+        description: description.to_string(),
+        preview: preview.chars().take(600).collect(),
         created_at: chrono::Utc::now().to_rfc3339(),
     };
     let (tx, rx) = std::sync::mpsc::channel::<bool>();
     if let Some(state) = app.try_state::<crate::permission_bridge::PendingApprovals>() {
         if let Ok(mut map) = state.0.lock() {
-            map.insert(key.clone(), tx);
+            map.insert(key.to_string(), tx);
         }
     }
     if let Ok(mut m) = PERMISSIONS.lock() {
-        m.insert(key.clone(), pending.clone());
+        m.insert(key.to_string(), pending.clone());
     }
     let _ = app.emit("agent-inbox-changed", ());
     let detail = if pending.description.is_empty() { pending.preview.clone() } else { pending.description.clone() };
@@ -412,19 +406,38 @@ fn ask_permission<R: Runtime>(app: &AppHandle<R>, grant: &Grant, input: &Value) 
         &format!("{} asks to use {}", grant.agent_name, pending.tool_name),
         &detail,
         crate::notifications::Target::new("agents", format!("talk:{}", grant.agent_id)),
-        Some(crate::chat::replies::ReplyRef::Approval(key.clone())),
+        Some(crate::chat::replies::ReplyRef::Approval(key.to_string())),
     );
+    rx
+}
+
+/// Takes it out of the inbox and the approvals; whether it was still there.
+fn unregister_permission<R: Runtime>(app: &AppHandle<R>, key: &str) -> bool {
+    if let Some(state) = app.try_state::<crate::permission_bridge::PendingApprovals>() {
+        if let Ok(mut map) = state.0.lock() {
+            map.remove(key);
+        }
+    }
+    let still = PERMISSIONS.lock().map(|mut m| m.remove(key).is_some()).unwrap_or(false);
+    let _ = app.emit("agent-inbox-changed", ());
+    still
+}
+
+/// A session asks permission: it goes to the inbox and the chats, and the
+/// answer back to the session. Never approved by itself.
+fn ask_permission<R: Runtime>(app: &AppHandle<R>, grant: &Grant, input: &Value) -> Result<(), String> {
+    let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    let request_id = s("request_id");
+    if request_id.is_empty() {
+        return Err("no request_id".into());
+    }
+    let key = permission_key(&grant.terminal_id, &request_id);
+    let rx = register_permission(app, grant, &key, &s("tool_name"), &s("description"), &s("input_preview"));
     let (app, terminal, keep) = (app.clone(), grant.terminal_id.clone(), with_conn(app, |c| Ok(autonomy::load(c).notify.unanswered == "keep")).unwrap_or(false));
     std::thread::spawn(move || {
         let life = if keep { Duration::from_secs(12 * 3600) } else { Duration::from_secs(30 * 60) };
         let answer = rx.recv_timeout(life);
-        if let Some(state) = app.try_state::<crate::permission_bridge::PendingApprovals>() {
-            if let Ok(mut map) = state.0.lock() {
-                map.remove(&key);
-            }
-        }
-        let still = PERMISSIONS.lock().map(|mut m| m.remove(&key).is_some()).unwrap_or(false);
-        let _ = app.emit("agent-inbox-changed", ());
+        let still = unregister_permission(&app, &key);
         // Answered in the terminal meanwhile: nothing to send.
         if !still {
             return;
@@ -433,6 +446,48 @@ fn ask_permission<R: Runtime>(app: &AppHandle<R>, grant: &Grant, input: &Value) 
         push(&terminal, json!({ "type": "permission", "request_id": request_id, "behavior": if allow { "allow" } else { "deny" } }));
     });
     Ok(())
+}
+
+// ---------------------------------------------------------------- the PermissionRequest hook
+
+/// How long the hook waits for the user before Claude Code shows its own
+/// dialog in the terminal.
+pub const PERMISSION_WAIT: Duration = Duration::from_secs(10 * 60);
+
+/// What a permission asks, in a line: the command, the file, or the input.
+pub fn permission_preview(tool_input: &Value) -> String {
+    let text = ["command", "file_path", "notebook_path", "url", "pattern", "path"]
+        .iter()
+        .find_map(|k| tool_input.get(k).and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| serde_json::to_string(tool_input).unwrap_or_default());
+    text.chars().take(600).collect()
+}
+
+/// The hook's answer for a decision.
+pub fn permission_decision(allow: bool) -> Value {
+    let mut decision = json!({ "behavior": if allow { "allow" } else { "deny" } });
+    if !allow {
+        decision["message"] = json!("The user denied it from Hangar.");
+    }
+    json!({ "hookSpecificOutput": { "hookEventName": "PermissionRequest", "decision": decision } })
+}
+
+/// Claude Code's `PermissionRequest` hook, for an agent's terminal whose
+/// channel doesn't relay permissions (an organization that blocks channels):
+/// the user answers from the chats or the inbox. Unanswered within `wait`,
+/// nothing is decided and Claude Code shows its own dialog.
+pub fn permission_hook<R: Runtime>(app: &AppHandle<R>, grant: &Grant, input: &Value, wait: Duration) -> Option<Value> {
+    // The channel relays it, with the dialog on screen meanwhile.
+    if connected(&grant.terminal_id) {
+        return None;
+    }
+    let tool = input.get("tool_name").and_then(Value::as_str).unwrap_or("a tool").to_string();
+    let preview = permission_preview(input.get("tool_input").unwrap_or(&Value::Null));
+    let key = format!("hook:{}:{}", grant.terminal_id, uuid::Uuid::new_v4());
+    let rx = register_permission(app, grant, &key, &tool, "", &preview);
+    let answer = rx.recv_timeout(wait).ok();
+    unregister_permission(app, &key);
+    answer.map(permission_decision)
 }
 
 // ---------------------------------------------------------------- Hangar's side of the HTTP server
