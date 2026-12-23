@@ -109,8 +109,11 @@ pub fn announce_to<R: Runtime>(app: &AppHandle<R>, category: &str, title: &str, 
         }
         for s in targets {
             let mut msg = msg.clone();
-            if let (Some((agent_id, agent_name)), Some(db)) = (&agent, app.try_state::<DbConnection>()) {
-                msg.topic = super::topics::ensure(&db, &s, &crate::credential_vault::get(&s.credential_ref).unwrap_or_default(), agent_id, agent_name);
+            if let Some(db) = app.try_state::<DbConnection>().filter(|_| super::topics::on(&s.kind, &s.config)) {
+                // An agent's notice goes to its topic; the rest of this PC's,
+                // to this PC's topic (General only if neither exists).
+                let own = agent.as_ref().and_then(|(agent_id, agent_name)| super::topics::ensure(&db, &s, &crate::credential_vault::get(&s.credential_ref).unwrap_or_default(), agent_id, agent_name));
+                msg.topic = own.or_else(|| db.0.lock().ok().and_then(|c| super::topics::machine_thread(&c, &s.id)));
             }
             let secret = match crate::credential_vault::get(&s.credential_ref) {
                 Ok(secret) => secret,

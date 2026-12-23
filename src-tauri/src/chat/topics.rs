@@ -21,6 +21,31 @@ pub const DDL: &str = "CREATE TABLE IF NOT EXISTS chat_topics (
   PRIMARY KEY (connection_id, agent_id)
 );";
 
+/// This PC's own topic, «🖥 <PC>», is kept under this id: what the user
+/// writes there goes to this PC's chief, and this PC's notices that aren't
+/// an agent's go there instead of General — with one bot per PC in the same
+/// group, each Hangar keeps to its own topics.
+pub const MACHINE: &str = "@machine";
+
+pub fn machine_title(machine: &str) -> String {
+    format!("🖥 {machine}")
+}
+
+pub fn machine_thread(conn: &Connection, connection_id: &str) -> Option<i64> {
+    thread_of(conn, connection_id, MACHINE)
+}
+
+/// What Hangar says when it opens this PC's topic.
+pub fn welcome(chief: Option<&str>) -> String {
+    let who = match chief {
+        Some(name) => format!("Te responde {name}, el jefe de este PC, con las herramientas de Hangar."),
+        None => "Este PC aún no tiene jefe: crea un agente de tipo «jefe» en Hangar › Agentes para hablar conmigo aquí.".to_string(),
+    };
+    format!(
+        "Soy el Hangar de este PC. Escríbeme aquí lo que quieras: «¿cómo está todo?», «¿qué espera por mí?», «para todo» o «reanuda», «haz una ronda», «¿cuánta cuota me queda?», «abre la mesa de Dev TMS».\n{who}\nLos permisos se aprueban solo con los botones ✅/❌. Cada agente tiene su tema; lo que escribas en General no lo lee ningún PC."
+    )
+}
+
 pub fn on(kind: &str, config: &ChatConfig) -> bool {
     kind == "telegram" && config.extra.get("topics").and_then(Value::as_bool).unwrap_or(false)
 }
@@ -103,14 +128,25 @@ pub fn ensure_all(db: &crate::db::DbConnection, s: &Stored, secret: &str) -> Res
     if !on(&s.kind, &s.config) {
         return Ok(0);
     }
-    let todo = {
+    let (has_machine, chief, todo) = {
         let c = db.0.lock().map_err(|e| e.to_string())?;
-        missing(&c, &s.id)?
+        let chief = crate::agents::chief::chief(&c).ok().flatten().map(|a| a.name);
+        (machine_thread(&c, &s.id).is_some(), chief, missing(&c, &s.id)?)
     };
+    let mut made = 0;
+    if !has_machine {
+        let machine = crate::bridge::session::machine_name(db);
+        let id = create(db, s, secret, MACHINE, &machine_title(&machine)).map_err(|e| explain(&e))?;
+        let hello = super::Message { title: format!("Hangar · {machine}"), body: welcome(chief.as_deref()), footer: super::dispatch::footer(&machine), buttons: None, topic: Some(id) };
+        if let Err(e) = super::send(&s.kind, &s.config, secret, &hello) {
+            log::warn!("chat topics: couldn't greet in {}'s topic — {e}", machine);
+        }
+        made += 1;
+    }
     for (id, name) in &todo {
         create(db, s, secret, id, name).map_err(|e| explain(&e))?;
     }
-    Ok(todo.len())
+    Ok(made + todo.len())
 }
 
 /// Telegram's refusal, in what the user has to change.
@@ -125,7 +161,7 @@ pub fn explain(error: &str) -> String {
     } else {
         "revisa que el grupo tenga «Temas» y el bot sea administrador con «Administrar temas»"
     };
-    format!("no se pudieron crear los temas de los agentes: {fix} ({error})")
+    format!("no se pudieron crear los temas de este PC y sus agentes: {fix} ({error})")
 }
 
 /// The agent a notification is about: its target is `agents` with
