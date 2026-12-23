@@ -637,6 +637,7 @@ pub fn topic_route(topic: i64, machine: Option<i64>, owner: Option<&str>) -> Top
 pub enum ApprovalTarget<'a> {
     Chief(&'a str),
     Action(&'a str),
+    Dep(&'a str),
     Permission,
 }
 
@@ -645,6 +646,8 @@ pub fn approval_target(id: &str) -> ApprovalTarget<'_> {
         ApprovalTarget::Chief(p)
     } else if let Some(a) = id.strip_prefix("action:") {
         ApprovalTarget::Action(a)
+    } else if let Some(d) = id.strip_prefix("dep:") {
+        ApprovalTarget::Dep(d)
     } else {
         ApprovalTarget::Permission
     }
@@ -754,6 +757,7 @@ fn act(app: &AppHandle, db: &DbConnection, s: &Stored, secret: &str, threads: &[
             let decided = match approval_target(&request_id) {
                 ApprovalTarget::Chief(p) => crate::agents::chief::decide_from_chat(app, p, allow).map(Some),
                 ApprovalTarget::Action(a) => crate::agents::toolbox::decide_from_chat(app, a, allow).map(Some),
+                ApprovalTarget::Dep(d) => crate::agents::deps::decide_from_chat(app, d, allow).map(Some),
                 ApprovalTarget::Permission => crate::permission_bridge::respond_to_permission_request_impl(app, &request_id, allow).map(|_| None),
             };
             let outcome = match decided {

@@ -142,9 +142,9 @@ pub fn seen(conn: &Connection, project_id: &str) -> Result<HashMap<String, Seen>
     Ok(rows)
 }
 
-/// Inserts a proposed arrow unless the pair is already known, either way.
-/// A rejected arrow stays rejected: it isn't proposed again.
-fn insert_proposed(conn: &Connection, project_id: &str, source_id: &str, task: &str, on: &str, origin: &str, reason: Option<&str>) -> Result<bool, String> {
+/// Inserts an arrow unless the pair is already known, either way. A rejected
+/// arrow stays rejected: it isn't brought back.
+fn insert_arrow(conn: &Connection, project_id: &str, source_id: &str, task: &str, on: &str, origin: &str, reason: Option<&str>) -> Result<bool, String> {
     if task == on {
         return Ok(false);
     }
@@ -159,11 +159,18 @@ fn insert_proposed(conn: &Connection, project_id: &str, source_id: &str, task: &
         return Ok(false);
     }
     conn.execute(
-        "INSERT INTO task_deps (project_id, source_id, task_id, depends_on, origin, state, mode, reason, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 'proposed', 'auto', ?6, ?7)",
-        params![project_id, source_id, task, on, origin, reason, now()],
+        "INSERT INTO task_deps (project_id, source_id, task_id, depends_on, origin, state, mode, reason, created_at, decided_at, notified) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'auto', ?7, ?8, ?9, ?10)",
+        params![project_id, source_id, task, on, origin, if trusted(origin) { "approved" } else { "proposed" }, reason, now(), trusted(origin).then(now), trusted(origin) as i64],
     )
     .map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+/// Arrows the user already drew in their tracker ("waiting on", the
+/// subtasks' order) need no second yes in Hangar: they're approved as they
+/// come. Only an agent's arrow waits for the user (in Hangar or the chat).
+pub fn trusted(origin: &str) -> bool {
+    matches!(origin, "tracker" | "subtasks")
 }
 
 /// What a read of the tracker tells: the statuses, the "waiting on" arrows,
@@ -174,7 +181,7 @@ pub fn observe(conn: &Connection, project_id: &str, tasks: &[crate::task_sources
     for task in tasks {
         record_seen(conn, project_id, task)?;
         for on in &task.depends_on {
-            if insert_proposed(conn, project_id, &task.source_id, &task.external_id, on, "tracker", None)? {
+            if insert_arrow(conn, project_id, &task.source_id, &task.external_id, on, "tracker", None)? {
                 new += 1;
             }
         }
@@ -191,11 +198,17 @@ pub fn observe(conn: &Connection, project_id: &str, tasks: &[crate::task_sources
         }
         list.sort_by(|a, b| a.order.partial_cmp(&b.order).unwrap_or(std::cmp::Ordering::Equal));
         for pair in list.windows(2) {
-            if insert_proposed(conn, project_id, &source, &pair[1].external_id, &pair[0].external_id, "subtasks", None)? {
+            if insert_arrow(conn, project_id, &source, &pair[1].external_id, &pair[0].external_id, "subtasks", None)? {
                 new += 1;
             }
         }
     }
+    // The tracker's arrows from before they were trusted.
+    conn.execute(
+        "UPDATE task_deps SET state = 'approved', decided_at = ?2, notified = 1 WHERE project_id = ?1 AND state = 'proposed' AND origin IN ('tracker', 'subtasks')",
+        params![project_id, now()],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(new)
 }
 
@@ -212,7 +225,7 @@ pub fn propose(conn: &Connection, project_id: &str, source_id: &str, task: &str,
     match state.as_deref() {
         Some("rejected") => Err("the user rejected that dependency before: don't propose it again".into()),
         Some(_) => Ok(false),
-        None => insert_proposed(conn, project_id, source_id, task, on, "agent", Some(reason.trim())),
+        None => insert_arrow(conn, project_id, source_id, task, on, "agent", Some(reason.trim())),
     }
 }
 
@@ -579,19 +592,53 @@ pub fn review(conn: &Connection, project_id: &str) -> Result<Review, String> {
 }
 
 /// Arrows proposed and not told yet that touch a card that isn't done.
-fn untold_proposals(conn: &Connection, project_id: &str) -> Result<usize, String> {
-    let n: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM task_deps d WHERE d.project_id = ?1 AND d.state = 'proposed' AND d.notified = 0
+/// The proposed arrows touching live cards not yet told: each is announced
+/// once, with ✅/❌.
+fn untold_proposals(conn: &Connection, project_id: &str) -> Result<Vec<Edge>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT d.source_id, d.task_id, d.depends_on, d.origin, d.state, d.mode, d.reason FROM task_deps d WHERE d.project_id = ?1 AND d.state = 'proposed' AND d.notified = 0
                AND EXISTS (SELECT 1 FROM agent_cards c WHERE c.project_id = d.project_id AND c.source_id = d.source_id AND c.state != 'done' AND c.external_id IN (d.task_id, d.depends_on))",
-            params![project_id],
-            |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
-    if n > 0 {
+    let rows: Vec<Edge> = stmt
+        .query_map(params![project_id], |r| {
+            Ok(Edge { source_id: r.get(0)?, task_id: r.get(1)?, depends_on: r.get(2)?, origin: r.get(3)?, state: r.get(4)?, mode: r.get(5)?, reason: r.get(6)? })
+        })
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .collect();
+    if !rows.is_empty() {
         conn.execute("UPDATE task_deps SET notified = 1 WHERE project_id = ?1 AND state = 'proposed'", params![project_id]).map_err(|e| e.to_string())?;
     }
-    Ok(n as usize)
+    Ok(rows)
+}
+
+/// The chats' id for one arrow.
+pub fn approval_ref(project_id: &str, e: &Edge) -> String {
+    format!("{project_id}|{}|{}|{}", e.source_id, e.task_id, e.depends_on)
+}
+
+/// How an arrow reads in a chat: "CE-2.4 espera a CE-2.3".
+pub fn arrow_title(seen: &HashMap<String, Seen>, e: &Edge) -> String {
+    let name = |id: &str| seen.get(&k(&e.source_id, id)).map(|s| if s.title.is_empty() { s.key.clone() } else { format!("{} «{}»", s.key, s.title) }).unwrap_or_else(|| id.to_string());
+    format!("Dependencia propuesta: {} espera a {}", name(&e.task_id), name(&e.depends_on))
+}
+
+/// ✅/❌ on an arrow's message in a chat. `id` is `approval_ref`'s.
+pub fn decide_from_chat<R: Runtime>(app: &AppHandle<R>, id: &str, allow: bool) -> Result<String, String> {
+    let mut parts = id.splitn(4, '|');
+    let (Some(project), Some(source), Some(task), Some(on)) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return Err("not an arrow".into());
+    };
+    let pending = with_conn(app, |c| edges(c, project))?.into_iter().any(|e| e.source_id == source && e.task_id == task && e.depends_on == on && e.state == "proposed");
+    if !pending {
+        return Err("no longer pending".into());
+    }
+    let state = if allow { "approved" } else { "rejected" };
+    with_conn(app, |c| decide_edges(c, project, &[EdgeDecision { source_id: source.into(), task_id: task.into(), depends_on: on.into(), state: state.into(), mode: None }]))?;
+    evaluate(app, project)?;
+    Ok(if allow { "la tarjeta sigue según tus reglas".into() } else { "la tarjeta ya no la espera".into() })
 }
 
 // ---------------------------------------------------------------- the graph, for the screens and the desk
@@ -854,9 +901,20 @@ pub fn evaluate<R: Runtime>(app: &AppHandle<R>, project_id: &str) -> Result<(), 
         }
     }
     let untold = with_conn(app, |c| untold_proposals(c, project_id))?;
-    if untold > 0 {
-        let body = if untold == 1 { "1 new dependency touches your agents' cards. They wait until you look at it.".to_string() } else { format!("{untold} new dependencies touch your agents' cards. They wait until you look at them.") };
-        crate::notifications::record(app, crate::notifications::kind::TASK, |_| true, "Dependencies to approve", &body, crate::notifications::Target::new("deps", project_id));
+    if !untold.is_empty() {
+        let seen = with_conn(app, |c| seen(c, project_id)).unwrap_or_default();
+        for e in &untold {
+            let why = e.reason.clone().filter(|r| !r.trim().is_empty()).map(|r| format!("{r}\n")).unwrap_or_default();
+            crate::notifications::record_with_reply(
+                app,
+                crate::notifications::kind::APPROVAL,
+                |_| true,
+                &arrow_title(&seen, e),
+                &format!("{why}Its card waits until you decide."),
+                crate::notifications::Target::new("deps", project_id),
+                Some(crate::chat::replies::ReplyRef::Approval(format!("dep:{}", approval_ref(project_id, e)))),
+            );
+        }
     }
     let queued: Vec<String> = with_conn(app, |c| {
         let mut stmt = c.prepare("SELECT DISTINCT agent_id FROM agent_cards WHERE project_id = ?1 AND state = 'queued'").map_err(|e| e.to_string())?;
@@ -928,6 +986,11 @@ pub async fn dependency_graph<R: Runtime>(app: AppHandle<R>, project_id: String,
 pub async fn decide_dependencies<R: Runtime>(app: AppHandle<R>, project_id: String, decisions: Vec<EdgeDecision>) -> Result<(), String> {
     crate::blocking::run_blocking(move || {
         with_conn(&app, |c| decide_edges(c, &project_id, &decisions))?;
+        // Their messages in the chats say it was decided here.
+        for d in &decisions {
+            let e = Edge { source_id: d.source_id.clone(), task_id: d.task_id.clone(), depends_on: d.depends_on.clone(), origin: String::new(), state: d.state.clone(), mode: String::new(), reason: None };
+            crate::chat::replies::settled(&app, &format!("dep:{}", approval_ref(&project_id, &e)), d.state == "approved");
+        }
         evaluate(&app, &project_id)
     })
     .await?
@@ -1147,11 +1210,16 @@ mod tests {
         let tasks = [task("1", &[], Some("10"), Some(1.0)), task("2", &["1"], Some("10"), Some(2.0)), task("3", &[], Some("10"), Some(3.0)), task("4", &["9"], None, None)];
         assert_eq!(observe(&conn, "p1", &tasks).unwrap(), 3, "2→1 and 4→9 from the tracker, 3→2 from the order (2→1 already known)");
         let all = edges(&conn, "p1").unwrap();
-        assert!(all.iter().any(|e| e.task_id == "3" && e.depends_on == "2" && e.origin == "subtasks" && e.state == "proposed"));
+        assert!(all.iter().any(|e| e.task_id == "3" && e.depends_on == "2" && e.origin == "subtasks" && e.state == "approved"), "the tracker's arrows need no second yes");
         decide_edges(&conn, "p1", &[EdgeDecision { source_id: "s".into(), task_id: "4".into(), depends_on: "9".into(), state: "rejected".into(), mode: None }]).unwrap();
         assert_eq!(observe(&conn, "p1", &tasks).unwrap(), 0, "nothing new, and the rejected one isn't proposed again");
         assert!(propose(&conn, "p1", "s", "4", "9", "x").is_err(), "the desk can't bring back what the user rejected");
         assert!(propose(&conn, "p1", "s", "3", "1", "uses its table").unwrap());
+        assert!(edges(&conn, "p1").unwrap().iter().any(|e| e.task_id == "3" && e.depends_on == "1" && e.state == "proposed"), "an agent's arrow waits for the user");
+        // One proposed before the tracker was trusted is approved on the next read.
+        conn.execute("UPDATE task_deps SET state = 'proposed' WHERE task_id = '2' AND depends_on = '1'", []).unwrap();
+        observe(&conn, "p1", &tasks).unwrap();
+        assert!(edges(&conn, "p1").unwrap().iter().any(|e| e.task_id == "2" && e.depends_on == "1" && e.state == "approved"));
         let seen = seen(&conn, "p1").unwrap();
         assert_eq!(seen[&k("s", "1")].status.as_deref(), Some("backlog"));
     }
@@ -1182,4 +1250,14 @@ mod tests {
         assert_eq!(start.stack, Some((one.id.clone(), "feat/CU-1".into(), "CU-1".into())));
         assert_eq!(cards::get(&conn, &two.id).unwrap().waiting, None);
     }
+
+    #[test]
+    fn an_agents_arrow_reads_with_the_tasks_names() {
+        let mut seen = HashMap::new();
+        seen.insert(k("s", "2"), Seen { key: "CE-2.4".into(), title: "editar".into(), status: None, kind: None });
+        let e = Edge { source_id: "s".into(), task_id: "2".into(), depends_on: "1".into(), origin: "agent".into(), state: "proposed".into(), mode: "auto".into(), reason: None };
+        assert_eq!(arrow_title(&seen, &e), "Dependencia propuesta: CE-2.4 «editar» espera a 1");
+        assert_eq!(approval_ref("p", &e), "p|s|2|1");
+    }
+
 }
