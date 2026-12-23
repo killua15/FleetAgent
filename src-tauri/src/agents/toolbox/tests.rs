@@ -60,6 +60,18 @@ impl Effects for Fake {
     fn notify(&self, title: &str, body: &str) {
         self.calls.borrow_mut().push(format!("notify {title} {body}"));
     }
+    fn pause(&self, paused: bool) -> Result<(), String> {
+        self.calls.borrow_mut().push(format!("pause {paused}"));
+        Ok(())
+    }
+    fn round(&self) -> Result<String, String> {
+        self.calls.borrow_mut().push("round".into());
+        Ok("round done".into())
+    }
+    fn open_agent(&self, who: &str) -> Result<String, String> {
+        self.calls.borrow_mut().push(format!("open {who}"));
+        Ok("opened".into())
+    }
 }
 
 #[test]
@@ -235,4 +247,47 @@ fn act_is_a_level_only_where_the_block_writes_something() {
     let told = rules(&doer).unwrap();
     assert!(told.contains("Coordinación (read and act") && told.contains("`propose_message`"), "{told}");
     assert!(told.contains("MRs y tareas (read and propose)"), "{told}");
+}
+
+/// The chief is also this PC's Hangar: «Control de Hangar» (act) and «Uso»
+/// (read) unless its profile says otherwise; a worker gets neither.
+#[test]
+fn the_chief_controls_this_pc_by_default_and_can_be_turned_off() {
+    let conn = conn();
+    let mut i = super::super::tests_input("boss");
+    i.account_id = None;
+    i.kind = super::super::KIND_CHIEF.into();
+    let boss = super::super::save(&conn, i).unwrap();
+    assert!(allowed(&boss, "hangar_status").is_ok() && allowed(&boss, "pause_all").is_ok() && allowed(&boss, "usage").is_ok());
+    assert!(allowed(&boss, "propose_notify").is_err(), "«Uso» is read only by default");
+    let told = rules(&boss).unwrap();
+    assert!(told.contains("Control de Hangar (read and act"), "{told}");
+
+    let worker = agent(&conn, "dev", &[], None);
+    assert!(allowed(&worker, "hangar_status").is_err() && allowed(&worker, "usage").is_err());
+
+    // Off on purpose: stored as «off», only where the chief has a default.
+    let levels: BTreeMap<String, String> = [("control", "off"), ("code", "off")].iter().map(|(b, l)| (b.to_string(), l.to_string())).collect();
+    let clean = clean_levels(&levels);
+    assert_eq!(clean.get("control").map(String::as_str), Some(OFF));
+    assert_eq!(clean.get("code"), None, "a block with no default is simply absent");
+    let mut quiet = boss.clone();
+    quiet.tools = clean;
+    assert!(allowed(&quiet, "hangar_status").is_err());
+}
+
+#[test]
+fn control_pauses_resumes_rounds_and_opens_but_never_approves() {
+    let conn = conn();
+    let a = agent(&conn, "ctl", &[("control", "propose")], None);
+    let fake = Fake::default();
+    for (tool, payload) in [("pause_all", json!({})), ("resume_all", json!({})), ("run_round", json!({})), ("open_agent", json!({ "agent": "dev-tms" }))] {
+        let id = propose(&conn, &a, tool, None, "Hangar", "x", payload).unwrap();
+        let (action, payload) = load(&conn, &id).unwrap();
+        run(&action, &payload, &fake).unwrap();
+    }
+    assert_eq!(*fake.calls.borrow(), vec!["pause true", "pause false", "round", "open dev-tms"]);
+    let control = BLOCKS.iter().find(|b| b.id == "control").unwrap();
+    assert!(control.read.iter().chain(control.propose.iter()).all(|t| !t.contains("approve") && !t.contains("permission")), "approving stays the user's");
+    assert!(CONTROLS.iter().all(|t| control.propose.contains(t)));
 }

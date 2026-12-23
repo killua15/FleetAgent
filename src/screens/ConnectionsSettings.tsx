@@ -276,12 +276,13 @@ export function ConnectionsSettings() {
                     <>
                       <label className={styles.check}>
                         <input type="checkbox" checked={form.extra.topics === true} onChange={(e) => setForm({ ...form, extra: { ...form.extra, topics: e.target.checked } })} />
-                        Un tema por agente: cada agente escribe en su propio tema, y lo que escribas en su tema le llega a él
+                        Un tema por agente y otro para este PC: cada agente escribe en el suyo, y en «🖥 este PC» hablas con su jefe y controlas Hangar
                       </label>
                       {form.extra.topics === true && (
                         <span className={shared.hint}>
                           Necesita un supergrupo con «Temas» activado y el bot como administrador con permiso «Gestionar temas»; el ID del chat empieza por
-                          -100. Hangar crea el tema de cada agente la primera vez que tiene algo que decir. El tema «General» es para Hangar y el jefe.
+                          -100. Hangar crea los temas al vincular. Lo que escribas en «🖥 este PC» lo recibe el jefe de este PC; con varios PCs, usa un
+                          bot por PC en el mismo grupo: cada Hangar atiende solo sus temas, y General no lo lee ninguno.
                         </span>
                       )}
                     </>

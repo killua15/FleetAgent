@@ -200,3 +200,18 @@ fn a_refused_topic_says_what_to_fix_in_telegram() {
     assert!(explain("Telegram answered 400: Bad Request: not enough rights to manage topics").contains("administrador"));
     assert!(explain("Telegram answered 400: Bad Request: chat not found").contains("-100"));
 }
+
+/// Spec 14: with one bot per PC in a group, each Hangar answers only in its
+/// own topics; General is nobody's once this PC has its topic.
+#[test]
+fn each_pc_answers_only_in_its_own_topics() {
+    use super::super::topics::MACHINE;
+    assert_eq!(topic_route(50, Some(50), Some(MACHINE)), TopicRoute::Chief, "this PC's topic → its chief");
+    assert_eq!(topic_route(61, Some(50), Some("a1")), TopicRoute::Agent("a1".into()), "one of its agents");
+    assert_eq!(topic_route(77, Some(50), None), TopicRoute::Ignore, "another PC's topic");
+    assert_eq!(topic_route(0, Some(50), None), TopicRoute::Ignore, "General, once this PC has its topic");
+    assert_eq!(topic_route(0, None, None), TopicRoute::Chief, "General while Telegram refused the PC's topic");
+    let hello = super::super::topics::welcome(Some("MASTER"));
+    assert!(hello.contains("MASTER") && hello.contains("✅/❌") && hello.contains("General"));
+    assert!(super::super::topics::welcome(None).contains("«jefe»"));
+}

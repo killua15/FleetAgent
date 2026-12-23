@@ -42,9 +42,20 @@ pub struct Block {
     pub proposes: Option<&'static str>,
     pub read: &'static [&'static str],
     pub propose: &'static [&'static str],
+    /// The chief's level when its profile says nothing about this block
+    /// (the chief is also this PC's Hangar in its chat topic).
+    pub chief_default: Option<&'static str>,
 }
 
-pub const BLOCKS: [Block; 4] = [
+/// A block the profile turned off on purpose: only stored where the chief
+/// would otherwise get it by default.
+pub const OFF: &str = "off";
+
+/// The control block's writes: they run at once under «act», with no
+/// hourly limit and even while paused — `resume_all` must work then.
+const CONTROLS: [&str; 4] = ["pause_all", "resume_all", "run_round", "open_agent"];
+
+pub const BLOCKS: [Block; 5] = [
     Block {
         id: "mrs_tasks",
         label: "MRs y tareas",
@@ -53,6 +64,7 @@ pub const BLOCKS: [Block; 4] = [
         proposes: Some("Proponer comentarios o respuestas en una MR, y cambios de estado o comentarios en una tarea."),
         read: &["mrs", "mr", "mr_diff", "tasks", "task_detail"],
         propose: &["propose_mr_comment", "propose_task_status", "propose_task_comment"],
+        chief_default: None,
     },
     Block {
         id: "code",
@@ -62,6 +74,7 @@ pub const BLOCKS: [Block; 4] = [
         proposes: None,
         read: &["git_log", "git_branches", "commit_files", "commit_diff", "worktree_changes", "diagrams"],
         propose: &[],
+        chief_default: None,
     },
     Block {
         id: "coordination",
@@ -71,6 +84,7 @@ pub const BLOCKS: [Block; 4] = [
         proposes: Some("Escribir a otro agente (Hangar le abre terminal si no tiene) o a otra terminal."),
         read: &["sessions", "terminal_tail", "agents_board"],
         propose: &["message_agent", "request_work", "propose_message"],
+        chief_default: None,
     },
     Block {
         id: "usage",
@@ -80,6 +94,17 @@ pub const BLOCKS: [Block; 4] = [
         proposes: Some("Proponer un aviso para ti (notificación y tu chat conectado)."),
         read: &["usage"],
         propose: &["propose_notify"],
+        chief_default: Some(READ),
+    },
+    Block {
+        id: "control",
+        label: "Control de Hangar",
+        about: "Este PC entero: sus terminales y qué hacen, la bandeja (permisos, preguntas, propuestas y repartos) y la salida de cualquier terminal. Pensado para el jefe, que te responde en el tema de este PC en Telegram. Aprobar permisos queda siempre para ti.",
+        brief: "see this whole PC (its terminals and what they do, the inbox, any terminal's output) and control it: pause or resume autonomy, run a round, open an agent's terminal",
+        proposes: Some("Parar o reanudar la autonomía, lanzar una ronda y abrir la terminal de un agente."),
+        read: &["hangar_status", "pending", "terminal_output"],
+        propose: &["pause_all", "resume_all", "run_round", "open_agent"],
+        chief_default: Some(ACT),
     },
 ];
 
@@ -99,6 +124,7 @@ pub fn clean_levels(levels: &BTreeMap<String, String>) -> BTreeMap<String, Strin
         .filter_map(|(id, level)| {
             let block = BLOCKS.iter().find(|b| b.id == id)?;
             match level.as_str() {
+                OFF if block.chief_default.is_some() => Some((id.clone(), OFF.to_string())),
                 READ => Some((id.clone(), READ.to_string())),
                 PROPOSE | ACT if !block.propose.is_empty() => Some((id.clone(), level.clone())),
                 PROPOSE | ACT => Some((id.clone(), READ.to_string())),
@@ -118,7 +144,11 @@ fn level_words(level: &str) -> &'static str {
 }
 
 fn level<'a>(agent: &'a Agent, block: &str) -> Option<&'a str> {
-    agent.tools.get(block).map(String::as_str).filter(|l| [READ, PROPOSE, ACT].contains(l))
+    match agent.tools.get(block).map(String::as_str) {
+        Some(l) => [READ, PROPOSE, ACT].contains(&l).then_some(l),
+        None if agent.is_chief() => BLOCKS.iter().find(|b| b.id == block).and_then(|b| b.chief_default),
+        None => None,
+    }
 }
 
 /// Whether the agent may call `tool`, and why not.
@@ -223,6 +253,13 @@ fn def(name: &str) -> Value {
         "propose_message" => tool("propose_message", "Propose a message for another terminal (typed in as if the user wrote it). Nothing is sent until the user approves it.", json!({ "terminal": s("Its id, from `sessions`."), "text": s("The message, up to 4000 characters.") }), &["terminal", "text"]),
         "usage" => tool("usage", "Each account's quota (5-hour and weekly windows, hours left at this pace) and each project's weekly budget and spend. Read only.", json!({}), &[]),
         "propose_notify" => tool("propose_notify", "Propose a notice for the user: a Hangar notification, also sent to the user's connected chats. Sent only once the user approves it.", json!({ "title": s("Up to 120 characters."), "body": s("Up to 2000 characters.") }), &["title", "body"]),
+        "hangar_status" => tool("hangar_status", "This whole PC at a glance: autonomy running or paused, the inbox (permissions, questions, proposals, assignments waiting for the user), every open terminal with its state (working, waiting, idle) and its agent or card, and the agents' board. Read only.", json!({}), &[]),
+        "pending" => tool("pending", "What waits for the user, in detail: each permission (who asks to run what), question and proposal. The user approves permissions with the buttons in the chat or in Hangar's BANDEJA — you can't, and never say you did. Read only.", json!({}), &[]),
+        "terminal_output" => tool("terminal_output", "The last lines of any terminal open on this PC. Read only.", json!({ "terminal": s("Its id or its name, as `hangar_status` lists them.") }), &["terminal"]),
+        "pause_all" => tool("pause_all", "«Parar todo»: no agent acts by itself, no rules assign and no events wake anyone until resumed. Terminals stay open.", json!({}), &[]),
+        "resume_all" => tool("resume_all", "Undo «Parar todo»: agents act again by their profiles.", json!({}), &[]),
+        "run_round" => tool("run_round", "Run a round now: triage the backlog by the rules, look for stalled cards, deliver pending events. Answers with what it did.", json!({}), &[]),
+        "open_agent" => tool("open_agent", "Open an agent's terminal on this PC (its desk, or the chief's session) if it has none.", json!({ "agent": s("Its console name, name or id.") }), &["agent"]),
         _ => json!({ "name": name }),
     }
 }
@@ -538,6 +575,15 @@ pub trait Effects {
     fn message(&self, from: &str, terminal: &str, text: &str) -> Result<(), String>;
     fn message_agent(&self, from_agent_id: &str, to: &str, card: Option<&str>, text: &str) -> Result<String, String>;
     fn notify(&self, title: &str, body: &str);
+    fn pause(&self, _paused: bool) -> Result<(), String> {
+        Err("pausing isn't available here".into())
+    }
+    fn round(&self) -> Result<String, String> {
+        Err("rounds aren't available here".into())
+    }
+    fn open_agent(&self, _who: &str) -> Result<String, String> {
+        Err("opening terminals isn't available here".into())
+    }
 }
 
 /// Does an approved proposal. Its note on success.
@@ -560,6 +606,10 @@ pub fn run(action: &AgentAction, payload: &Value, effects: &dyn Effects) -> Resu
             effects.notify(&p("title"), &p("body"));
             Ok("notified".into())
         }
+        "pause_all" => effects.pause(true).map(|_| "everything paused: no rules, events or «act» steps until resumed".into()),
+        "resume_all" => effects.pause(false).map(|_| "resumed: agents act again by their profiles".into()),
+        "run_round" => effects.round(),
+        "open_agent" => effects.open_agent(&p("agent")),
         other => Err(format!("unknown proposal '{other}'")),
     }
 }
@@ -630,6 +680,28 @@ impl<R: Runtime> Effects for Live<R> {
     }
     fn notify(&self, title: &str, body: &str) {
         crate::notifications::record(&self.0, crate::notifications::kind::AGENT, |_| true, title, body, crate::notifications::Target::new("agents", "actions"));
+    }
+    fn pause(&self, paused: bool) -> Result<(), String> {
+        let now = with_conn(&self.0, |c| {
+            super::autonomy::set_paused(c, paused)?;
+            Ok(super::autonomy::load(c))
+        })?;
+        let _ = self.0.emit("autonomy-changed", &now);
+        Ok(())
+    }
+    fn round(&self) -> Result<String, String> {
+        let t = super::routing::round(&self.0, &chrono::Local::now().format("%H:%M").to_string())?;
+        let mut out = vec![format!("round done: {} assigned by rule, {} proposed to the user, {} sent to the chief", t.assigned.len(), t.proposed.len(), t.unrouted.len())];
+        out.extend(t.assigned.iter().map(|l| format!("- {l}")));
+        out.extend(t.errors.iter().map(|e| format!("(error: {e})")));
+        Ok(out.join("\n"))
+    }
+    fn open_agent(&self, who: &str) -> Result<String, String> {
+        let agent = with_conn(&self.0, |c| super::channel::find_agent(c, who))?;
+        if let Some(id) = super::channel::terminal_of(&self.0, &agent.id, None) {
+            return Ok(format!("{} already has a terminal open ({id})", agent.name));
+        }
+        super::channel::open_for(&self.0, &agent).map(|id| format!("opened {}'s terminal ({id})", agent.name))
     }
 }
 
@@ -857,6 +929,28 @@ fn call_inner<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &str, args: &
             proposed(app, &agent, name, None, &name_of, &format!("send a message to «{name_of}»"), json!({ "terminal": id, "text": text }))
         }
         "agents_board" => with_conn(app, |c| super::chief::status_text(c, &agent)),
+        "hangar_status" => status_text(app, &agent),
+        "pending" => with_conn(app, pending_text),
+        "terminal_output" => {
+            let wanted = arg(args, "terminal").ok_or("give the terminal's id or name (from `hangar_status`)")?;
+            let found = crate::terminals::list_terminals(app.clone())
+                .unwrap_or_default()
+                .into_iter()
+                .find(|t| t.id == wanted || t.display_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(wanted)) || t.title.eq_ignore_ascii_case(wanted))
+                .ok_or("no terminal with that id or name on this PC (`hangar_status` lists them)")?;
+            let tail = crate::terminals::get_terminal_tail(app.clone(), found.id.clone())?;
+            let clean = strip_ansi(&tail);
+            let lines: Vec<&str> = clean.lines().filter(|l| !l.trim().is_empty()).collect();
+            Ok(lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n"))
+        }
+        "pause_all" => proposed(app, &agent, name, None, "Hangar", "pause every agent («Parar todo»)", json!({})),
+        "resume_all" => proposed(app, &agent, name, None, "Hangar", "resume the agents", json!({})),
+        "run_round" => proposed(app, &agent, name, None, "Hangar", "run a round now", json!({})),
+        "open_agent" => {
+            let who = arg(args, "agent").ok_or("give the agent's console name (`agent`)")?;
+            let target = with_conn(app, |c| super::channel::find_agent(c, who))?;
+            proposed(app, &agent, name, None, &target.name, &format!("open {}'s terminal", target.name), json!({ "agent": target.slug }))
+        }
         "usage" => with_conn(app, usage_text),
         "propose_notify" => {
             let title = text_arg(args, "title", 120)?;
@@ -908,14 +1002,7 @@ fn find_task<R: Runtime>(app: &AppHandle<R>, scope: &[Proj], project: Option<&st
 }
 
 fn terminals_in<R: Runtime>(app: &AppHandle<R>, projects: &[&Proj]) -> Vec<(crate::terminals::TerminalInfo, String)> {
-    let states: BTreeMap<String, String> = crate::terminals::list_terminal_states(app.clone())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|a| {
-            let v = serde_json::to_value(&a).ok()?;
-            Some((v.get("id")?.as_str()?.to_string(), v.get("state").map(|s| s.as_str().map(str::to_string).unwrap_or_else(|| s.to_string())).unwrap_or_default()))
-        })
-        .collect();
+    let states = terminal_states(app);
     crate::terminals::list_terminals(app.clone())
         .unwrap_or_default()
         .into_iter()
@@ -947,10 +1034,90 @@ pub fn usage_text(conn: &Connection) -> Result<String, String> {
     Ok(out.join("\n"))
 }
 
+/// The terminals' states by id, as words.
+fn terminal_states<R: Runtime>(app: &AppHandle<R>) -> BTreeMap<String, String> {
+    crate::terminals::list_terminal_states(app.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|a| {
+            let v = serde_json::to_value(&a).ok()?;
+            Some((v.get("id")?.as_str()?.to_string(), v.get("state").map(|s| s.as_str().map(str::to_string).unwrap_or_else(|| s.to_string())).unwrap_or_default()))
+        })
+        .collect()
+}
+
+/// `hangar_status`: the whole PC.
+fn status_text<R: Runtime>(app: &AppHandle<R>, agent: &Agent) -> Result<String, String> {
+    let machine = app.try_state::<DbConnection>().map(|db| crate::bridge::session::machine_name(&db)).unwrap_or_default();
+    let (inbox, board) = with_conn(app, |c| Ok((super::inbox::inbox(c), super::chief::status_text(c, agent)?)))?;
+    let mut out = vec![format!("PC: {machine}")];
+    out.push(format!("autonomy: {}", if inbox.paused { "PAUSED («Parar todo» is on)" } else { "running" }));
+    out.push(format!(
+        "waiting for the user: {} permission(s), {} question(s), {} proposal(s), {} assignment(s)",
+        inbox.permissions.len(),
+        inbox.questions,
+        inbox.proposals,
+        inbox.assignments
+    ));
+    let states = terminal_states(app);
+    let terminals = crate::terminals::list_terminals(app.clone()).unwrap_or_default();
+    out.push(format!("terminals ({}):", terminals.len()));
+    for t in &terminals {
+        let who = match &t.agent {
+            Some(b) => match &b.card {
+                Some(card) => format!(" · {} on {}", b.name, card.key),
+                None if b.chief => format!(" · {} (chief)", b.name),
+                None => format!(" · {} (desk)", b.name),
+            },
+            None => String::new(),
+        };
+        out.push(format!("- [{}] {} · {}{who} · {}", t.id, t.display_name.clone().unwrap_or_else(|| t.title.clone()), states.get(&t.id).map(String::as_str).unwrap_or("?"), t.cwd));
+    }
+    out.push(String::new());
+    out.push(board);
+    Ok(out.join("\n"))
+}
+
+/// `pending`: the inbox in detail.
+pub fn pending_text(conn: &Connection) -> Result<String, String> {
+    let inbox = super::inbox::inbox(conn);
+    let mut out = Vec::new();
+    for p in &inbox.permissions {
+        out.push(format!("- permission: {} asks to use {} — {}", p.agent_name, p.tool_name, if p.preview.is_empty() { &p.description } else { &p.preview }));
+    }
+    let mut stmt = conn
+        .prepare("SELECT COALESCE(a.name, ''), q.questions_json FROM agent_questions q LEFT JOIN agents a ON a.id = q.agent_id WHERE q.state = 'pending' ORDER BY q.asked_at")
+        .map_err(|e| e.to_string())?;
+    let questions: Vec<(String, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
+    for (who, json) in questions {
+        let asked: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
+        let first = asked.as_array().and_then(|a| a.first()).and_then(|q| q.get("question")).and_then(Value::as_str).unwrap_or("(a question)");
+        out.push(format!("- question from {who}: {first}"));
+    }
+    let mut stmt = conn
+        .prepare("SELECT COALESCE(g.name, ''), a.summary FROM agent_actions a LEFT JOIN agents g ON g.id = a.agent_id WHERE a.state = 'proposed' ORDER BY a.created_at")
+        .map_err(|e| e.to_string())?;
+    let proposals: Vec<(String, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
+    for (who, summary) in proposals {
+        out.push(format!("- proposal from {who}: {summary}"));
+    }
+    if inbox.assignments > 0 {
+        out.push(format!("- {} assignment(s) proposed by the chief, in Agents › JEFE", inbox.assignments));
+    }
+    if out.is_empty() {
+        return Ok("Nothing waits for the user.".into());
+    }
+    out.push("Permissions are approved only by the user: the ✅/❌ buttons in the chat, or Hangar's BANDEJA.".into());
+    Ok(out.join("\n"))
+}
+
 fn proposed<R: Runtime>(app: &AppHandle<R>, agent: &Agent, tool: &str, project_id: Option<&str>, target: &str, summary: &str, payload: Value) -> Result<String, String> {
     let id = with_conn(app, |c| propose(c, agent, tool, project_id, target, summary, payload))?;
     let mut held = None;
     if block_of(tool).and_then(|b| level(agent, b.id)) == Some(ACT) {
+        if CONTROLS.contains(&tool) {
+            return acted(app, agent, &id, summary);
+        }
         match with_conn(app, |c| super::autonomy::may_act(c, &agent.id)) {
             Ok(()) => return acted(app, agent, &id, summary),
             Err(why) => held = Some(why),
@@ -985,7 +1152,8 @@ fn acted<R: Runtime>(app: &AppHandle<R>, agent: &Agent, id: &str, summary: &str)
     })?;
     let _ = app.emit("agent-actions-changed", ());
     match outcome {
-        Ok(note) if action.tool == "message_agent" => Ok(format!("Done: {note}.")),
+        // Its own reply says it: no second notice.
+        Ok(note) if action.tool == "message_agent" || CONTROLS.contains(&action.tool.as_str()) => Ok(format!("Done: {note}.")),
         Ok(note) => {
             crate::notifications::record(app, crate::notifications::kind::AGENT, |_| true, &format!("{} did: {summary}", agent.name), &note, crate::notifications::Target::new("agents", format!("talk:{}", agent.id)));
             Ok(format!("Done: {summary} — {note}."))

@@ -576,6 +576,39 @@ pub fn tick(app: &AppHandle) {
     }
 }
 
+/// Where something written in a topic goes, before looking agents up.
+#[derive(Debug, PartialEq)]
+pub enum TopicRoute {
+    /// This PC's chief: its own topic, or General when it has none yet.
+    Chief,
+    /// One of this PC's agents.
+    Agent(String),
+    /// Looked up: the agent to wake.
+    To(Box<crate::agents::Agent>),
+    /// This PC's topic, but it has no chief.
+    NoChief,
+    /// Another PC's topic, or General once this PC has its own: with one
+    /// bot per PC in a group, every bot reads them, so none answers.
+    Ignore,
+}
+
+/// `topic` 0 is General. `machine` is this PC's topic, `owner` the agent
+/// whose topic it is on this PC.
+pub fn topic_route(topic: i64, machine: Option<i64>, owner: Option<&str>) -> TopicRoute {
+    if topic == 0 {
+        // Before this PC's topic exists (Telegram refused it), General is
+        // the only place to talk.
+        return if machine.is_none() { TopicRoute::Chief } else { TopicRoute::Ignore };
+    }
+    if machine == Some(topic) {
+        return TopicRoute::Chief;
+    }
+    match owner {
+        Some(id) if id != super::topics::MACHINE => TopicRoute::Agent(id.to_string()),
+        _ => TopicRoute::Ignore,
+    }
+}
+
 /// What came in for these threads.
 fn poll(s: &Stored, secret: &str, threads: &[Thread]) -> Result<Vec<Incoming>, String> {
     let chat = s.config.channel().unwrap_or_default().to_string();
@@ -688,20 +721,33 @@ fn act(app: &AppHandle, db: &DbConnection, s: &Stored, secret: &str, threads: &[
             }
         }
         Action::Topic { topic, text } => {
-            let agent = db.0.lock().ok().and_then(|c| {
-                let id = if topic == 0 { None } else { super::topics::agent_of(&c, &s.id, topic) };
-                match id {
-                    Some(id) => crate::agents::get(&c, &id).ok(),
-                    None => crate::agents::chief::chief(&c).ok().flatten(),
+            let route = db.0.lock().ok().map(|c| {
+                let machine = super::topics::machine_thread(&c, &s.id);
+                let owner = if topic == 0 { None } else { super::topics::agent_of(&c, &s.id, topic) };
+                match topic_route(topic, machine, owner.as_deref()) {
+                    TopicRoute::Agent(id) => crate::agents::get(&c, &id).ok().map_or(TopicRoute::Ignore, |a| TopicRoute::To(Box::new(a))),
+                    TopicRoute::Chief => crate::agents::chief::chief(&c).ok().flatten().map_or(TopicRoute::NoChief, |a| TopicRoute::To(Box::new(a))),
+                    other => other,
                 }
             });
-            match agent {
-                Some(agent) => {
+            match route {
+                Some(TopicRoute::To(agent)) => {
                     if let Err(e) = crate::agents::channel::message_agent(app, &crate::agents::autonomy::Party::user(), &agent, None, &text) {
                         log::warn!("chat topics: couldn't give {} the message — {e}", agent.name);
                     }
                 }
-                None => log::info!("chat topics: a message in a topic with no agent (and no chief) was left"),
+                Some(TopicRoute::NoChief) => {
+                    let machine = crate::bridge::session::machine_name(db);
+                    let msg = Message {
+                        title: format!("Hangar · {machine}"),
+                        body: "Este PC no tiene jefe: crea un agente de tipo «jefe» en Hangar › Agentes y te responderá aquí.".into(),
+                        footer: super::dispatch::footer(&machine),
+                        buttons: None,
+                        topic: (topic != 0).then_some(topic),
+                    };
+                    let _ = super::send(&s.kind, &s.config, secret, &msg);
+                }
+                _ => log::info!("chat topics: a message in a topic that isn't this PC's was left"),
             }
         }
         Action::Answer { thread: _, to, text } => {

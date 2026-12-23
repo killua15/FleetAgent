@@ -534,7 +534,7 @@ export function Agents() {
                 onProjectsChanged={() => invoke<Project[]>('list_projects').then(setProjects).catch(() => {})}
               />
               <AgentDocsField value={editing.docs ?? null} onChange={(next) => set('docs', next)} />
-              <AgentToolsField value={editing.tools ?? {}} onChange={(next) => set('tools', next)} />
+              <AgentToolsField value={editing.tools ?? {}} onChange={(next) => set('tools', next)} chief={editing.kind === 'chief'} />
               <AgentAcceptsField
                 key={editing.id ?? 'new'}
                 value={editing.accepts ?? { tags: [], about: '', events: [] }}
