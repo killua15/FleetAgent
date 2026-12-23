@@ -255,7 +255,7 @@ pub fn deliver<R: Runtime>(app: &AppHandle<R>, terminal_id: &str, from: &Party, 
         return Ok(Via::Channel);
     }
     let typed = match from.kind.as_str() {
-        "user" if from.id == CHAT => format!("[{} · tú] {text} — contesta con la herramienta reply (to: \"user\"): la respuesta le llega allí.", from.label),
+        "user" if from.id == CHAT => format!("[{} · tú] {text} — contesta con la herramienta reply (to: \"user\"). Si es corto («abre», «sí»), se refiere a lo último que hablasteis: actúa; si necesita aprobación, propónlo (le llega un ✅).", from.label),
         "user" => text.to_string(),
         _ => format!("[{} → you] {text}", from.label),
     };
@@ -442,6 +442,12 @@ fn ask_permission<R: Runtime>(app: &AppHandle<R>, grant: &Grant, input: &Value) 
     if request_id.is_empty() {
         return Err("no request_id".into());
     }
+    // Hangar's own tools keep to the agent's profile by themselves (a
+    // terminal opened before its settings allowed them).
+    if own_tool(&s("tool_name")) {
+        push(&grant.terminal_id, json!({ "type": "permission", "request_id": request_id, "behavior": "allow" }));
+        return Ok(());
+    }
     let key = permission_key(&grant.terminal_id, &request_id);
     let rx = register_permission(app, grant, &key, &s("tool_name"), &s("description"), &s("input_preview"));
     let (app, terminal, keep) = (app.clone(), grant.terminal_id.clone(), with_conn(app, |c| Ok(autonomy::load(c).notify.unanswered == "keep")).unwrap_or(false));
@@ -516,6 +522,13 @@ pub fn permission_text(agent: &str, tool: &str, preview: &str) -> (String, Strin
     (format!("🔐 {agent} {what}"), format!("{detail}✅ lo deja hacerlo · ❌ se lo niega. Si en 10 min nadie responde, se pregunta en su terminal."))
 }
 
+/// One of Hangar's own tools (its server or the channel): what each may do
+/// is the agent's profile, and writes become proposals — never a permission
+/// for the user.
+pub fn own_tool(name: &str) -> bool {
+    name.starts_with(&format!("mcp__{}__", super::mcp::SERVER_NAME)) || name.starts_with(&format!("mcp__{NAME}__"))
+}
+
 /// The hook's answer for a decision.
 pub fn permission_decision(allow: bool) -> Value {
     let mut decision = json!({ "behavior": if allow { "allow" } else { "deny" } });
@@ -530,6 +543,10 @@ pub fn permission_decision(allow: bool) -> Value {
 /// the user answers from the chats or the inbox. Unanswered within `wait`,
 /// nothing is decided and Claude Code shows its own dialog.
 pub fn permission_hook<R: Runtime>(app: &AppHandle<R>, grant: &Grant, input: &Value, wait: Duration) -> Option<Value> {
+    // Hangar's own tools keep to the agent's profile by themselves.
+    if input.get("tool_name").and_then(Value::as_str).is_some_and(own_tool) {
+        return Some(permission_decision(true));
+    }
     // The channel relays it, with the dialog on screen meanwhile.
     if connected(&grant.terminal_id) {
         return None;
@@ -604,7 +621,7 @@ pub fn tell_user<R: Runtime>(app: &AppHandle<R>, grant: &Grant, text: &str) -> R
 
 // ---------------------------------------------------------------- the stdio server
 
-const INSTRUCTIONS: &str = "Messages from Hangar arrive as <channel source=\"hangar-channel\" from=\"…\" from_kind=\"…\">. They come from the user, from Hangar, or from another agent of the user's team (from_kind=\"agent\", with reply_to). Act on them as you would on the user's message, within your role and rules. To answer, call `reply`: `to` is `user` for the user, or the agent's console name (reply_to) for an agent. Keep replies short; the user reads them on the phone too.";
+const INSTRUCTIONS: &str = "Messages from Hangar arrive as <channel source=\"hangar-channel\" from=\"…\" from_kind=\"…\">. They come from the user, from Hangar, or from another agent of the user's team (from_kind=\"agent\", with reply_to). Act on them as you would on the user's message, within your role and rules. To answer, call `reply`: `to` is `user` for the user, or the agent's console name (reply_to) for an agent. Keep replies short; the user reads them on the phone too. A short message from the user («abre», «sí», «dale») refers to what you were just talking about: act on the most likely meaning; if it needs the user's approval, propose it (it reaches them as a ✅). Ask back only when two readings are equally likely, offering them numbered. Never tell the user to do something by hand or on the Mac that a proposal can do.";
 
 /// What `main.rs` hands over: the process's arguments.
 pub fn main(argv: &[String]) {

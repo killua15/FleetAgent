@@ -478,7 +478,22 @@ const MIGRATIONS: &[Migration] = &[
         run: autonomous_agents,
         transactional: true,
     },
+    Migration {
+        version: 66,
+        name: "chief_start_now",
+        run: chief_start_now,
+        transactional: true,
+    },
 ];
+
+/// «Start it now» (a chief's proposal the user approves with one ✅): the
+/// card opens at once, whatever its queue and dependencies say.
+fn chief_start_now(conn: &Connection) -> Result<(), String> {
+    if !has_column(conn, "chief_proposals", "start_now")? {
+        conn.execute_batch("ALTER TABLE chief_proposals ADD COLUMN start_now INTEGER NOT NULL DEFAULT 0;").map_err(|e| format!("could not add chief_proposals.start_now: {e}"))?;
+    }
+    Ok(())
+}
 
 /// Whether `table` already has a column named `column`.
 ///
@@ -1710,7 +1725,8 @@ CREATE TABLE IF NOT EXISTS chief_proposals (
   decided_at  TEXT,
   then_json   TEXT,
   base_branch TEXT,
-  notes       TEXT
+  notes       TEXT,
+  start_now   INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS chief_proposals_state ON chief_proposals(chief_id, state);
 CREATE TABLE IF NOT EXISTS card_stages (
