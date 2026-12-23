@@ -9,7 +9,7 @@ export interface ToolBlock {
   propose: string[];
 }
 
-export type ToolLevel = 'read' | 'propose';
+export type ToolLevel = 'read' | 'propose' | 'act';
 
 /** Something an agent proposed and the user decides. */
 export interface AgentAction {

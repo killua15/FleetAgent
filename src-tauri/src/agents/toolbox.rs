@@ -26,6 +26,8 @@ use crate::db::DbConnection;
 
 pub const READ: &str = "read";
 pub const PROPOSE: &str = "propose";
+/// Spec 14: what it would propose, it does — recorded, and told to the user.
+pub const ACT: &str = "act";
 
 /// One block of Hangar's features, as the profile offers it.
 #[derive(Debug, Clone, Serialize)]
@@ -98,16 +100,25 @@ pub fn clean_levels(levels: &BTreeMap<String, String>) -> BTreeMap<String, Strin
             let block = BLOCKS.iter().find(|b| b.id == id)?;
             match level.as_str() {
                 READ => Some((id.clone(), READ.to_string())),
-                PROPOSE if !block.propose.is_empty() => Some((id.clone(), PROPOSE.to_string())),
-                PROPOSE => Some((id.clone(), READ.to_string())),
+                PROPOSE | ACT if !block.propose.is_empty() => Some((id.clone(), level.clone())),
+                PROPOSE | ACT => Some((id.clone(), READ.to_string())),
                 _ => None,
             }
         })
         .collect()
 }
 
+/// A level, as the agent reads it.
+fn level_words(level: &str) -> &'static str {
+    match level {
+        PROPOSE => "read and propose",
+        ACT => "read and act: its `propose_*` tools do it at once",
+        _ => "read only",
+    }
+}
+
 fn level<'a>(agent: &'a Agent, block: &str) -> Option<&'a str> {
-    agent.tools.get(block).map(String::as_str).filter(|l| *l == READ || *l == PROPOSE)
+    agent.tools.get(block).map(String::as_str).filter(|l| [READ, PROPOSE, ACT].contains(l))
 }
 
 /// Whether the agent may call `tool`, and why not.
@@ -134,7 +145,7 @@ pub fn tool_names(agent: &Agent) -> Vec<&'static str> {
         .flat_map(|b| {
             let lvl = level(agent, b.id);
             let read: &[&str] = if lvl.is_some() { b.read } else { &[] };
-            let propose: &[&str] = if lvl == Some(PROPOSE) { b.propose } else { &[] };
+            let propose: &[&str] = if matches!(lvl, Some(PROPOSE | ACT)) { b.propose } else { &[] };
             read.iter().chain(propose.iter()).copied().collect::<Vec<_>>()
         })
         .collect()
@@ -156,7 +167,7 @@ pub fn all_defs() -> Vec<Value> {
 fn levels_line(agent: &Agent) -> Option<String> {
     let on: Vec<String> = BLOCKS
         .iter()
-        .filter_map(|b| level(agent, b.id).map(|l| format!("{} ({})", b.label, if l == PROPOSE { "read and propose" } else { "read only" })))
+        .filter_map(|b| level(agent, b.id).map(|l| format!("{} ({})", b.label, level_words(l))))
         .collect();
     (!on.is_empty()).then(|| on.join(", "))
 }
@@ -225,8 +236,8 @@ pub fn rules(agent: &Agent) -> Option<String> {
     for b in BLOCKS.iter() {
         match level(agent, b.id) {
             Some(lvl) => {
-                let tools: Vec<&str> = b.read.iter().chain(if lvl == PROPOSE { b.propose.iter() } else { [].iter() }).copied().collect();
-                on.push(format!("- {} ({}): {}", b.label, if lvl == PROPOSE { "read and propose" } else { "read only" }, tools.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(", ")));
+                let tools: Vec<&str> = b.read.iter().chain(if lvl != READ { b.propose.iter() } else { [].iter() }).copied().collect();
+                on.push(format!("- {} ({}): {}", b.label, level_words(lvl), tools.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(", ")));
             }
             None => off.push(format!("- {}: {}", b.label, b.brief)),
         }
@@ -236,7 +247,7 @@ pub fn rules(agent: &Agent) -> Option<String> {
         text.push_str("Your profile gives you none of Hangar's tool blocks yet.\n");
     } else {
         text.push_str(&format!(
-            "Your profile gives you these blocks of Hangar's features, scoped to your projects:\n{}\n\nA `propose_*` tool does nothing by itself: the user approves or rejects it in Hangar, and you hear what happened in a later message. Never say it is done before that.\n",
+            "Your profile gives you these blocks of Hangar's features, scoped to your projects:\n{}\n\nUnder «read and propose», a `propose_*` tool does nothing by itself: the user approves or rejects it in Hangar, and you hear what happened in a later message — never say it is done before that. Under «read and act», the same tool does it at once and tells you the outcome.\n",
             on.join("\n")
         ));
     }
@@ -911,7 +922,10 @@ pub fn usage_text(conn: &Connection) -> Result<String, String> {
 }
 
 fn proposed<R: Runtime>(app: &AppHandle<R>, agent: &Agent, tool: &str, project_id: Option<&str>, target: &str, summary: &str, payload: Value) -> Result<String, String> {
-    with_conn(app, |c| propose(c, agent, tool, project_id, target, summary, payload))?;
+    let id = with_conn(app, |c| propose(c, agent, tool, project_id, target, summary, payload))?;
+    if block_of(tool).and_then(|b| level(agent, b.id)) == Some(ACT) {
+        return acted(app, agent, &id, summary);
+    }
     let _ = app.emit("agent-actions-changed", ());
     crate::notifications::record(
         app,
@@ -922,6 +936,28 @@ fn proposed<R: Runtime>(app: &AppHandle<R>, agent: &Agent, tool: &str, project_i
         crate::notifications::Target::new("agents", "actions"),
     );
     Ok(format!("Proposed: {summary}. Nothing is done until the user approves it in Hangar; you'll hear the outcome in a later message."))
+}
+
+/// Spec 14, level «act»: does it now, keeps the record, tells the user.
+fn acted<R: Runtime>(app: &AppHandle<R>, agent: &Agent, id: &str, summary: &str) -> Result<String, String> {
+    let (action, payload) = with_conn(app, |c| load(c, id))?;
+    let outcome = run(&action, &payload, &Live(app.clone()));
+    with_conn(app, |c| {
+        match &outcome {
+            Ok(note) => finish(c, id, "done", note)?,
+            Err(e) => finish(c, id, "failed", e)?,
+        }
+        c.execute("UPDATE agent_actions SET told = 1 WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
+        Ok(())
+    })?;
+    let _ = app.emit("agent-actions-changed", ());
+    match outcome {
+        Ok(note) => {
+            crate::notifications::record(app, crate::notifications::kind::AGENT, |_| true, &format!("{} did: {summary}", agent.name), &note, crate::notifications::Target::new("agents", "actions"));
+            Ok(format!("Done: {summary} — {note}."))
+        }
+        Err(e) => Err(format!("{summary} failed: {e}")),
+    }
 }
 
 /// The line its next message carries about decided proposals.

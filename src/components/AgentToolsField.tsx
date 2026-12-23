@@ -25,8 +25,7 @@ export function AgentToolsField({ value, onChange }: { value: Record<string, str
     <div className={styles.field}>
       <span className={styles.label}>HERRAMIENTAS DE HANGAR</span>
       <span className={styles.hint}>
-        Lo que Hangar ya sabe hacer, sobre los proyectos de su ficha. Lo que escribe nunca se hace solo: lo propone y tú lo apruebas en «PENDIENTE DE
-        APROBAR».
+        Lo que Hangar ya sabe hacer, sobre los proyectos de su ficha. «Proponer» espera tu aprobación en «PENDIENTE DE APROBAR»; «actuar» lo hace solo, lo registra y te avisa.
       </span>
       <span className={styles.hint}>El agente lo ve al momento, también en sus terminales ya abiertas.</span>
       {blocks.map((b) => {
@@ -46,6 +45,11 @@ export function AgentToolsField({ value, onChange }: { value: Record<string, str
               {b.proposes && (
                 <button className={level === 'propose' ? styles.skillOn : styles.skill} onClick={() => setLevel(b.id, 'propose')}>
                   leer y proponer
+                </button>
+              )}
+              {b.proposes && (
+                <button className={level === 'act' ? styles.skillOn : styles.skill} onClick={() => setLevel(b.id, 'act')} title="Lo hace sin esperar tu aprobación; queda registrado y te avisa">
+                  leer y actuar
                 </button>
               )}
             </div>

@@ -2607,9 +2607,34 @@ pub(crate) fn terminal_for_session<R: Runtime>(app: &AppHandle<R>, session_id: &
         .map(|handle| handle.info.clone())
 }
 
-/// Types a line into a terminal that's already open, as if the user had.
+/// How long the text sits before its Enter (spec 14). Claude Code and Codex
+/// take a chunk with its own line break as pasted text and leave it in the
+/// input box; the Enter must arrive on its own, a moment later.
+const SUBMIT_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// What to type for `text`: as is when it's one line, as a bracketed paste
+/// when it has several, so no line break submits half of it.
+pub(crate) fn typed(text: &str) -> String {
+    let text = text.trim_end_matches(['\n', '\r']);
+    if text.contains('\n') {
+        format!("\x1b[200~{}\x1b[201~", text.replace("\x1b[201~", ""))
+    } else {
+        text.to_string()
+    }
+}
+
+/// Types a message into a terminal that's already open and sends it, as if the
+/// user had: the text, then Enter on its own (spec 14, experiment A).
 pub(crate) fn send_line_to_terminal<R: Runtime>(app: &AppHandle<R>, id: &str, line: &str) -> Result<(), String> {
-    write_terminal(app.clone(), id.to_string(), format!("{line}\n"))
+    write_terminal(app.clone(), id.to_string(), typed(line))?;
+    let (app, id) = (app.clone(), id.to_string());
+    std::thread::spawn(move || {
+        std::thread::sleep(SUBMIT_DELAY);
+        if let Err(e) = write_terminal(app, id, "\r".to_string()) {
+            log::warn!("terminals: the Enter didn't reach the terminal: {e}");
+        }
+    });
+    Ok(())
 }
 
 /// One terminal's live state, for the UI.
@@ -3549,6 +3574,16 @@ mod digest_tests {
 
 #[cfg(test)]
 mod tests {
+    /// One line goes as is; several go as one bracketed paste, so no line
+    /// break submits half of the message. The Enter is never part of it.
+    #[test]
+    fn a_message_is_typed_without_its_enter() {
+        assert_eq!(super::typed("revisa la !413\n"), "revisa la !413");
+        let several = super::typed("hilo 1: usa ;\nhilo 2: test vacío");
+        assert_eq!(several, "\x1b[200~hilo 1: usa ;\nhilo 2: test vacío\x1b[201~");
+        assert!(!super::typed("a\x1b[201~\nb").contains("\x1b[201~\nb"), "a paste can't be closed early");
+    }
+
     /// Remote output is cut so every slice fits one bridge message, and the
     /// slices put back together are exactly the original bytes.
     #[test]

@@ -220,3 +220,15 @@ fn turning_a_block_on_works_on_the_next_call_and_the_agent_hears_it_once() {
     let cleared = agent(&conn, "late-off", &[], None);
     assert!(levels_change(&mut seen, "t1", &cleared).unwrap().contains("no longer"));
 }
+
+#[test]
+fn act_is_a_level_only_where_the_block_writes_something() {
+    let conn = conn();
+    let doer = agent(&conn, "doer", &[("coordination", "act"), ("code", "act"), ("mrs_tasks", "propose")], None);
+    assert_eq!(doer.tools.get("coordination").map(String::as_str), Some("act"));
+    assert_eq!(doer.tools.get("code").map(String::as_str), Some("read"), "a block that writes nothing reads");
+    assert!(allowed(&doer, "propose_message").is_ok());
+    let told = rules(&doer).unwrap();
+    assert!(told.contains("Coordinación (read and act") && told.contains("`propose_message`"), "{told}");
+    assert!(told.contains("MRs y tareas (read and propose)"), "{told}");
+}
