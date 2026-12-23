@@ -67,10 +67,10 @@ pub const BLOCKS: [Block; 4] = [
         id: "coordination",
         label: "Coordinación",
         about: "Las terminales abiertas en sus proyectos y lo último que muestran, y el tablero de los agentes con sus preguntas pendientes.",
-        brief: "see the terminals open in your projects and their last output, and the agents' board; propose a message for another terminal",
-        proposes: Some("Proponer un mensaje para otra terminal."),
+        brief: "see the terminals open in your projects and their last output, and the agents' board; write to another agent (Hangar opens its terminal if it has none) or to another terminal",
+        proposes: Some("Escribir a otro agente (Hangar le abre terminal si no tiene) o a otra terminal."),
         read: &["sessions", "terminal_tail", "agents_board"],
-        propose: &["propose_message"],
+        propose: &["message_agent", "request_work", "propose_message"],
     },
     Block {
         id: "usage",
@@ -218,6 +218,8 @@ fn def(name: &str) -> Value {
         "sessions" => tool("sessions", "The terminals open in your projects: id, title, folder, account, agent and whether it works, waits or is idle. Read only.", json!({ "project": s(PROJECT) }), &[]),
         "terminal_tail" => tool("terminal_tail", "The last lines a terminal of your projects shows. Read only.", json!({ "terminal": s("Its id, from `sessions`.") }), &["terminal"]),
         "agents_board" => tool("agents_board", "The agents' board: each agent's cards by state, questions waiting for the user, conflicts and merge requests. Read only.", json!({}), &[]),
+        "request_work" => tool("request_work", "Ask for work of a kind you don't do (like `dev` after a review, or `prd`): Hangar finds the agent that takes it (by the user's rules and what each agent accepts) or the chief, and writes to it. Same level rules as `message_agent`.", json!({ "kind": s("The kind of work, as a tag: dev, prd, bug, review…"), "text": s("What needs doing and why, with keys and links."), "task": s("Optional: the task key it's about."), "project": s(PROJECT) }), &["kind", "text"]),
+        "message_agent" => tool("message_agent", "Write to another agent of the team, by its console name (`chief` for the chief). It wakes its session; if it has no terminal, Hangar opens its desk and gives it the message. Under «read and act» it goes at once; under «read and propose» the user approves it first.", json!({ "agent": s("Its console name, like dev-tms, or chief."), "text": s("The message, up to 4000 characters: what you need and why, with keys and links."), "card": s("Optional: the task key of one of its cards (like CE-3.2) to reach that session.") }), &["agent", "text"]),
         "propose_message" => tool("propose_message", "Propose a message for another terminal (typed in as if the user wrote it). Nothing is sent until the user approves it.", json!({ "terminal": s("Its id, from `sessions`."), "text": s("The message, up to 4000 characters.") }), &["terminal", "text"]),
         "usage" => tool("usage", "Each account's quota (5-hour and weekly windows, hours left at this pace) and each project's weekly budget and spend. Read only.", json!({}), &[]),
         "propose_notify" => tool("propose_notify", "Propose a notice for the user: a Hangar notification, also sent to the user's connected chats. Sent only once the user approves it.", json!({ "title": s("Up to 120 characters."), "body": s("Up to 2000 characters.") }), &["title", "body"]),
@@ -452,7 +454,7 @@ pub struct AgentAction {
 fn editable(tool: &str) -> Option<&'static str> {
     match tool {
         "propose_mr_comment" | "propose_task_comment" | "propose_notify" => Some("body"),
-        "propose_message" => Some("text"),
+        "propose_message" | "message_agent" => Some("text"),
         "propose_task_status" => Some("status"),
         _ => None,
     }
@@ -533,7 +535,8 @@ pub trait Effects {
     fn mr_comment(&self, pr_id: &str, thread: Option<&str>, body: &str) -> Result<String, String>;
     fn task_status(&self, source_id: &str, task_id: &str, status: &str) -> Result<(), String>;
     fn task_comment(&self, source_id: &str, task_id: &str, body: &str) -> Result<(), String>;
-    fn message(&self, terminal: &str, text: &str) -> Result<(), String>;
+    fn message(&self, from: &str, terminal: &str, text: &str) -> Result<(), String>;
+    fn message_agent(&self, from_agent_id: &str, to: &str, card: Option<&str>, text: &str) -> Result<String, String>;
     fn notify(&self, title: &str, body: &str);
 }
 
@@ -551,7 +554,8 @@ pub fn run(action: &AgentAction, payload: &Value, effects: &dyn Effects) -> Resu
             let body = format!("{}\n\n{}", super::heartbeat::mark(&action.agent_name), p("body"));
             effects.task_comment(&p("source_id"), &p("task_id"), &body).map(|_| "commented".into())
         }
-        "propose_message" => effects.message(&p("terminal"), &p("text")).map(|_| "sent".into()),
+        "propose_message" => effects.message(&action.agent_name, &p("terminal"), &p("text")).map(|_| "sent".into()),
+        "message_agent" => effects.message_agent(&action.agent_id, &p("agent"), payload.get("card").and_then(Value::as_str), &p("text")),
         "propose_notify" => {
             effects.notify(&p("title"), &p("body"));
             Ok("notified".into())
@@ -617,8 +621,12 @@ impl<R: Runtime> Effects for Live<R> {
         let token = crate::task_sources::credential_for(&db, source_id)?;
         crate::task_sources::clickup::add_comment(crate::task_sources::clickup::API_ROOT, &token, task_id, body)
     }
-    fn message(&self, terminal: &str, text: &str) -> Result<(), String> {
-        crate::terminals::send_line_to_terminal(&self.0, terminal, text)
+    fn message(&self, from: &str, terminal: &str, text: &str) -> Result<(), String> {
+        super::channel::deliver(&self.0, terminal, &super::autonomy::Party { kind: "agent".into(), id: String::new(), label: from.into() }, text).map(|_| ())
+    }
+    fn message_agent(&self, from_agent_id: &str, to: &str, card: Option<&str>, text: &str) -> Result<String, String> {
+        let (from, target) = with_conn(&self.0, |c| Ok((super::get(c, from_agent_id)?, super::channel::find_agent(c, to)?)))?;
+        super::channel::message_agent(&self.0, &super::autonomy::Party::agent(&from.id, &from.name), &target, card, text)
     }
     fn notify(&self, title: &str, body: &str) {
         crate::notifications::record(&self.0, crate::notifications::kind::AGENT, |_| true, title, body, crate::notifications::Target::new("agents", "actions"));
@@ -819,6 +827,24 @@ fn call_inner<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &str, args: &
             let lines: Vec<&str> = clean.lines().filter(|l| !l.trim().is_empty()).collect();
             Ok(lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n"))
         }
+        "request_work" => {
+            let kind = arg(args, "kind").ok_or("give the `kind` of work (a tag like dev)")?;
+            let text = text_arg(args, "text", BODY_MAX)?;
+            let project_id = match project {
+                Some(_) => Some(pick(&scope, project)?.id.clone()),
+                None => grant.project_id.clone(),
+            };
+            super::routing::request_work(app, &agent, project_id.as_deref(), kind, &text, arg(args, "task"))
+        }
+        "message_agent" => {
+            let who = arg(args, "agent").ok_or("give the agent's console name (`agent`)")?;
+            let text = text_arg(args, "text", BODY_MAX)?;
+            let target = with_conn(app, |c| super::channel::find_agent(c, who))?;
+            if target.id == agent.id {
+                return Err("that's you".into());
+            }
+            message_agent_as(app, &agent, &target, arg(args, "card"), &text)
+        }
         "propose_message" => {
             let id = arg(args, "terminal").ok_or("give the terminal's id (from `sessions`)")?;
             let text = text_arg(args, "text", BODY_MAX)?;
@@ -923,8 +949,12 @@ pub fn usage_text(conn: &Connection) -> Result<String, String> {
 
 fn proposed<R: Runtime>(app: &AppHandle<R>, agent: &Agent, tool: &str, project_id: Option<&str>, target: &str, summary: &str, payload: Value) -> Result<String, String> {
     let id = with_conn(app, |c| propose(c, agent, tool, project_id, target, summary, payload))?;
+    let mut held = None;
     if block_of(tool).and_then(|b| level(agent, b.id)) == Some(ACT) {
-        return acted(app, agent, &id, summary);
+        match with_conn(app, |c| super::autonomy::may_act(c, &agent.id)) {
+            Ok(()) => return acted(app, agent, &id, summary),
+            Err(why) => held = Some(why),
+        }
     }
     let _ = app.emit("agent-actions-changed", ());
     crate::notifications::record(
@@ -935,7 +965,10 @@ fn proposed<R: Runtime>(app: &AppHandle<R>, agent: &Agent, tool: &str, project_i
         "Approve or reject it in Agents › PENDIENTE DE APROBAR.",
         crate::notifications::Target::new("agents", "actions"),
     );
-    Ok(format!("Proposed: {summary}. Nothing is done until the user approves it in Hangar; you'll hear the outcome in a later message."))
+    Ok(match held {
+        Some(why) => format!("Not done by itself: {why}. It became a proposal: {summary}. You'll hear the outcome in a later message."),
+        None => format!("Proposed: {summary}. Nothing is done until the user approves it in Hangar; you'll hear the outcome in a later message."),
+    })
 }
 
 /// Spec 14, level «act»: does it now, keeps the record, tells the user.
@@ -944,20 +977,32 @@ fn acted<R: Runtime>(app: &AppHandle<R>, agent: &Agent, id: &str, summary: &str)
     let outcome = run(&action, &payload, &Live(app.clone()));
     with_conn(app, |c| {
         match &outcome {
-            Ok(note) => finish(c, id, "done", note)?,
-            Err(e) => finish(c, id, "failed", e)?,
+            Ok(note) => finish(c, id, "done", &format!("auto: {note}"))?,
+            Err(e) => finish(c, id, "failed", &format!("auto: {e}"))?,
         }
         c.execute("UPDATE agent_actions SET told = 1 WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
         Ok(())
     })?;
     let _ = app.emit("agent-actions-changed", ());
     match outcome {
+        Ok(note) if action.tool == "message_agent" => Ok(format!("Done: {note}.")),
         Ok(note) => {
             crate::notifications::record(app, crate::notifications::kind::AGENT, |_| true, &format!("{} did: {summary}", agent.name), &note, crate::notifications::Target::new("agents", "actions"));
             Ok(format!("Done: {summary} — {note}."))
         }
         Err(e) => Err(format!("{summary} failed: {e}")),
     }
+}
+
+/// A message from `agent` to `target`, by its Coordinación level.
+pub fn message_agent_as<R: Runtime>(app: &AppHandle<R>, agent: &Agent, target: &Agent, card: Option<&str>, text: &str) -> Result<String, String> {
+    allowed(agent, "message_agent")?;
+    let mut payload = json!({ "agent": target.slug, "text": text });
+    if let Some(card) = card {
+        payload["card"] = json!(card);
+    }
+    let place = card.map(|c| format!(" ({c})")).unwrap_or_default();
+    proposed(app, agent, "message_agent", None, &format!("{}{place}", target.name), &format!("write to {}{place}", target.name), payload)
 }
 
 /// The line its next message carries about decided proposals.

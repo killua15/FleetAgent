@@ -17,6 +17,7 @@ pub mod replies;
 pub mod slack;
 pub mod teams;
 pub mod telegram;
+pub mod topics;
 
 use crate::db::DbConnection;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -38,7 +39,8 @@ pub const DDL: &str = "CREATE TABLE IF NOT EXISTS chat_connections (
 
 pub fn ensure_tables(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(DDL).map_err(|e| format!("could not create chat_connections: {e}"))?;
-    conn.execute_batch(replies::DDL).map_err(|e| format!("could not create chat_threads: {e}"))
+    conn.execute_batch(replies::DDL).map_err(|e| format!("could not create chat_threads: {e}"))?;
+    conn.execute_batch(topics::DDL).map_err(|e| format!("could not create chat_topics: {e}"))
 }
 
 /// What can be announced. `factory` and `account` come from targets and the
@@ -86,6 +88,9 @@ pub struct Message {
     /// Approve / deny buttons, as their callback data (Telegram only; the
     /// others answer with a reaction).
     pub buttons: Option<(String, String)>,
+    /// Spec 14: the forum topic it goes to (Telegram's `message_thread_id`),
+    /// one per agent when the connection has topics on.
+    pub topic: Option<i64>,
 }
 
 /// Checks a connection before it's stored.
@@ -309,7 +314,7 @@ pub async fn test_chat_connection<R: tauri::Runtime>(app: tauri::AppHandle<R>, i
             by_id(&conn, &id)?.ok_or("no such connection")?
         };
         let secret = crate::credential_vault::get(&s.credential_ref).map_err(|_| "its secret isn't in the keychain any more: paste it again".to_string())?;
-        let msg = Message { title: "Hangar conectado ✓".into(), body: format!("Los avisos de Hangar llegarán aquí ({}).", s.label), footer: dispatch::footer(&crate::bridge::session::machine_name(&db)), buttons: None };
+        let msg = Message { title: "Hangar conectado ✓".into(), body: format!("Los avisos de Hangar llegarán aquí ({}).", s.label), footer: dispatch::footer(&crate::bridge::session::machine_name(&db)), buttons: None, topic: None };
         send(&s.kind, &s.config, &secret, &msg)
     })
     .await?

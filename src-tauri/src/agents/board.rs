@@ -897,6 +897,7 @@ mod tests {
                 projects: None,
                 docs: None,
                 tools: Default::default(),
+                accepts: Default::default(),
             },
         )
         .unwrap()

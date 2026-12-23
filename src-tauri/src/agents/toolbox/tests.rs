@@ -49,7 +49,11 @@ impl Effects for Fake {
         self.calls.borrow_mut().push(format!("task comment {source_id} {task_id} {body}"));
         Ok(())
     }
-    fn message(&self, terminal: &str, text: &str) -> Result<(), String> {
+    fn message_agent(&self, from: &str, to: &str, card: Option<&str>, text: &str) -> Result<String, String> {
+        self.calls.borrow_mut().push(format!("agent {from}->{to} {card:?} {text}"));
+        Ok("delivered".into())
+    }
+    fn message(&self, _from: &str, terminal: &str, text: &str) -> Result<(), String> {
         self.calls.borrow_mut().push(format!("message {terminal} {text}"));
         Ok(())
     }

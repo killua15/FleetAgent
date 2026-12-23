@@ -112,6 +112,7 @@ pub(crate) fn parse_issues(raw: &str, source_id: &str, repo: &str) -> Result<Vec
                 parent: None,
                 depends_on: Vec::new(),
                 order: None,
+                tags: Vec::new(),
             })
         })
         .collect())

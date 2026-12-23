@@ -199,6 +199,7 @@ mod tests {
             parent: None,
             depends_on: Vec::new(),
             order: None,
+            tags: Vec::new(),
         }
     }
 

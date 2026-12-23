@@ -21,6 +21,10 @@ import { ChiefPanel } from '../components/ChiefPanel';
 import { AgentDocsField, AgentProjectsField } from '../components/AgentWorkFields';
 import { AgentToolsField } from '../components/AgentToolsField';
 import { AgentActionsPanel } from '../components/AgentActionsPanel';
+import { AgentAcceptsField } from '../components/AgentAcceptsField';
+import { AgentInbox } from '../components/AgentInbox';
+import { AgentConversation } from '../components/AgentConversation';
+import { AutonomyPanel } from '../components/AutonomyPanel';
 import styles from './Agents.module.css';
 
 interface ConsoleCommand {
@@ -54,6 +58,7 @@ function blank(accounts: Account[], used: number): AgentInput {
     projects: null,
     docs: null,
     tools: {},
+    accepts: { tags: [], about: '', events: [] },
   };
 }
 
@@ -182,6 +187,13 @@ export function Agents() {
           </Button>
         </section>
 
+        {agents.length > 0 && (
+          <section className={styles.section}>
+            <span className={styles.label}>BANDEJA</span>
+            <AgentInbox />
+          </section>
+        )}
+
         {agents.some((a) => Object.keys(a.tools ?? {}).length > 0) && (
           <section className={styles.section}>
             <span className={styles.label}>PENDIENTE DE APROBAR</span>
@@ -198,6 +210,13 @@ export function Agents() {
             </section>
           ) : null;
         })()}
+
+        {agents.length > 0 && (
+          <section className={styles.section}>
+            <span className={styles.label}>AUTONOMÍA</span>
+            <AutonomyPanel agents={agents} projects={projects} />
+          </section>
+        )}
 
         {agents.length > 0 && (
           <section className={styles.section}>
@@ -298,6 +317,7 @@ export function Agents() {
               })()}
               {agent.kind !== 'chief' && <AgentMachinesField agentId={agent.id} />}
               {agent.kind !== 'chief' && <AgentCards agentId={agent.id} />}
+              <AgentConversation agentId={agent.id} />
               <AgentNotes agentId={agent.id} />
             </div>
           ))}
@@ -515,6 +535,12 @@ export function Agents() {
               />
               <AgentDocsField value={editing.docs ?? null} onChange={(next) => set('docs', next)} />
               <AgentToolsField value={editing.tools ?? {}} onChange={(next) => set('tools', next)} />
+              <AgentAcceptsField
+                key={editing.id ?? 'new'}
+                value={editing.accepts ?? { tags: [], about: '', events: [] }}
+                onChange={(next) => set('accepts', next)}
+                chief={editing.kind === 'chief'}
+              />
               <div className={styles.field}>
                 <span className={styles.label}>SKILLS (además de las del proyecto)</span>
                 <div className={styles.skills}>

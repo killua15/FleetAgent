@@ -180,7 +180,7 @@ impl Server {
                     footer = format!("{footer} · {place}");
                 }
                 let secret = (self.secret)(&s.credential_ref).map_err(|_| "its secret isn't in the keychain — the user pastes it again in Hangar".to_string())?;
-                self.net.send(&s, &secret, &Message { title: title.into(), body: text.into(), footer, buttons: None })?;
+                self.net.send(&s, &secret, &Message { title: title.into(), body: text.into(), footer, buttons: None, topic: None })?;
                 Ok(json!({ "sent": true, "chat": s.label }))
             }
             "read_chat_messages" => {

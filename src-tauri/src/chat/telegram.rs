@@ -36,6 +36,9 @@ pub fn validate(config: &ChatConfig, secret: &str) -> Result<(), String> {
 
 pub fn request(config: &ChatConfig, secret: &str, msg: &Message) -> Request {
     let mut body = json!({ "chat_id": config.channel().unwrap_or_default(), "text": text(msg), "parse_mode": "HTML", "disable_web_page_preview": true });
+    if let Some(topic) = msg.topic {
+        body["message_thread_id"] = json!(topic);
+    }
     if let Some((yes, no)) = &msg.buttons {
         body["reply_markup"] = json!({ "inline_keyboard": [[{ "text": "✅ Aprobar", "callback_data": yes }, { "text": "❌ Denegar", "callback_data": no }]] });
     }

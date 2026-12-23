@@ -22,6 +22,8 @@ pub mod merging;
 pub mod remote;
 pub mod heartbeat;
 pub mod desk;
+pub mod autonomy;
+pub mod channel;
 pub mod chief;
 pub mod questions;
 pub mod check;
@@ -29,10 +31,12 @@ pub mod cli;
 pub mod commands;
 pub mod docs;
 pub mod git_tools;
+pub mod inbox;
 pub mod ipc;
 pub mod mcp;
 pub mod memory;
 pub mod recall;
+pub mod routing;
 pub mod sandbox;
 pub mod toolbox;
 pub mod workplace;
@@ -100,6 +104,35 @@ pub struct Agent {
     /// `propose`. A block not here is off.
     #[serde(default)]
     pub tools: std::collections::BTreeMap<String, String>,
+    /// Spec 14: the work it takes and the events it listens to.
+    #[serde(default)]
+    pub accepts: Accepts,
+}
+
+/// Spec 14, «qué trabajo acepta»: an Agent Card of sorts. The triage reads
+/// `tags` and `about`; `events` wake it without anyone asking.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Accepts {
+    /// Tracker tags (or list or type names) of the tasks it takes: `prd`, `dev`, `bug`…
+    pub tags: Vec<String>,
+    /// In a sentence, what it does — for the chief to route what no tag says.
+    pub about: String,
+    /// The events it listens to (`routing::EVENT_KINDS`).
+    pub events: Vec<String>,
+}
+
+impl Accepts {
+    /// Tags lowercased and trimmed, without repeats; known events only.
+    pub fn clean(mut self) -> Accepts {
+        let mut tags: Vec<String> = self.tags.iter().map(|t| t.trim().trim_start_matches('#').to_lowercase()).filter(|t| !t.is_empty()).collect();
+        tags.dedup();
+        self.tags = tags;
+        self.about = self.about.trim().to_string();
+        self.events.retain(|e| routing::EVENT_KINDS.iter().any(|(k, _)| k == e));
+        self.events.dedup();
+        self
+    }
 }
 
 impl Agent {
@@ -140,6 +173,8 @@ pub struct AgentInput {
     pub docs: Option<Vec<String>>,
     #[serde(default)]
     pub tools: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub accepts: Accepts,
 }
 
 pub fn default_heartbeat() -> i64 {
@@ -242,10 +277,11 @@ fn row_to_agent(row: &rusqlite::Row) -> rusqlite::Result<Agent> {
         projects: row.get::<_, Option<String>>(18)?.and_then(|s| serde_json::from_str(&s).ok()),
         docs: row.get::<_, Option<String>>(19)?.and_then(|s| serde_json::from_str(&s).ok()),
         tools: serde_json::from_str(&row.get::<_, String>(20)?).unwrap_or_default(),
+        accepts: serde_json::from_str(&row.get::<_, String>(21)?).unwrap_or_default(),
     })
 }
 
-const COLUMNS: &str = "id, slug, name, color, account_id, model, effort, role_prompt, skills_json, dirs_json, max_parallel, created_at, updated_at, domains_json, remote_control, heartbeat_minutes, kind, sees_json, projects_json, docs_json, tools_json";
+const COLUMNS: &str = "id, slug, name, color, account_id, model, effort, role_prompt, skills_json, dirs_json, max_parallel, created_at, updated_at, domains_json, remote_control, heartbeat_minutes, kind, sees_json, projects_json, docs_json, tools_json, accepts_json";
 
 pub fn list(conn: &Connection) -> Result<Vec<Agent>, String> {
     let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM agents ORDER BY name COLLATE NOCASE")).map_err(|e| e.to_string())?;
@@ -300,13 +336,14 @@ pub fn save(conn: &Connection, input: AgentInput) -> Result<Agent, String> {
     };
     let (projects, docs) = (listed(&input.projects)?, listed(&input.docs)?);
     let tools = serde_json::to_string(&toolbox::clean_levels(&input.tools)).map_err(|e| e.to_string())?;
+    let accepts = serde_json::to_string(&input.accepts.clone().clean()).map_err(|e| e.to_string())?;
     let id = match input.id {
         Some(id) => {
             let changed = conn
                 .execute(
                     "UPDATE agents SET slug = ?2, name = ?3, color = ?4, account_id = ?5, model = ?6, effort = ?7, role_prompt = ?8,
-                     skills_json = ?9, dirs_json = ?10, max_parallel = ?11, updated_at = ?12, domains_json = ?13, remote_control = ?14, heartbeat_minutes = ?15, kind = ?16, sees_json = ?17, projects_json = ?18, docs_json = ?19, tools_json = ?20 WHERE id = ?1",
-                    params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now, domains, input.remote_control, heartbeat, input.kind, sees, projects, docs, tools],
+                     skills_json = ?9, dirs_json = ?10, max_parallel = ?11, updated_at = ?12, domains_json = ?13, remote_control = ?14, heartbeat_minutes = ?15, kind = ?16, sees_json = ?17, projects_json = ?18, docs_json = ?19, tools_json = ?20, accepts_json = ?21 WHERE id = ?1",
+                    params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now, domains, input.remote_control, heartbeat, input.kind, sees, projects, docs, tools, accepts],
                 )
                 .map_err(|e| e.to_string())?;
             if changed == 0 {
@@ -317,8 +354,8 @@ pub fn save(conn: &Connection, input: AgentInput) -> Result<Agent, String> {
         None => {
             let id = uuid::Uuid::new_v4().to_string();
             conn.execute(
-                &format!("INSERT INTO agents ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)"),
-                params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now, domains, input.remote_control, heartbeat, input.kind, sees, projects, docs, tools],
+                &format!("INSERT INTO agents ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)"),
+                params![id, input.slug, input.name.trim(), input.color, account_id, model, effort, input.role_prompt, skills, dirs, input.max_parallel, now, domains, input.remote_control, heartbeat, input.kind, sees, projects, docs, tools, accepts],
             )
             .map_err(|e| e.to_string())?;
             id
@@ -540,6 +577,7 @@ mod tests {
             projects: None,
             docs: None,
             tools: Default::default(),
+            accepts: Default::default(),
         }
     }
 

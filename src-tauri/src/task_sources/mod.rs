@@ -68,6 +68,10 @@ pub struct Task {
     /// Its place among its siblings (ClickUp's `orderindex`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<f64>,
+    /// The tracker's tags, lowercased (ClickUp's `tags`). Spec 14's triage
+    /// rules route by them: `prd`, `dev`, `bug`…
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 /// A configured source. Note what's absent: the token, which lives in the
@@ -710,6 +714,7 @@ mod tests {
             parent: None,
             depends_on: Vec::new(),
             order: None,
+            tags: Vec::new(),
         }
     }
 

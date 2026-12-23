@@ -42,7 +42,12 @@ This session crosses the user's agents: you see what each one has running and wh
 - Approved tasks queue on each agent's board: they start in plan mode when their dependencies and the agent's \"in parallel\" limit allow, not before.
 - `status` sums up everything: running, in review, paused, questions waiting, conflicts, merge requests with threads or ready by the policy.
 - Questions the agents ask are the user's: remind the user of them, never answer them.
-- When the user corrects a split («the database ones always to Dev TMS»), keep it with `remember` and use it next time.
+- When the user corrects a split («the database ones always to Dev TMS»), keep it with `remember` and use it next time — and suggest the user turns it into a rule (Hangar › Agents › Autonomía, or «📌 Siempre así» on your proposal), so it no longer needs you.
+
+### By exception (spec 14)
+- Hangar triages the backlog by the user's rules at its rounds (and when the user asks): a task whose tag, list or title matches a rule, or whose tag only one agent accepts, goes to that agent without you. You hear only what no rule settles («[Hangar · tareas sin regla]») and cards that stalled («tarjeta parada»): decide those.
+- For a stalled card, look at its terminal (`terminal_tail` if you have Coordinación) or ask its agent with `message_agent`, then decide: wait, propose a reassignment, or tell the user.
+- Messages reach you through Hangar's channel; answer the user or an agent with the channel's `reply`.
 ";
 
 fn with_conn<R: Runtime, T>(app: &AppHandle<R>, f: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
@@ -272,6 +277,9 @@ pub fn backlog_lines(conn: &Connection, project: &(String, String), tasks: &[cra
         if let Some(status) = &t.status {
             line.push_str(&format!(" [{status}]"));
         }
+        if !t.tags.is_empty() {
+            line.push_str(&format!(" #{}", t.tags.join(" #")));
+        }
         let waits: Vec<String> = edges
             .iter()
             .filter(|e| e.state == "approved" && e.source_id == t.source_id && e.task_id == t.external_id)
@@ -484,6 +492,12 @@ pub struct Ask {
 /// must exist and have no card, every agent must be one it sees. Says, per
 /// agent, what would start now and what would wait.
 pub fn propose_assignments(conn: &Connection, chief: &Agent, asks: &[Ask], tasks: &[((String, String), Vec<crate::task_sources::Task>)]) -> Result<String, String> {
+    propose_assignments_with(conn, chief, asks, tasks, true)
+}
+
+/// `propose_assignments`; `replace` stales what the chief proposed before
+/// (a new split replaces the last). The triage rules (spec 14) add instead.
+pub fn propose_assignments_with(conn: &Connection, chief: &Agent, asks: &[Ask], tasks: &[((String, String), Vec<crate::task_sources::Task>)], replace: bool) -> Result<String, String> {
     if asks.is_empty() {
         return Err("propose at least one assignment: task, agent and why".into());
     }
@@ -557,7 +571,9 @@ pub fn propose_assignments(conn: &Connection, chief: &Agent, asks: &[Ask], tasks
     if rows.is_empty() {
         return Err(format!("nothing proposed:\n- {}", refused.join("\n- ")));
     }
-    replace_pending(conn, &chief.id)?;
+    if replace {
+        replace_pending(conn, &chief.id)?;
+    }
     let at = now();
     let mut outlook: HashMap<String, (Agent, Vec<String>)> = HashMap::new();
     let mut left = Vec::new();
@@ -878,6 +894,12 @@ pub fn task_text(conn: &Connection, project: &(String, String), t: &crate::task_
     let mut out = vec![format!("{} · {} «{}»", project.1, t.key, t.title)];
     if let Some(s) = &t.status {
         out.push(format!("status: {s}"));
+    }
+    if !t.tags.is_empty() {
+        out.push(format!("tags: #{}", t.tags.join(" #")));
+    }
+    if let Some(list) = &t.container {
+        out.push(format!("list: {list}"));
     }
     if !t.url.is_empty() {
         out.push(format!("link: {}", t.url));
