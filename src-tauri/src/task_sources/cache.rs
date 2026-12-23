@@ -99,9 +99,9 @@ pub(crate) fn change_lines(source_id: &str, label: &str, changes: &[TaskChange])
     changes
         .iter()
         .map(|change| match change {
-            TaskChange::New(t) => (format!("New task · {label}"), format!("{} {}", t.key, t.title), format!("{source_id}:{}", t.external_id)),
+            TaskChange::New(t) => (format!("Tarea nueva · {label}"), format!("{} {}", t.key, t.title), format!("{source_id}:{}", t.external_id)),
             TaskChange::Moved { task: t, from } => (
-                format!("Task moved · {label}"),
+                format!("Tarea movida · {label}"),
                 format!("{} {}: {} → {}", t.key, t.title, from.as_deref().unwrap_or("—"), t.status.as_deref().unwrap_or("—")),
                 format!("{source_id}:{}", t.external_id),
             ),
@@ -217,10 +217,10 @@ mod tests {
         assert_eq!(found, vec![TaskChange::Moved { task: &after[1], from: Some("open".to_string()) }, TaskChange::New(&after[2])]);
 
         let lines = change_lines("s", "Acme", &found);
-        assert_eq!(lines[0].0, "Task moved · Acme");
+        assert_eq!(lines[0].0, "Tarea movida · Acme");
         assert_eq!(lines[0].1, "K-2 Task 2: open → verificar");
         assert_eq!(lines[0].2, "s:2");
-        assert_eq!(lines[1].0, "New task · Acme");
+        assert_eq!(lines[1].0, "Tarea nueva · Acme");
     }
 
     #[test]

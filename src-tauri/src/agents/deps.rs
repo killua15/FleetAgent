@@ -401,7 +401,7 @@ impl<'a> World<'a> {
         }
         if !running {
             if incoming.iter().any(|e| e.state == "proposed") {
-                return Decision::Wait("dependencies to approve in Hangar".into());
+                return Decision::Wait("espera que apruebes una dependencia (✅/❌)".into());
             }
             if let Some(cycle) = self.cycle_through(source, task) {
                 return Decision::Wait(format!("cycle: {}", cycle.join(" → ")));
@@ -622,7 +622,7 @@ pub fn approval_ref(project_id: &str, e: &Edge) -> String {
 /// How an arrow reads in a chat: "CE-2.4 espera a CE-2.3".
 pub fn arrow_title(seen: &HashMap<String, Seen>, e: &Edge) -> String {
     let name = |id: &str| seen.get(&k(&e.source_id, id)).map(|s| if s.title.is_empty() { s.key.clone() } else { format!("{} «{}»", s.key, s.title) }).unwrap_or_else(|| id.to_string());
-    format!("Dependencia propuesta: {} espera a {}", name(&e.task_id), name(&e.depends_on))
+    format!("🔗 Dependencia propuesta: {} espera a {}", name(&e.task_id), name(&e.depends_on))
 }
 
 /// ✅/❌ on an arrow's message in a chat. `id` is `approval_ref`'s.
@@ -800,7 +800,7 @@ pub fn describe(view: &GraphView) -> String {
     for e in &view.edges {
         let state = match e.edge.state.as_str() {
             "approved" => "",
-            "proposed" => " — proposed, waiting for the user's approval in Hangar",
+            "proposed" => " — proposed, waiting for the user's ✅/❌ (chat or Hangar)",
             _ => " — rejected by the user",
         };
         let mode = if e.edge.mode == "merge" { " (always waits for the merge)" } else { "" };
@@ -910,7 +910,7 @@ pub fn evaluate<R: Runtime>(app: &AppHandle<R>, project_id: &str) -> Result<(), 
                 crate::notifications::kind::APPROVAL,
                 |_| true,
                 &arrow_title(&seen, e),
-                &format!("{why}Its card waits until you decide."),
+                &format!("{why}Su tarjeta espera hasta que decidas.\n\n✅ la tarjeta espera a la otra · ❌ arranca sin esperarla."),
                 crate::notifications::Target::new("deps", project_id),
                 Some(crate::chat::replies::ReplyRef::Approval(format!("dep:{}", approval_ref(project_id, e)))),
             );
@@ -1122,7 +1122,7 @@ mod tests {
         let cards: HashMap<String, CardRef> = [card("1", None)].into_iter().collect();
         let decide = |edges: &[Edge], seen: &HashMap<String, Seen>, running: bool| World { edges, seen, cards: &cards, rules: &r }.decide("s", "2", running);
         assert_eq!(decide(&[], &HashMap::new(), false), Decision::Ready);
-        assert_eq!(decide(&[edge("2", "1", "proposed")], &seen_of(&[("1", "verificar", None)]), false), Decision::Wait("dependencies to approve in Hangar".into()));
+        assert_eq!(decide(&[edge("2", "1", "proposed")], &seen_of(&[("1", "verificar", None)]), false), Decision::Wait("espera que apruebes una dependencia (✅/❌)".into()));
         let approved = [edge("2", "1", "approved")];
         assert_eq!(decide(&approved, &seen_of(&[("1", "em andamento", None)]), false), Decision::Wait("waits for CU-1 (em andamento)".into()));
         assert_eq!(decide(&approved, &seen_of(&[("1", "verificar", None)]), false), Decision::Stacked { on: "card-1".into(), branch: "feat/CU-1".into(), key: "CU-1".into() });
@@ -1256,7 +1256,7 @@ mod tests {
         let mut seen = HashMap::new();
         seen.insert(k("s", "2"), Seen { key: "CE-2.4".into(), title: "editar".into(), status: None, kind: None });
         let e = Edge { source_id: "s".into(), task_id: "2".into(), depends_on: "1".into(), origin: "agent".into(), state: "proposed".into(), mode: "auto".into(), reason: None };
-        assert_eq!(arrow_title(&seen, &e), "Dependencia propuesta: CE-2.4 «editar» espera a 1");
+        assert_eq!(arrow_title(&seen, &e), "🔗 Dependencia propuesta: CE-2.4 «editar» espera a 1");
         assert_eq!(approval_ref("p", &e), "p|s|2|1");
     }
 

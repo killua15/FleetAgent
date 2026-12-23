@@ -1114,9 +1114,9 @@ static ANNOUNCED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet
 pub fn proposal_title(chief: &str, p: &Proposal) -> String {
     let task = if p.task_title.is_empty() { p.task_key.clone() } else { format!("{} «{}»", p.task_key, p.task_title) };
     match p.kind.as_str() {
-        "skip" => format!("{chief} propone: no asignar {task}"),
-        "reassign" => format!("{chief} propone: reasignar {task} a {}", p.agent_name),
-        _ => format!("{chief} propone: asignar {task} a {}", p.agent_name),
+        "skip" => format!("🧭 {chief} propone: no asignar {task}"),
+        "reassign" => format!("🧭 {chief} propone: reasignar {task} a {}", p.agent_name),
+        _ => format!("🧭 {chief} propone: asignar {task} a {}", p.agent_name),
     }
 }
 
@@ -1150,6 +1150,10 @@ pub fn announce_proposals<R: Runtime>(app: &AppHandle<R>) {
         if !p.project_name.is_empty() {
             body.push(format!("Proyecto: {}", p.project_name));
         }
+        body.push(match p.kind.as_str() {
+            "skip" => "✅ se queda sin asignar · ❌ sigue disponible para repartir".into(),
+            _ => format!("✅ {} la pone en su cola · ❌ no se asigna", p.agent_name),
+        });
         crate::notifications::record_with_reply(
             app,
             crate::notifications::kind::APPROVAL,
@@ -1623,9 +1627,9 @@ mod tests {
             id: "p".into(), kind: kind.into(), project_id: "pr".into(), project_name: "tms-server".into(), task_key: "CE-2.3".into(), task_title: "Exception rules".into(),
             card_id: None, agent_id: "a".into(), agent_name: "Dev TMS".into(), reason: "r".into(), state: "proposed".into(), note: None, created_at: "now".into(), then: vec![], base_branch: None,
         };
-        assert_eq!(proposal_title("MASTER", &p("assign")), "MASTER propone: asignar CE-2.3 «Exception rules» a Dev TMS");
-        assert_eq!(proposal_title("MASTER", &p("skip")), "MASTER propone: no asignar CE-2.3 «Exception rules»");
-        assert_eq!(proposal_title("MASTER", &p("reassign")), "MASTER propone: reasignar CE-2.3 «Exception rules» a Dev TMS");
+        assert_eq!(proposal_title("MASTER", &p("assign")), "🧭 MASTER propone: asignar CE-2.3 «Exception rules» a Dev TMS");
+        assert_eq!(proposal_title("MASTER", &p("skip")), "🧭 MASTER propone: no asignar CE-2.3 «Exception rules»");
+        assert_eq!(proposal_title("MASTER", &p("reassign")), "🧭 MASTER propone: reasignar CE-2.3 «Exception rules» a Dev TMS");
     }
 
 }
