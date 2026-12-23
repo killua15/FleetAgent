@@ -379,3 +379,9 @@ pub fn unlink_chat_connection(db: tauri::State<DbConnection>, id: String) -> Res
 
 #[cfg(test)]
 mod tests;
+
+/// A chat kind as the user reads it: «Telegram», «Discord».
+pub fn kind_label(kind: &str) -> String {
+    let mut chars = kind.chars();
+    chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
+}

@@ -1466,6 +1466,14 @@ pub(crate) fn prepare_launch<R: Runtime>(
                     if channel {
                         context.extra_args.extend(crate::agents::channel::launch_args());
                         crate::agents::channel::expect(&id);
+                        // A Team or Enterprise organization without channels
+                        // drops what the channel pushes: messages are typed.
+                        // The channel still loads, for its `reply` tool.
+                        if account.as_ref().is_some_and(|a| crate::agents::channel::blocked_by_policy(std::path::Path::new(&a.config_dir_path))) {
+                            crate::agents::channel::mark_dropped(&id);
+                            crate::agents::channel::warn_dropped(app, account.as_ref().map(|a| a.name.as_str()).unwrap_or(""));
+                            log::warn!("terminal {id}: channel blocked by org policy for account {} — messages will be typed into the terminal", account.as_ref().map(|a| a.name.as_str()).unwrap_or(""));
+                        }
                     }
                 }
                 Err(e) => log::warn!("open_terminal: could not write the agent's MCP config — {e}"),
@@ -1697,8 +1705,10 @@ fn open_terminal_with<R: Runtime>(
         let app_for_reader = app.clone();
         // Spec 14: Claude Code confirms a development channel once, at start.
         // Hangar loaded it, so Hangar answers (option 1 is the default).
+        let account_label = account.as_ref().map(|a| a.name.clone()).unwrap_or_default();
         let mut channel_watch = crate::agents::channel::take_expected(&id).then(|| (Instant::now() + crate::agents::channel::PROMPT_WATCH, String::new()));
         std::thread::spawn(move || {
+            let mut dev_answered = false;
             let mut buf = vec![0u8; READ_CHUNK_BYTES];
             loop {
                 match reader.read(&mut buf) {
@@ -1762,8 +1772,19 @@ fn open_terminal_with<R: Runtime>(
                         }
                         if let Some((until, seen)) = channel_watch.as_mut() {
                             seen.push_str(&crate::auto_continue::plain_text(chunk));
-                            if crate::agents::channel::is_dev_prompt(seen) {
-                                channel_watch = None;
+                            if crate::agents::channel::is_dropped_notice(seen) {
+                                // Claude Code says its organization drops
+                                // channel messages: type them from now on.
+                                seen.clear();
+                                if crate::agents::channel::mark_dropped(&id) {
+                                    crate::agents::channel::warn_dropped(&app_for_reader, &account_label);
+                                    log::warn!("terminal {id}: channel blocked by org policy (Claude Code's notice) — messages will be typed into the terminal");
+                                }
+                            }
+                            if !dev_answered && crate::agents::channel::is_dev_prompt(seen) {
+                                // Keep watching for the notice above.
+                                dev_answered = true;
+                                seen.clear();
                                 let (app, id) = (app_for_reader.clone(), id.clone());
                                 std::thread::spawn(move || {
                                     std::thread::sleep(std::time::Duration::from_millis(400));

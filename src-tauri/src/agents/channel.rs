@@ -77,6 +77,59 @@ pub fn is_dev_prompt(text: &str) -> bool {
     letters.contains("loadingdevelopmentchannels") || letters.contains("iamusingthisforlocaldevelopment")
 }
 
+/// Claude Code's notice that the session's organization blocks channels
+/// (Team and Enterprise need `channelsEnabled` in managed settings): its
+/// inbound messages are dropped without a word.
+pub fn is_dropped_notice(text: &str) -> bool {
+    let letters: String = text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+    ["blockedbyorgpolicy", "inboundmessageswillbesilentlydropped", "channelsarenotcurrentlyavailable", "channelsnotenabledbyorgpolicy"].iter().any(|w| letters.contains(w))
+}
+
+/// Whether the account in `config_dir` belongs to a Team or Enterprise
+/// organization that hasn't turned channels on: Claude Code then drops what
+/// the channel pushes, so Hangar types into the terminal instead.
+pub fn blocked_by_policy(config_dir: &std::path::Path) -> bool {
+    let read = |path: std::path::PathBuf| std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    // The default `~/.claude` keeps it beside the folder, as `~/.claude.json`.
+    let profile = read(config_dir.join(".claude.json")).or_else(|| read(config_dir.with_extension("json")));
+    let org = profile.and_then(|d| d.pointer("/oauthAccount/organizationType").and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
+    if !matches!(org.as_str(), "claude_team" | "claude_enterprise") {
+        return false;
+    }
+    let settings = [config_dir.join("remote-settings.json"), config_dir.join("managed-settings.json"), std::path::PathBuf::from("/Library/Application Support/ClaudeCode/managed-settings.json")];
+    !settings.into_iter().filter_map(read).any(|d| d.get("channelsEnabled").and_then(Value::as_bool) == Some(true))
+}
+
+static DROPPED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// The terminal's session drops channel messages: from now on they're typed.
+/// True the first time.
+pub fn mark_dropped(terminal_id: &str) -> bool {
+    DROPPED.lock().map(|mut set| set.insert(terminal_id.to_string())).unwrap_or(false)
+}
+
+static WARNED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Tells the user once per account (per run) why its agents get messages
+/// typed in, and how to give them the channel back.
+pub fn warn_dropped<R: Runtime>(app: &AppHandle<R>, account: &str) {
+    if !WARNED.lock().map(|mut set| set.insert(account.to_string())).unwrap_or(false) {
+        return;
+    }
+    crate::notifications::record(
+        app,
+        crate::notifications::kind::AGENT,
+        |_| true,
+        "Canal de agentes bloqueado por la organización",
+        &format!("La cuenta «{account}» es de una organización Team o Enterprise sin canales activados (channelsEnabled). Hangar escribirá los mensajes en la terminal de sus agentes. Para usar el canal, pide a su admin que lo active o usa una cuenta personal."),
+        crate::notifications::Target::new("agents", "autonomy"),
+    );
+}
+
+pub fn is_dropped(terminal_id: &str) -> bool {
+    DROPPED.lock().map(|set| set.contains(terminal_id)).unwrap_or(false)
+}
+
 // ---------------------------------------------------------------- terminals waiting for the dialog
 
 static EXPECTING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
@@ -137,7 +190,8 @@ pub fn wait(terminal_id: &str, timeout: Duration) -> Vec<Value> {
 
 /// Whether the terminal's channel is listening.
 pub fn connected(terminal_id: &str) -> bool {
-    MAILBOX.0.lock().ok().and_then(|b| b.polled.get(terminal_id).map(|at| at.elapsed() < ALIVE)).unwrap_or(false)
+    !is_dropped(terminal_id)
+        && MAILBOX.0.lock().ok().and_then(|b| b.polled.get(terminal_id).map(|at| at.elapsed() < ALIVE)).unwrap_or(false)
 }
 
 /// The terminal closed.
@@ -147,6 +201,9 @@ pub fn forget(terminal_id: &str) {
         boxes.polled.remove(terminal_id);
     }
     if let Ok(mut set) = EXPECTING.lock() {
+        set.remove(terminal_id);
+    }
+    if let Ok(mut set) = DROPPED.lock() {
         set.remove(terminal_id);
     }
     forget_permissions(terminal_id);
@@ -187,11 +244,15 @@ pub fn deliver<R: Runtime>(app: &AppHandle<R>, terminal_id: &str, from: &Party, 
         return Ok(Via::Channel);
     }
     let typed = match from.kind.as_str() {
+        "user" if from.id == CHAT => format!("[{} · tú] {text} — contesta con la herramienta reply (to: \"user\"): la respuesta le llega allí.", from.label),
         "user" => text.to_string(),
         _ => format!("[{} → you] {text}", from.label),
     };
     crate::terminals::send_line_to_terminal(app, terminal_id, &typed).map(|_| Via::Terminal)
 }
+
+/// `Party::id` of the user writing from a chat.
+pub const CHAT: &str = "chat";
 
 /// The agent's terminal to talk to: its desk, else a session of its own
 /// that isn't a card, else the chief's. Cards are reached by key.

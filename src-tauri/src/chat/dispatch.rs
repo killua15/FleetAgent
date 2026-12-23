@@ -143,15 +143,34 @@ pub fn announce_notification<R: Runtime>(app: &AppHandle<R>, kind: &str, title: 
         Some(super::replies::ReplyRef::Approval(id)) => Some(format!("approval:{id}")),
         _ => target.map(|t| format!("{}:{}", t.kind, t.id.clone().unwrap_or_default())),
     };
-    // Spec 14: an agent's notice goes to its topic, by «¿Dónde te aviso?».
-    let presence = target.is_some_and(|t| t.kind == "agents");
-    let agent = agent_behind(app, target).and_then(|id| {
+    // Spec 14: an agent's notice goes to its topic, by «¿Dónde te aviso?» —
+    // unless the user is talking to it from a chat right now: then at once.
+    let behind = agent_behind(app, target);
+    let presence = target.is_some_and(|t| t.kind == "agents") && !behind.as_deref().is_some_and(is_chatting);
+    let agent = behind.and_then(|id| {
         let db = app.try_state::<DbConnection>()?;
         let conn = db.0.lock().ok()?;
-        // The chief speaks in the general topic.
+        // The chief speaks in this PC's topic.
         crate::agents::get(&conn, &id).ok().filter(|a| !a.is_chief()).map(|a| (a.id, a.name))
     });
     announce_to(app, category, title, body, key.as_deref(), reply, agent, presence);
+}
+
+/// How long after the user wrote to an agent from a chat its answers still
+/// go out at once.
+const CHATTING_FOR: Duration = Duration::from_secs(30 * 60);
+
+static CHATTING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>> = std::sync::LazyLock::new(Default::default);
+
+/// The user just wrote to this agent from a chat.
+pub fn chatting(agent_id: &str) {
+    if let Ok(mut m) = CHATTING.lock() {
+        m.insert(agent_id.to_string(), std::time::Instant::now());
+    }
+}
+
+pub fn is_chatting(agent_id: &str) -> bool {
+    CHATTING.lock().ok().and_then(|m| m.get(agent_id).map(|at| at.elapsed() < CHATTING_FOR)).unwrap_or(false)
 }
 
 /// The agent a notice is about: said outright (`talk:`), or the one whose

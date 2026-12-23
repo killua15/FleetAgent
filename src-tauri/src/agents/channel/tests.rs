@@ -113,3 +113,45 @@ fn it_loads_with_the_flag_and_its_token_from_the_environment() {
     assert_eq!(entry["args"], json!([FLAG, "--port", "4242"]));
     assert_eq!(entry["env"]["HANGAR_MCP_TOKEN"], "${HANGAR_MCP_TOKEN}", "the token never goes in the file");
 }
+
+/// A Team or Enterprise account without `channelsEnabled` drops channel
+/// messages: Hangar must know, and type them instead.
+#[test]
+fn a_team_account_without_channels_is_blocked() {
+    let dir = std::env::temp_dir().join(format!("hangar-channel-policy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(!blocked_by_policy(&dir), "no profile: nothing to say");
+    std::fs::write(dir.join(".claude.json"), r#"{"oauthAccount":{"organizationType":"claude_pro"}}"#).unwrap();
+    assert!(!blocked_by_policy(&dir), "a personal plan has channels");
+    std::fs::write(dir.join(".claude.json"), r#"{"oauthAccount":{"organizationType":"claude_team"}}"#).unwrap();
+    std::fs::write(dir.join("remote-settings.json"), "{}").unwrap();
+    assert!(blocked_by_policy(&dir), "Team without channelsEnabled");
+    std::fs::write(dir.join("remote-settings.json"), r#"{"channelsEnabled":true}"#).unwrap();
+    assert!(!blocked_by_policy(&dir), "the admin turned them on");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claude_codes_notice_and_a_dropped_terminal_is_not_connected() {
+    assert!(is_dropped_notice(&crate::auto_continue::plain_text("Channels (experimental) · hangar-channel  blocked by org\u{1b}[2C policy".as_bytes())));
+    assert!(is_dropped_notice("Inbound messages will be silently dropped"));
+    assert!(!is_dropped_notice("Loading development channels"));
+
+    let id = "t-dropped-test";
+    let _ = wait(id, Duration::from_millis(1));
+    assert!(connected(id), "it polled");
+    assert!(mark_dropped(id) && !mark_dropped(id), "true only the first time");
+    assert!(!connected(id), "dropped: messages are typed");
+    forget(id);
+    assert!(!is_dropped(id));
+}
+
+#[test]
+fn a_chat_party_is_the_user_with_its_chat() {
+    let p = Party::user_chat("Telegram");
+    assert_eq!((p.kind.as_str(), p.id.as_str(), p.label.as_str()), ("user", CHAT, "Telegram"));
+    assert_eq!(crate::chat::kind_label("telegram"), "Telegram");
+    crate::chat::dispatch::chatting("agent-chat-test");
+    assert!(crate::chat::dispatch::is_chatting("agent-chat-test") && !crate::chat::dispatch::is_chatting("someone-else"));
+}

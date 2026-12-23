@@ -732,7 +732,9 @@ fn act(app: &AppHandle, db: &DbConnection, s: &Stored, secret: &str, threads: &[
             });
             match route {
                 Some(TopicRoute::To(agent)) => {
-                    if let Err(e) = crate::agents::channel::message_agent(app, &crate::agents::autonomy::Party::user(), &agent, None, &text) {
+                    super::dispatch::chatting(&agent.id);
+                    let from = crate::agents::autonomy::Party::user_chat(&super::kind_label(&s.kind));
+                    if let Err(e) = crate::agents::channel::message_agent(app, &from, &agent, None, &text) {
                         log::warn!("chat topics: couldn't give {} the message — {e}", agent.name);
                     }
                 }
