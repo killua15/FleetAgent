@@ -229,3 +229,28 @@ fn distinct_answers_are_distinct_keys() {
     assert!(!first_in_a_while(&mut sent, "agent", &key("quota: 81%"), now), "the same one twice");
     assert_eq!(short_hash("x"), short_hash("x"));
 }
+
+/// Agents renamed or deleted in Hangar: their topics are renamed or closed;
+/// this PC's own rows are left alone.
+#[test]
+fn renamed_and_deleted_agents_are_what_the_topics_follow() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE accounts (id TEXT PRIMARY KEY);").unwrap();
+    conn.execute_batch(crate::db::AGENTS_DDL).unwrap();
+    crate::chat::ensure_tables(&conn).unwrap();
+    for (id, name) in [("a1", "Dev TMS 2"), ("a2", "PRD TMS")] {
+        conn.execute("INSERT INTO agents (id, slug, name, color, kind, created_at, updated_at) VALUES (?1, ?1, ?2, '#000', 'worker', 'now', 'now')", rusqlite::params![id, name]).unwrap();
+    }
+    conn.execute("INSERT INTO chat_connections (id, kind, label, credential_ref, config_json, enabled, created_at) VALUES ('c', 'telegram', 'tg', 'r', '{}', 1, 'now')", []).unwrap();
+    let topics = super::super::topics::remember;
+    topics(&conn, "c", "a1", 7, "Dev TMS").unwrap();
+    topics(&conn, "c", "a2", 8, "PRD TMS").unwrap();
+    topics(&conn, "c", "gone", 9, "Old agent").unwrap();
+    topics(&conn, "c", super::super::topics::MACHINE, 18, "🖥 Mac").unwrap();
+    topics(&conn, "c", super::super::topics::CHIEF, 0, "MASTER").unwrap();
+    let (renames, closes) = super::super::topics::plan(&conn, "c").unwrap();
+    assert_eq!(renames, vec![("a1".to_string(), 7, "Dev TMS 2".to_string())]);
+    assert_eq!(closes, vec![("gone".to_string(), 9, "Old agent".to_string())]);
+    // The chief's row (thread 0) isn't a topic anyone writes in.
+    assert_eq!(topic_route(0, Some(18), None), TopicRoute::Ignore);
+}
