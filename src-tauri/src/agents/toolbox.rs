@@ -961,6 +961,37 @@ fn call_inner<R: Runtime>(app: &AppHandle<R>, grant: &Grant, name: &str, args: &
     }
 }
 
+/// Decides a proposal: rejected, or run with the user's edit. The note says
+/// what happened.
+pub fn decide_with<R: Runtime>(app: &AppHandle<R>, id: &str, approve: bool, text: Option<&str>, effects: &dyn Effects) -> Result<String, String> {
+    let (action, payload) = with_conn(app, |c| load(c, id))?;
+    if action.state != "proposed" {
+        return Err("no longer pending".into());
+    }
+    let note = if !approve {
+        with_conn(app, |c| finish(c, id, "rejected", ""))?;
+        "rechazada".to_string()
+    } else {
+        let payload = edited(&action, payload, text)?;
+        let outcome = run(&action, &payload, effects);
+        with_conn(app, |c| match &outcome {
+            Ok(note) => finish(c, id, "done", note),
+            Err(e) => finish(c, id, "failed", e),
+        })?;
+        match outcome {
+            Ok(note) => format!("hecho: {note}"),
+            Err(e) => format!("falló: {e}"),
+        }
+    };
+    let _ = app.emit("agent-actions-changed", ());
+    Ok(note)
+}
+
+/// ✅/❌ on a proposal's message in a chat.
+pub fn decide_from_chat<R: Runtime>(app: &AppHandle<R>, id: &str, approve: bool) -> Result<String, String> {
+    decide_with(app, id, approve, None, &Live(app.clone()))
+}
+
 /// Keeps one file's section of a unified diff.
 pub fn only_file(diff: &str, path: &str) -> String {
     let mut out = Vec::new();
@@ -1124,13 +1155,15 @@ fn proposed<R: Runtime>(app: &AppHandle<R>, agent: &Agent, tool: &str, project_i
         }
     }
     let _ = app.emit("agent-actions-changed", ());
-    crate::notifications::record(
+    // ✅/❌ in its chat topic too: only the user's answer decides it.
+    crate::notifications::record_with_reply(
         app,
         crate::notifications::kind::APPROVAL,
         |_| true,
         &format!("{} proposes: {summary}", agent.name),
-        "Approve or reject it in Agents › PENDIENTE DE APROBAR.",
+        "Approve or reject it here or in Agents › PENDIENTE DE APROBAR.",
         crate::notifications::Target::new("agents", format!("talk:{}", agent.id)),
+        Some(crate::chat::replies::ReplyRef::Approval(format!("action:{id}"))),
     );
     Ok(match held {
         Some(why) => format!("Not done by itself: {why}. It became a proposal: {summary}. You'll hear the outcome in a later message."),
@@ -1200,18 +1233,9 @@ pub fn list_agent_actions(db: tauri::State<DbConnection>) -> Result<Vec<AgentAct
 #[tauri::command]
 pub async fn decide_agent_action<R: Runtime>(app: AppHandle<R>, id: String, approve: bool, text: Option<String>) -> Result<AgentAction, String> {
     crate::blocking::run_blocking(move || {
-        let (action, payload) = with_conn(&app, |c| load(c, &id))?;
-        if !approve {
-            with_conn(&app, |c| finish(c, &id, "rejected", ""))?;
-        } else {
-            let payload = edited(&action, payload, text.as_deref())?;
-            let outcome = run(&action, &payload, &Live(app.clone()));
-            with_conn(&app, |c| match &outcome {
-                Ok(note) => finish(c, &id, "done", note),
-                Err(e) => finish(c, &id, "failed", e),
-            })?;
-        }
-        let _ = app.emit("agent-actions-changed", ());
+        decide_with(&app, &id, approve, text.as_deref(), &Live(app.clone()))?;
+        // Its message in the chats says it was decided here.
+        crate::chat::replies::settled(&app, &format!("action:{id}"), approve);
         let all = with_conn(&app, list)?;
         all.into_iter().find(|a| a.id == id).ok_or_else(|| "decided".to_string())
     })

@@ -558,6 +558,10 @@ pub fn tick(app: &AppHandle) {
         if topics {
             create_topics(&db, &s, &secret, false);
         }
+        // What the chief proposed before this run, with its ✅/❌ (once).
+        if !PROPOSALS_TOLD.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            crate::agents::chief::announce_proposals(app);
+        }
         let now = chrono::Utc::now();
         let (live, old): (Vec<Thread>, Vec<Thread>) = threads.into_iter().partition(|t| !expired(t, now));
         for t in old {
@@ -627,6 +631,25 @@ pub fn topic_route(topic: i64, machine: Option<i64>, owner: Option<&str>) -> Top
     }
 }
 
+/// What an approval's id is for: a chief's proposal, an agent's proposal,
+/// or a tool's permission.
+#[derive(Debug, PartialEq)]
+pub enum ApprovalTarget<'a> {
+    Chief(&'a str),
+    Action(&'a str),
+    Permission,
+}
+
+pub fn approval_target(id: &str) -> ApprovalTarget<'_> {
+    if let Some(p) = id.strip_prefix("chief:") {
+        ApprovalTarget::Chief(p)
+    } else if let Some(a) = id.strip_prefix("action:") {
+        ApprovalTarget::Action(a)
+    } else {
+        ApprovalTarget::Permission
+    }
+}
+
 /// What came in for these threads.
 fn poll(s: &Stored, secret: &str, threads: &[Thread]) -> Result<Vec<Incoming>, String> {
     let chat = s.config.channel().unwrap_or_default().to_string();
@@ -690,6 +713,8 @@ fn poll(s: &Stored, secret: &str, threads: &[Thread]) -> Result<Vec<Incoming>, S
     }
 }
 
+static PROPOSALS_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// `last_seen` updates waiting to be written (`poll` holds no database).
 static SEEN: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
@@ -726,10 +751,14 @@ fn act(app: &AppHandle, db: &DbConnection, s: &Stored, secret: &str, threads: &[
             let _ = tauri::Emitter::emit(app, "chat-connections-changed", ());
         }
         Action::Decide { thread: id, request_id, allow } => {
-            let outcome = match crate::permission_bridge::respond_to_permission_request_impl(app, &request_id, allow) {
-                Ok(()) if allow => "✅ Aprobado desde el chat",
-                Ok(()) => "❌ Denegado desde el chat",
-                Err(_) => "Ya no estaba pendiente (se decidió en Hangar o expiró)",
+            let decided = match approval_target(&request_id) {
+                ApprovalTarget::Chief(p) => crate::agents::chief::decide_from_chat(app, p, allow).map(Some),
+                ApprovalTarget::Action(a) => crate::agents::toolbox::decide_from_chat(app, a, allow).map(Some),
+                ApprovalTarget::Permission => crate::permission_bridge::respond_to_permission_request_impl(app, &request_id, allow).map(|_| None),
+            };
+            let outcome = match decided {
+                Ok(note) => format!("{}{}", if allow { "✅ Aprobado desde el chat" } else { "❌ Denegado desde el chat" }, note.map(|n| format!(" ({n})")).unwrap_or_default()),
+                Err(_) => "Ya no estaba pendiente (se decidió en Hangar o expiró)".to_string(),
             };
             if let Ok(c) = db.0.lock() {
                 let _ = close(&c, &id);
@@ -848,6 +877,15 @@ pub fn settled<R: Runtime>(app: &AppHandle<R>, request_id: &str, allow: bool) {
             }
         }
     });
+}
+
+/// Whether any chat still waits on this ref (an approval announced before).
+pub fn waiting_anywhere(conn: &Connection, reply: &ReplyRef) -> bool {
+    conn.query_row("SELECT 1 FROM chat_threads WHERE reply_kind = ?1 AND reply_ref = ?2 AND closed_at IS NULL", params![reply.kind(), reply.id()], |_| Ok(()))
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
 }
 
 /// Whether a thread already exists for a ref (an approval announced once).

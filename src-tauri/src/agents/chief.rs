@@ -1107,9 +1107,59 @@ fn resolve_projects(conn: &Connection, chief: &Agent, asks: &[Ask]) -> Result<(V
     Ok((wanted, out))
 }
 
-fn proposed<R: Runtime>(app: &AppHandle<R>, n: usize) {
+/// The proposals already announced (in this run): each is told once.
+static ANNOUNCED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+/// A proposal, as the chats read it.
+pub fn proposal_title(chief: &str, p: &Proposal) -> String {
+    let task = if p.task_title.is_empty() { p.task_key.clone() } else { format!("{} «{}»", p.task_key, p.task_title) };
+    match p.kind.as_str() {
+        "skip" => format!("{chief} propone: no asignar {task}"),
+        "reassign" => format!("{chief} propone: reasignar {task} a {}", p.agent_name),
+        _ => format!("{chief} propone: asignar {task} a {}", p.agent_name),
+    }
+}
+
+/// Each new proposal goes to the chats with ✅/❌ (this PC's topic): only
+/// the user's answer decides it.
+fn proposed<R: Runtime>(app: &AppHandle<R>, _n: usize) {
     let _ = app.emit("chief-proposals-changed", ());
-    crate::notifications::record(app, crate::notifications::kind::TASK, |_| true, &format!("The chief proposes {n} assignment(s)"), "Approve or reject them in Agents.", crate::notifications::Target::new("agents", "chief"));
+    announce_proposals(app);
+}
+
+/// The pending proposals not yet in the chats: announced with ✅/❌. Also
+/// once at startup, for what was proposed before; one whose message is
+/// still open in a chat isn't told again.
+pub fn announce_proposals<R: Runtime>(app: &AppHandle<R>) {
+    let (chief, all) = match with_conn(app, |c| Ok((chief(c)?.map(|a| a.name).unwrap_or_else(|| "El jefe".into()), pending(c)?))) {
+        Ok(found) => found,
+        Err(e) => return log::warn!("chief: couldn't list the proposals to announce — {e}"),
+    };
+    for p in all {
+        if !ANNOUNCED.lock().map(|mut set| set.insert(p.id.clone())).unwrap_or(false) {
+            continue;
+        }
+        let reply = crate::chat::replies::ReplyRef::Approval(format!("chief:{}", p.id));
+        if with_conn(app, |c| Ok(crate::chat::replies::waiting_anywhere(c, &reply))).unwrap_or(false) {
+            continue;
+        }
+        let mut body = vec![p.reason.clone()];
+        if !p.then.is_empty() {
+            body.push(format!("Después: {}", p.then.join(" → ")));
+        }
+        if !p.project_name.is_empty() {
+            body.push(format!("Proyecto: {}", p.project_name));
+        }
+        crate::notifications::record_with_reply(
+            app,
+            crate::notifications::kind::APPROVAL,
+            |_| true,
+            &proposal_title(&chief, &p),
+            &body.into_iter().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n"),
+            crate::notifications::Target::new("agents", "chief"),
+            Some(reply),
+        );
+    }
 }
 
 // ---------------------------------------------------------------- session
@@ -1173,9 +1223,36 @@ pub fn chief_proposals<R: Runtime>(app: AppHandle<R>) -> Result<Vec<Proposal>, S
 
 #[tauri::command]
 pub fn decide_chief_proposals<R: Runtime>(app: AppHandle<R>, approve: Vec<String>, reject: Vec<String>) -> Result<Decided, String> {
-    let decided = with_conn(&app, |c| decide(c, &approve, &reject))?;
+    let decided = apply(&app, &approve, &reject)?;
+    // Their messages in the chats say it was decided here.
+    for (ids, allow) in [(&approve, true), (&reject, false)] {
+        for id in ids {
+            crate::chat::replies::settled(&app, &format!("chief:{id}"), allow);
+        }
+    }
+    Ok(decided)
+}
+
+/// ✅/❌ on a proposal's message in a chat. The text says what happened.
+pub fn decide_from_chat<R: Runtime>(app: &AppHandle<R>, id: &str, allow: bool) -> Result<String, String> {
+    if !with_conn(app, pending)?.iter().any(|p| p.id == id) {
+        return Err("no longer pending".into());
+    }
+    let (approve, reject) = if allow { (vec![id.to_string()], vec![]) } else { (vec![], vec![id.to_string()]) };
+    let d = apply(app, &approve, &reject)?;
+    Ok(match (d.approved.first(), d.rejected.first(), d.stale.first()) {
+        (Some(done), _, _) => format!("hecho: {done}"),
+        (_, Some(_), _) => "rechazada".into(),
+        (_, _, Some(why)) => format!("no se pudo: {why}"),
+        _ => "decidida".into(),
+    })
+}
+
+/// Decides proposals, and moves what that sets going.
+fn apply<R: Runtime>(app: &AppHandle<R>, approve: &[String], reject: &[String]) -> Result<Decided, String> {
+    let decided = with_conn(app, |c| decide(c, approve, reject))?;
     for agent in &decided.agents {
-        super::board::kick(&app, agent);
+        super::board::kick(app, agent);
     }
     if !decided.approved.is_empty() {
         super::deps::wake();
@@ -1540,4 +1617,15 @@ mod tests {
         let chief = save_with("boss", "chief", Some(chief.id.clone()), Some(vec!["p1".into()]), None);
         assert_eq!(chief_projects(&conn, &chief).unwrap(), vec![p1()], "its own list wins");
     }
+    #[test]
+    fn a_proposal_reads_as_what_the_chief_wants() {
+        let p = |kind: &str| Proposal {
+            id: "p".into(), kind: kind.into(), project_id: "pr".into(), project_name: "tms-server".into(), task_key: "CE-2.3".into(), task_title: "Exception rules".into(),
+            card_id: None, agent_id: "a".into(), agent_name: "Dev TMS".into(), reason: "r".into(), state: "proposed".into(), note: None, created_at: "now".into(), then: vec![], base_branch: None,
+        };
+        assert_eq!(proposal_title("MASTER", &p("assign")), "MASTER propone: asignar CE-2.3 «Exception rules» a Dev TMS");
+        assert_eq!(proposal_title("MASTER", &p("skip")), "MASTER propone: no asignar CE-2.3 «Exception rules»");
+        assert_eq!(proposal_title("MASTER", &p("reassign")), "MASTER propone: reasignar CE-2.3 «Exception rules» a Dev TMS");
+    }
+
 }
