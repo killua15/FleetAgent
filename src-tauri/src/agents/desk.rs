@@ -89,7 +89,7 @@ pub fn tool_defs() -> Vec<Value> {
         json!({ "name": "dependencies", "description": "The dependency graph around your cards in this project: which task waits on which, where each arrow comes from (tracker, subtask order, an agent, the user), which are approved, proposed or rejected, each task's status, and why a card waits (or what it's stacked on). Read only.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": { "title": "Dependencies", "readOnlyHint": true, "openWorldHint": true } }),
-        json!({ "name": "propose_dependency", "description": "Propose that a task waits on another (for example, it uses a table the other creates). Only proposes: the user approves or rejects it in Hangar, and the cards involved wait until then. You can't approve it, and an arrow the user rejected can't be proposed again.",
+        json!({ "name": "propose_dependency", "description": "Propose that a task waits on another (for example, it uses a table the other creates). Only proposes: the user approves or rejects it in Hangar or from the chat (it reaches them with ✅/❌), and the cards involved wait until then. Arrows from the tracker (\"waiting on\", the subtasks' order) are already approved. You can't approve it, and an arrow the user rejected can't be proposed again.",
             "inputSchema": { "type": "object", "properties": {
                 "task": { "type": "string", "description": "The key of the task that waits" },
                 "depends_on": { "type": "string", "description": "The key of the task it waits on" },
@@ -334,10 +334,10 @@ fn propose_dependency<R: Runtime>(app: &AppHandle<R>, project: &str, task: &str,
     }
     let added = with_conn(app, |c| super::deps::propose(c, project, &source, &task_id, &on_id, reason))?;
     if !added {
-        return Ok(format!("{task} waiting on {on} is already known: see `dependencies`."));
+        return Ok(format!("{task} waiting on {on} is already known: see `dependencies`. Don't ask the user to work around it: if it's proposed, it already reached them with ✅/❌."));
     }
     super::deps::evaluate(app, project)?;
-    Ok(format!("Proposed: {task} waits on {on}. The user approves or rejects it in Hangar; until then the cards involved wait."))
+    Ok(format!("Proposed: {task} waits on {on}. It reached the user with ✅/❌ (Hangar and the chat); until they answer, the cards involved wait."))
 }
 
 fn board<R: Runtime>(app: &AppHandle<R>, grant: &Grant, project: &str) -> Result<String, String> {

@@ -291,3 +291,22 @@ fn control_pauses_resumes_rounds_and_opens_but_never_approves() {
     assert!(control.read.iter().chain(control.propose.iter()).all(|t| !t.contains("approve") && !t.contains("permission")), "approving stays the user's");
     assert!(CONTROLS.iter().all(|t| control.propose.contains(t)));
 }
+
+/// ✅/❌ from a chat: only a pending proposal is decided, once, and the note
+/// says what happened.
+#[test]
+fn a_proposal_is_decided_from_a_chat_once() {
+    use tauri::Manager;
+    let conn = conn();
+    let a = agent(&conn, "chat-dec", &[("usage", "propose")], None);
+    let yes = propose(&conn, &a, "propose_notify", None, "you", "notify", json!({ "title": "MR ready", "body": "!40" })).unwrap();
+    let no = propose(&conn, &a, "propose_notify", None, "you", "notify", json!({ "title": "x", "body": "y" })).unwrap();
+    let app = tauri::test::mock_app();
+    app.manage(crate::db::DbConnection(std::sync::Mutex::new(conn)));
+    let fake = Fake::default();
+    assert_eq!(decide_with(app.handle(), &yes, true, None, &fake).unwrap(), "hecho: notified");
+    assert_eq!(*fake.calls.borrow(), vec!["notify MR ready !40"]);
+    assert_eq!(decide_with(app.handle(), &no, false, None, &fake).unwrap(), "rechazada");
+    assert!(decide_with(app.handle(), &yes, true, None, &fake).is_err(), "already decided");
+    assert_eq!(fake.calls.borrow().len(), 1, "rejected ones don't run");
+}

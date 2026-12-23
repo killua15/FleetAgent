@@ -199,3 +199,18 @@ fn a_permission_hook_waits_for_the_user_and_leaves_the_dialog_when_unanswered() 
     let out = worker.join().unwrap().expect("answered");
     assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "allow");
 }
+
+/// A permission reads as what the agent wants to do, never as the tool's
+/// internal name with raw JSON.
+#[test]
+fn a_permission_reads_in_plain_words() {
+    let (title, body) = permission_text("Dev TMS", "Bash", "npm test");
+    assert_eq!(title, "🔐 Dev TMS quiere ejecutar un comando");
+    assert!(body.starts_with("npm test\n\n✅"), "{body}");
+    let (title, body) = permission_text("MASTER", "mcp__clickup__update_task", r#"{"task_id":"CU-1","status":"verificar"}"#);
+    assert_eq!(title, "🔐 MASTER quiere usar «update task» de clickup");
+    assert!(body.contains("• task id: CU-1") && body.contains("• status: verificar"), "{body}");
+    let (title, _) = permission_text("Dev", "Edit", r#"{"file_path":"/a/b.rs","old_string":"x"}"#);
+    assert_eq!(title, "🔐 Dev quiere modificar un archivo");
+    assert_eq!(crate::agents::mcp::own_tools(), vec!["mcp__hangar".to_string(), "mcp__hangar-channel".to_string()]);
+}

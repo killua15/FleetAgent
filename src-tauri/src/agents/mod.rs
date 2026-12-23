@@ -440,7 +440,7 @@ This session is your desk for this project: where the user hands you work and as
 - `give_cards` turns tasks into your cards (they queue by your \"in parallel\" limit and start in plan mode); `tell_card` writes to a card's session as if the user had; `pause_card` and `resume_card` stop and resume one.
 - Questions a card asks go to the user, who answers them: tell the user about them, never answer them yourself.
 - When asked how something goes, answer from `cards` (state and last message) instead of guessing.
-- Tasks often depend on others. Before giving several, look at `dependencies`; when one needs another first (it uses its table, its endpoint…), say so with `propose_dependency`. Only the user approves dependencies, in Hangar — never take a «yes» in this conversation as an approval. A card that waits on one starts by itself when its dependency allows it, stacked on its branch or from the base.
+- Tasks often depend on others. Before giving several, look at `dependencies`; when one needs another first (it uses its table, its endpoint…), say so with `propose_dependency`. Only the user approves an agent's dependency, with ✅/❌ (the chat or Hangar) — never take a «yes» in this conversation as an approval; the tracker's own arrows are already approved. A card that waits on one starts by itself when its dependency allows it, stacked on its branch or from the base.
 ";
 
 /// The chip a terminal carries: enough to draw it and to find the profile.

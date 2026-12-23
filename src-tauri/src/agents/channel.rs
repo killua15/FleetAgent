@@ -112,15 +112,26 @@ static WARNED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(Ha
 
 /// Tells the user once per account (per run) why its agents get messages
 /// typed in, and how to give them the channel back.
+const DROPPED_TITLE: &str = "Canal de agentes bloqueado por la organización";
+
 pub fn warn_dropped<R: Runtime>(app: &AppHandle<R>, account: &str) {
     if !WARNED.lock().map(|mut set| set.insert(account.to_string())).unwrap_or(false) {
+        return;
+    }
+    // Once a day at most, across restarts too.
+    let since = (chrono::Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
+    let told = with_conn(app, |c| {
+        c.query_row("SELECT EXISTS (SELECT 1 FROM notifications WHERE title = ?1 AND body LIKE ?2 AND created_at > ?3)", rusqlite::params![DROPPED_TITLE, format!("%«{account}»%"), since], |r| r.get::<_, bool>(0)).map_err(|e| e.to_string())
+    })
+    .unwrap_or(false);
+    if told {
         return;
     }
     crate::notifications::record(
         app,
         crate::notifications::kind::AGENT,
         |_| true,
-        "Canal de agentes bloqueado por la organización",
+        DROPPED_TITLE,
         &format!("La cuenta «{account}» es de una organización Team o Enterprise sin canales activados (channelsEnabled). Hangar escribirá los mensajes en la terminal de sus agentes. Para usar el canal, pide a su admin que lo active o usa una cuenta personal."),
         crate::notifications::Target::new("agents", "autonomy"),
     );
@@ -398,12 +409,12 @@ fn register_permission<R: Runtime>(app: &AppHandle<R>, grant: &Grant, key: &str,
         m.insert(key.to_string(), pending.clone());
     }
     let _ = app.emit("agent-inbox-changed", ());
-    let detail = if pending.description.is_empty() { pending.preview.clone() } else { pending.description.clone() };
+    let (title, detail) = permission_text(&grant.agent_name, &pending.tool_name, &pending.preview);
     crate::notifications::record_with_reply(
         app,
         crate::notifications::kind::APPROVAL,
         |_| true,
-        &format!("{} asks to use {}", grant.agent_name, pending.tool_name),
+        &title,
         &detail,
         crate::notifications::Target::new("agents", format!("talk:{}", grant.agent_id)),
         Some(crate::chat::replies::ReplyRef::Approval(key.to_string())),
@@ -461,6 +472,48 @@ pub fn permission_preview(tool_input: &Value) -> String {
         .find_map(|k| tool_input.get(k).and_then(Value::as_str).map(str::to_string))
         .unwrap_or_else(|| serde_json::to_string(tool_input).unwrap_or_default());
     text.chars().take(600).collect()
+}
+
+/// A permission as the user reads it: what the agent wants to do, in plain
+/// words, and the thing it touches — never the tool's internal name alone
+/// or its description for the model.
+pub fn permission_text(agent: &str, tool: &str, preview: &str) -> (String, String) {
+    let input: Option<Value> = serde_json::from_str(preview).ok().filter(Value::is_object);
+    let arg = |k: &str| input.as_ref().and_then(|v| v.get(k)).and_then(Value::as_str).map(str::to_string);
+    let shown = |text: &str| text.chars().take(500).collect::<String>();
+    let (what, detail) = match tool {
+        "Bash" => ("quiere ejecutar un comando".to_string(), arg("command").unwrap_or_else(|| shown(preview))),
+        "Edit" | "MultiEdit" => ("quiere modificar un archivo".to_string(), arg("file_path").unwrap_or_else(|| shown(preview))),
+        "Write" => ("quiere crear o reescribir un archivo".to_string(), arg("file_path").unwrap_or_else(|| shown(preview))),
+        "NotebookEdit" => ("quiere modificar un notebook".to_string(), arg("notebook_path").unwrap_or_else(|| shown(preview))),
+        "Read" => ("quiere leer un archivo".to_string(), arg("file_path").unwrap_or_else(|| shown(preview))),
+        "WebFetch" => ("quiere abrir una página web".to_string(), arg("url").unwrap_or_else(|| shown(preview))),
+        "WebSearch" => ("quiere buscar en internet".to_string(), arg("query").map(|q| format!("«{q}»")).unwrap_or_else(|| shown(preview))),
+        _ => match tool.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
+            Some((server, name)) => {
+                let detail = match &input {
+                    Some(Value::Object(map)) => map
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            let v = match v {
+                                Value::String(s) => s.clone(),
+                                Value::Null => return None,
+                                other => other.to_string(),
+                            };
+                            Some(format!("• {}: {}", k.replace('_', " "), v.chars().take(160).collect::<String>()))
+                        })
+                        .take(6)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => shown(preview),
+                };
+                (format!("quiere usar «{}» de {server}", name.replace('_', " ")), detail)
+            }
+            None => (format!("quiere usar {tool}"), shown(preview)),
+        },
+    };
+    let detail = if detail.trim().is_empty() { String::new() } else { format!("{}\n\n", detail.trim()) };
+    (format!("🔐 {agent} {what}"), format!("{detail}✅ lo deja hacerlo · ❌ se lo niega. Si en 10 min nadie responde, se pregunta en su terminal."))
 }
 
 /// The hook's answer for a decision.

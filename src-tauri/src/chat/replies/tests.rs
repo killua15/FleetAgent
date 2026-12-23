@@ -254,3 +254,12 @@ fn renamed_and_deleted_agents_are_what_the_topics_follow() {
     // The chief's row (thread 0) isn't a topic anyone writes in.
     assert_eq!(topic_route(0, Some(18), None), TopicRoute::Ignore);
 }
+
+#[test]
+fn an_approval_id_says_what_it_decides() {
+    assert_eq!(approval_target("chief:p1"), ApprovalTarget::Chief("p1"));
+    assert_eq!(approval_target("action:a9"), ApprovalTarget::Action("a9"));
+    assert_eq!(approval_target("dep:p|s|2|1"), ApprovalTarget::Dep("p|s|2|1"));
+    assert_eq!(approval_target("hook:t1:abc"), ApprovalTarget::Permission);
+    assert_eq!(approval_target("chan:t1:r2"), ApprovalTarget::Permission);
+}

@@ -1349,8 +1349,8 @@ fn record_open_prs_for_project<R: Runtime>(
             // read out of context, and "New pull request" for something that
             // is a merge request reads as a bug in the app.
             let title = match repo.forge {
-                Forge::Github => "New pull request",
-                Forge::Gitlab => "New merge request",
+                Forge::Github => "Nuevo pull request",
+                Forge::Gitlab => "Nuevo merge request",
             };
             notifications.push((
                 title,
@@ -1586,8 +1586,8 @@ fn poll_open_prs<R: Runtime>(app: &AppHandle<R>, host: Option<&str>, force: bool
                         app,
                         crate::notifications::kind::PR,
                         |s| s.notify_pr_comments,
-                        "New review comments",
-                        &format!("{} new comment(s) on a {} Hangar opened on {}", comments.len(), repo.forge.change_noun(), repo.forge.display_name()),
+                        "Comentarios nuevos en una revisión",
+                        &format!("{} comentario(s) nuevo(s) en {} {}{} ({})", comments.len(), repo.path(), repo.forge.number_sigil(), number, repo.forge.display_name()),
                         crate::notifications::Target::new("pr", format!("{}#{}", repo.path(), number)),
                     );
                 }

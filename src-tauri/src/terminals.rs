@@ -1411,6 +1411,10 @@ pub(crate) fn prepare_launch<R: Runtime>(
                 }
                 if desk {
                     s["permissions"] = crate::agents::desk::permissions();
+                } else {
+                    // Hangar's own tools: what each may do is the agent's
+                    // profile, and writes become proposals for the user.
+                    s["permissions"] = serde_json::json!({ "allow": crate::agents::mcp::own_tools() });
                 }
                 s
             });
@@ -2878,11 +2882,11 @@ pub(crate) fn pick_recently_waiting(rows: &[(String, String, TerminalState, bool
 pub(crate) fn digest_line(waiting: &[(String, String)]) -> Option<(String, String, Option<crate::notifications::Target>)> {
     match waiting {
         [] => None,
-        [(id, name)] => Some(("Agent waiting".to_string(), format!("{name} finished its turn and is waiting for you"), crate::notifications::Target::new("terminal", id.clone()))),
+        [(id, name)] => Some(("Una terminal espera tu respuesta".to_string(), format!("«{name}» terminó su turno y espera que le escribas."), crate::notifications::Target::new("terminal", id.clone()))),
         many => {
-            let names: Vec<&str> = many.iter().map(|(_, n)| n.as_str()).take(8).collect();
-            let more = if many.len() > names.len() { format!(" and {} more", many.len() - names.len()) } else { String::new() };
-            Some((format!("{} agents waiting", many.len()), format!("{}{more}", names.join(", ")), crate::notifications::Target::screen("terminal")))
+            let names: Vec<String> = many.iter().map(|(_, n)| format!("• {n}")).take(8).collect();
+            let more = if many.len() > names.len() { format!("\n…y {} más", many.len() - names.len()) } else { String::new() };
+            Some((format!("{} terminales esperan tu respuesta", many.len()), format!("{}{more}", names.join("\n")), crate::notifications::Target::screen("terminal")))
         }
     }
 }
@@ -2901,6 +2905,18 @@ pub(crate) fn agent_digest<R: Runtime>(app: &AppHandle<R>) {
             .collect()
     };
     let mut waiting = pick_recently_waiting(&rows, AGENT_DIGEST_EVERY);
+    // A terminal named by its agent's id reads as the agent's name.
+    if let Some(db) = app.try_state::<crate::db::DbConnection>() {
+        if let Ok(conn) = db.0.lock() {
+            for (_, name) in waiting.iter_mut() {
+                if uuid::Uuid::parse_str(name).is_ok() {
+                    if let Ok(agent) = crate::agents::get(&conn, name) {
+                        *name = agent.name;
+                    }
+                }
+            }
+        }
+    }
     waiting.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
     if let Some((title, body, target)) = digest_line(&waiting) {
         crate::notifications::record(app, crate::notifications::kind::AGENT, |s| s.notify_session_waiting, &title, &body, target);
@@ -3616,14 +3632,14 @@ mod digest_tests {
         assert!(digest_line(&[]).is_none());
 
         let (title, body, target) = digest_line(&[("a".into(), "api-server".into())]).unwrap();
-        assert_eq!(title, "Agent waiting");
-        assert!(body.starts_with("api-server"));
+        assert_eq!(title, "Una terminal espera tu respuesta");
+        assert!(body.starts_with("«api-server»"));
         assert_eq!(target.unwrap().id.as_deref(), Some("a"));
 
         let many: Vec<(String, String)> = (0..10).map(|i| (i.to_string(), format!("p{i}"))).collect();
         let (title, body, target) = digest_line(&many).unwrap();
-        assert_eq!(title, "10 agents waiting");
-        assert!(body.ends_with("and 2 more"));
+        assert_eq!(title, "10 terminales esperan tu respuesta");
+        assert!(body.starts_with("• p0\n• p1") && body.ends_with("…y 2 más"), "{body}");
         assert_eq!(target.unwrap().id, None);
     }
 }

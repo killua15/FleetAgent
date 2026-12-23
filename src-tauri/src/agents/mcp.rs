@@ -36,6 +36,12 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 /// The name the agent sees the server under: its tools are `mcp__hangar__*`.
 pub const SERVER_NAME: &str = "hangar";
+
+/// Claude Code permission rules for all of Hangar's own tools (its server
+/// and the channel). Each tool keeps to the agent's profile by itself.
+pub fn own_tools() -> Vec<String> {
+    vec![format!("mcp__{SERVER_NAME}"), format!("mcp__{}", super::channel::NAME)]
+}
 /// The variable carrying a terminal's token.
 pub const TOKEN_ENV: &str = "HANGAR_MCP_TOKEN";
 /// The largest request accepted. Tool arguments are a title and a body.
