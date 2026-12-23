@@ -963,7 +963,7 @@ fn proposed<R: Runtime>(app: &AppHandle<R>, agent: &Agent, tool: &str, project_i
         |_| true,
         &format!("{} proposes: {summary}", agent.name),
         "Approve or reject it in Agents › PENDIENTE DE APROBAR.",
-        crate::notifications::Target::new("agents", "actions"),
+        crate::notifications::Target::new("agents", format!("talk:{}", agent.id)),
     );
     Ok(match held {
         Some(why) => format!("Not done by itself: {why}. It became a proposal: {summary}. You'll hear the outcome in a later message."),
@@ -987,7 +987,7 @@ fn acted<R: Runtime>(app: &AppHandle<R>, agent: &Agent, id: &str, summary: &str)
     match outcome {
         Ok(note) if action.tool == "message_agent" => Ok(format!("Done: {note}.")),
         Ok(note) => {
-            crate::notifications::record(app, crate::notifications::kind::AGENT, |_| true, &format!("{} did: {summary}", agent.name), &note, crate::notifications::Target::new("agents", "actions"));
+            crate::notifications::record(app, crate::notifications::kind::AGENT, |_| true, &format!("{} did: {summary}", agent.name), &note, crate::notifications::Target::new("agents", format!("talk:{}", agent.id)));
             Ok(format!("Done: {summary} — {note}."))
         }
         Err(e) => Err(format!("{summary} failed: {e}")),

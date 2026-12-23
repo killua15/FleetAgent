@@ -449,8 +449,59 @@ static OFFSETS: Mutex<Option<HashMap<String, i64>>> = Mutex::new(None);
 /// Why a connection can't receive answers right now, per connection.
 static TROUBLE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
+/// Why the agents' topics couldn't be created, per connection (spec 14).
+static TOPIC_TROUBLE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+/// When each connection last tried to create the missing topics.
+static TOPICS_TRIED: Mutex<Option<HashMap<String, std::time::Instant>>> = Mutex::new(None);
+/// How often a connection retries the agents' missing topics.
+const TOPICS_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 pub fn trouble(connection_id: &str) -> Option<String> {
-    TROUBLE.lock().ok()?.as_ref()?.get(connection_id).cloned()
+    let reply = TROUBLE.lock().ok().and_then(|t| t.as_ref()?.get(connection_id).cloned());
+    reply.or_else(|| TOPIC_TROUBLE.lock().ok()?.as_ref()?.get(connection_id).cloned())
+}
+
+/// A connection was saved: its topics are tried again on the next pass
+/// (the user may just have fixed the group or the chat id).
+pub fn retry_topics(connection_id: &str) {
+    if let Ok(mut t) = TOPICS_TRIED.lock() {
+        t.get_or_insert_with(HashMap::new).remove(connection_id);
+    }
+    if let Ok(mut t) = TOPIC_TROUBLE.lock() {
+        t.get_or_insert_with(HashMap::new).remove(connection_id);
+    }
+}
+
+/// Spec 14: the agents' topics up front, not only when one first speaks —
+/// at most every [`TOPICS_EVERY`], or at once when `now` (a new link).
+pub fn create_topics(db: &DbConnection, s: &Stored, secret: &str, now: bool) {
+    if !super::topics::on(&s.kind, &s.config) || linked_user(&s.config).is_none() {
+        return;
+    }
+    let due = TOPICS_TRIED.lock().map(|mut t| {
+        let map = t.get_or_insert_with(HashMap::new);
+        let due = now || map.get(&s.id).is_none_or(|at| at.elapsed() >= TOPICS_EVERY);
+        if due {
+            map.insert(s.id.clone(), std::time::Instant::now());
+        }
+        due
+    });
+    if !matches!(due, Ok(true)) {
+        return;
+    }
+    let outcome = super::topics::ensure_all(db, s, secret);
+    if let Ok(mut t) = TOPIC_TROUBLE.lock() {
+        let map = t.get_or_insert_with(HashMap::new);
+        match outcome {
+            Ok(_) => {
+                map.remove(&s.id);
+            }
+            Err(why) => {
+                log::warn!("chat topics: {} — {why}", s.label);
+                map.insert(s.id.clone(), why);
+            }
+        }
+    }
 }
 
 fn set_trouble(connection_id: &str, why: Option<String>) {
@@ -486,6 +537,9 @@ pub fn tick(app: &AppHandle) {
             continue;
         }
         let Ok(secret) = crate::credential_vault::get(&s.credential_ref) else { continue };
+        if topics {
+            create_topics(&db, &s, &secret, false);
+        }
         let now = chrono::Utc::now();
         let (live, old): (Vec<Thread>, Vec<Thread>) = threads.into_iter().partition(|t| !expired(t, now));
         for t in old {
@@ -615,6 +669,9 @@ fn act(app: &AppHandle, db: &DbConnection, s: &Stored, secret: &str, threads: &[
             if let Some(t) = thread(&id) {
                 let _ = edit(s, secret, &t.external_id, &format!("✅ Vinculado: solo {name} puede aprobar y contestar desde aquí."));
             }
+            // Spec 14: with topics on, every agent's topic appears now.
+            let linked = Stored { config, ..s.clone() };
+            create_topics(db, &linked, secret, true);
             let _ = tauri::Emitter::emit(app, "chat-connections-changed", ());
         }
         Action::Decide { thread: id, request_id, allow } => {
