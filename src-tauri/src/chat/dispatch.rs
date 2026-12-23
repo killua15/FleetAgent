@@ -141,12 +141,33 @@ pub fn announce_notification<R: Runtime>(app: &AppHandle<R>, kind: &str, title: 
         _ => target.map(|t| format!("{}:{}", t.kind, t.id.clone().unwrap_or_default())),
     };
     // Spec 14: an agent's notice goes to its topic, by «¿Dónde te aviso?».
-    let agent_id = super::topics::agent_of_target(target);
     let presence = target.is_some_and(|t| t.kind == "agents");
-    let agent = agent_id.and_then(|id| {
+    let agent = agent_behind(app, target).and_then(|id| {
         let db = app.try_state::<DbConnection>()?;
         let conn = db.0.lock().ok()?;
-        crate::agents::get(&conn, &id).ok().map(|a| (a.id, a.name))
+        // The chief speaks in the general topic.
+        crate::agents::get(&conn, &id).ok().filter(|a| !a.is_chief()).map(|a| (a.id, a.name))
     });
     announce_to(app, category, title, body, key.as_deref(), reply, agent, presence);
+}
+
+/// The agent a notice is about: said outright (`talk:`), or the one whose
+/// terminal, session or question it is.
+fn agent_behind<R: Runtime>(app: &AppHandle<R>, target: Option<&Target>) -> Option<String> {
+    if let Some(id) = super::topics::agent_of_target(target) {
+        return Some(id);
+    }
+    let t = target?;
+    let id = t.id.as_deref()?;
+    let badge = match t.kind.as_str() {
+        "terminal" => crate::terminals::terminal_by_id(app, id).and_then(|i| i.agent),
+        "session" => crate::terminals::terminal_for_session(app, id).and_then(|i| i.agent),
+        "question" => {
+            let db = app.try_state::<DbConnection>()?;
+            let conn = db.0.lock().ok()?;
+            return conn.query_row("SELECT agent_id FROM agent_questions WHERE id = ?1", [id], |r| r.get(0)).ok();
+        }
+        _ => None,
+    };
+    badge.map(|b| b.id)
 }

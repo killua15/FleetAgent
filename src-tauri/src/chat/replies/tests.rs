@@ -169,3 +169,34 @@ fn a_message_for_a_topic_carries_its_thread() {
     assert_eq!(req.body["message_thread_id"], 321);
     assert_eq!(super::super::topics::create_request("-100123", "Dev TMS")["name"], "Dev TMS");
 }
+
+/// Spec 14: every agent gets its topic up front, except the chief (it
+/// speaks in General) and those that already have one.
+#[test]
+fn the_missing_topics_are_the_workers_without_one() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE accounts (id TEXT PRIMARY KEY);").unwrap();
+    conn.execute_batch(crate::db::AGENTS_DDL).unwrap();
+    crate::chat::ensure_tables(&conn).unwrap();
+    for (id, name, kind) in [("a1", "Dev TMS", "worker"), ("a2", "MASTER", "chief"), ("a3", "PRD TMS", "worker"), ("a4", "MR", "worker")] {
+        conn.execute("INSERT INTO agents (id, slug, name, color, kind, created_at, updated_at) VALUES (?1, ?1, ?2, '#000', ?3, 'now', 'now')", rusqlite::params![id, name, kind]).unwrap();
+    }
+    conn.execute(
+        "INSERT INTO chat_connections (id, kind, label, credential_ref, config_json, enabled, created_at) VALUES ('c', 'telegram', 'tg', 'r', '{}', 1, 'now')",
+        [],
+    )
+    .unwrap();
+    super::super::topics::remember(&conn, "c", "a4", 77, "MR").unwrap();
+    let names: Vec<String> = super::super::topics::missing(&conn, "c").unwrap().into_iter().map(|(_, n)| n).collect();
+    assert_eq!(names, vec!["Dev TMS", "PRD TMS"]);
+    // Another connection has none yet.
+    assert_eq!(super::super::topics::missing(&conn, "other").unwrap().len(), 3);
+}
+
+#[test]
+fn a_refused_topic_says_what_to_fix_in_telegram() {
+    let explain = super::super::topics::explain;
+    assert!(explain("Telegram answered 400: Bad Request: the chat is not a forum").contains("«Temas»"));
+    assert!(explain("Telegram answered 400: Bad Request: not enough rights to manage topics").contains("administrador"));
+    assert!(explain("Telegram answered 400: Bad Request: chat not found").contains("-100"));
+}

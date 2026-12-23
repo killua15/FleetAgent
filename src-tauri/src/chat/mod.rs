@@ -277,6 +277,11 @@ pub async fn save_chat_connection<R: tauri::Runtime>(
             params![id, kind, label, reference, serde_json::to_string(&config).map_err(|e| e.to_string())?, enabled, chrono::Utc::now().to_rfc3339()],
         )
         .map_err(|e| e.to_string())?;
+        // Another chat: the agents' topics were the old one's.
+        if existing.as_ref().is_some_and(|e| e.config.channel() != config.channel()) {
+            conn.execute("DELETE FROM chat_topics WHERE connection_id = ?1", params![id]).map_err(|e| e.to_string())?;
+        }
+        replies::retry_topics(&id);
         let s = by_id(&conn, &id)?.ok_or("the connection vanished as it was saved")?;
         Ok(view(&s, true))
     })

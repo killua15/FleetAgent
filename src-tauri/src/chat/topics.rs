@@ -61,21 +61,71 @@ pub fn ensure(db: &crate::db::DbConnection, s: &Stored, secret: &str, agent_id: 
     if let Some(id) = db.0.lock().ok().and_then(|c| thread_of(&c, &s.id, agent_id)) {
         return Some(id);
     }
-    let chat = s.config.channel()?;
-    let req = super::http::Request { url: format!("{}/bot{secret}/createForumTopic", super::telegram::API), headers: vec![], body: create_request(chat, agent_name) };
-    match super::http::post("Telegram", &req) {
-        Ok(answer) => {
-            let id = answer.pointer("/result/message_thread_id").and_then(Value::as_i64)?;
-            if let Ok(c) = db.0.lock() {
-                let _ = remember(&c, &s.id, agent_id, id, agent_name);
-            }
-            Some(id)
-        }
+    match create(db, s, secret, agent_id, agent_name) {
+        Ok(id) => Some(id),
         Err(e) => {
             log::warn!("chat topics: couldn't create {agent_name}'s topic on {} — {e}", s.label);
             None
         }
     }
+}
+
+/// `createForumTopic` for one agent, remembered.
+fn create(db: &crate::db::DbConnection, s: &Stored, secret: &str, agent_id: &str, agent_name: &str) -> Result<i64, String> {
+    let chat = s.config.channel().ok_or("the connection has no chat id")?;
+    let req = super::http::Request { url: format!("{}/bot{secret}/createForumTopic", super::telegram::API), headers: vec![], body: create_request(chat, agent_name) };
+    let answer = super::http::post("Telegram", &req)?;
+    let id = answer.pointer("/result/message_thread_id").and_then(Value::as_i64).ok_or("Telegram didn't say which topic it created")?;
+    if let Ok(c) = db.0.lock() {
+        remember(&c, &s.id, agent_id, id, agent_name)?;
+    }
+    Ok(id)
+}
+
+/// The agents still without a topic on this connection. The chief has
+/// none: it speaks in the general topic.
+pub fn missing(conn: &Connection, connection_id: &str) -> Result<Vec<(String, String)>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name FROM agents
+             WHERE kind <> ?2 AND id NOT IN (SELECT agent_id FROM chat_topics WHERE connection_id = ?1)
+             ORDER BY name COLLATE NOCASE",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(params![connection_id, crate::agents::KIND_CHIEF], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?;
+    rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+}
+
+/// Every agent's topic up front, so the group lists them all before any
+/// of them speaks. Stops at the first refusal: it would be the same for
+/// the rest. The error says what to fix in Telegram.
+pub fn ensure_all(db: &crate::db::DbConnection, s: &Stored, secret: &str) -> Result<usize, String> {
+    if !on(&s.kind, &s.config) {
+        return Ok(0);
+    }
+    let todo = {
+        let c = db.0.lock().map_err(|e| e.to_string())?;
+        missing(&c, &s.id)?
+    };
+    for (id, name) in &todo {
+        create(db, s, secret, id, name).map_err(|e| explain(&e))?;
+    }
+    Ok(todo.len())
+}
+
+/// Telegram's refusal, in what the user has to change.
+pub fn explain(error: &str) -> String {
+    let e = error.to_lowercase();
+    let fix = if e.contains("forum") {
+        "el grupo no tiene «Temas» activado (Editar › Temas)"
+    } else if e.contains("rights") || e.contains("admin") || e.contains("refused the token") {
+        "el bot no es administrador con «Administrar temas»"
+    } else if e.contains("chat not found") || e.contains("doesn't know") {
+        "el ID del chat ya no vale: al activar «Temas» cambia y empieza por -100 — pulsa «editar» › Detectar chat"
+    } else {
+        "revisa que el grupo tenga «Temas» y el bot sea administrador con «Administrar temas»"
+    };
+    format!("no se pudieron crear los temas de los agentes: {fix} ({error})")
 }
 
 /// The agent a notification is about: its target is `agents` with
