@@ -58,7 +58,26 @@ pub fn announce<R: Runtime>(app: &AppHandle<R>, category: &str, title: &str, bod
 /// Announces one event that can be answered from the chat (phase 2): where a
 /// connection answers, the message waits for its linked user.
 pub fn announce_reply<R: Runtime>(app: &AppHandle<R>, category: &str, title: &str, body: &str, key: Option<&str>, reply: Option<super::replies::ReplyRef>) {
+    announce_to(app, category, title, body, key, reply, None, false);
+}
+
+/// `announce_reply`, for an agent's notice (spec 14): in its own topic where
+/// a connection has topics, and — `presence` — by «¿Dónde te aviso?»: while
+/// the user is at the Mac, the chats hear it only if it's still waiting
+/// after the minutes set.
+#[allow(clippy::too_many_arguments)]
+pub fn announce_to<R: Runtime>(app: &AppHandle<R>, category: &str, title: &str, body: &str, key: Option<&str>, reply: Option<super::replies::ReplyRef>, agent: Option<(String, String)>, presence: bool) {
     let Some(db) = app.try_state::<DbConnection>() else { return };
+    let mut delay = None;
+    if presence {
+        let notify = db.0.lock().map(|c| crate::agents::autonomy::load(&c).notify).unwrap_or_default();
+        if notify.chat == "never" {
+            return;
+        }
+        if !crate::agents::autonomy::chat_now(&notify, crate::agents::autonomy::idle_seconds()) {
+            delay = Some(Duration::from_secs(notify.away_minutes.max(0) as u64 * 60));
+        }
+    }
     let targets = match db.0.lock().map_err(|e| e.to_string()).and_then(|conn| super::stored(&conn)) {
         Ok(all) => recipients(all, category),
         // No table (a test database) or no lock: nothing to announce to.
@@ -75,10 +94,24 @@ pub fn announce_reply<R: Runtime>(app: &AppHandle<R>, category: &str, title: &st
     if !fresh {
         return;
     }
-    let msg = Message { title: title.to_string(), body: body.to_string(), footer: footer(&crate::bridge::session::machine_name(&db)), buttons: None };
+    let msg = Message { title: title.to_string(), body: body.to_string(), footer: footer(&crate::bridge::session::machine_name(&db)), buttons: None, topic: None };
     let app = app.clone();
     std::thread::spawn(move || {
+        if let Some(wait) = delay {
+            std::thread::sleep(wait);
+            // Answered at the Mac meanwhile: the chats needn't hear it.
+            if let Some(super::replies::ReplyRef::Approval(id)) = &reply {
+                let pending = app.try_state::<crate::permission_bridge::PendingApprovals>().and_then(|p| p.0.lock().ok().map(|m| m.contains_key(id))).unwrap_or(false);
+                if !pending {
+                    return;
+                }
+            }
+        }
         for s in targets {
+            let mut msg = msg.clone();
+            if let (Some((agent_id, agent_name)), Some(db)) = (&agent, app.try_state::<DbConnection>()) {
+                msg.topic = super::topics::ensure(&db, &s, &crate::credential_vault::get(&s.credential_ref).unwrap_or_default(), agent_id, agent_name);
+            }
             let secret = match crate::credential_vault::get(&s.credential_ref) {
                 Ok(secret) => secret,
                 Err(_) => {
@@ -107,5 +140,13 @@ pub fn announce_notification<R: Runtime>(app: &AppHandle<R>, kind: &str, title: 
         Some(super::replies::ReplyRef::Approval(id)) => Some(format!("approval:{id}")),
         _ => target.map(|t| format!("{}:{}", t.kind, t.id.clone().unwrap_or_default())),
     };
-    announce_reply(app, category, title, body, key.as_deref(), reply);
+    // Spec 14: an agent's notice goes to its topic, by «¿Dónde te aviso?».
+    let agent_id = super::topics::agent_of_target(target);
+    let presence = target.is_some_and(|t| t.kind == "agents");
+    let agent = agent_id.and_then(|id| {
+        let db = app.try_state::<DbConnection>()?;
+        let conn = db.0.lock().ok()?;
+        crate::agents::get(&conn, &id).ok().map(|a| (a.id, a.name))
+    });
+    announce_to(app, category, title, body, key.as_deref(), reply, agent, presence);
 }

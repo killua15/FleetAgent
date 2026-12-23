@@ -272,6 +272,20 @@ export function ConnectionsSettings() {
                       ignoran. {REPLY_NEEDS[form.kind]}
                     </span>
                   )}
+                  {form.kind === 'telegram' && form.extra.replies === true && (
+                    <>
+                      <label className={styles.check}>
+                        <input type="checkbox" checked={form.extra.topics === true} onChange={(e) => setForm({ ...form, extra: { ...form.extra, topics: e.target.checked } })} />
+                        Un tema por agente: cada agente escribe en su propio tema, y lo que escribas en su tema le llega a él
+                      </label>
+                      {form.extra.topics === true && (
+                        <span className={shared.hint}>
+                          Necesita un supergrupo con «Temas» activado y el bot como administrador con permiso «Gestionar temas»; el ID del chat empieza por
+                          -100. Hangar crea el tema de cada agente la primera vez que tiene algo que decir. El tema «General» es para Hangar y el jefe.
+                        </span>
+                      )}
+                    </>
+                  )}
                 </>
               )}
               <label className={styles.check}>

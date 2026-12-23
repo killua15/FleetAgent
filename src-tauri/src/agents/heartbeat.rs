@@ -399,6 +399,12 @@ pub fn check_card<R: Runtime>(app: &AppHandle<R>, card_id: &str) -> Result<Round
         if let Err(e) = wake(app, &card, message) {
             log::warn!("heartbeat: could not wake {} — {e}", card.key);
         }
+        // Spec 14: whoever listens to «comentarios en MR» hears it too. The
+        // card's own agent was already woken to fix them.
+        let agent = with_conn(app, |c| super::get(c, &card.agent_id)).map(|a| a.name).unwrap_or_default();
+        let subject = format!("comments:{}:{}", card.id, chrono::Utc::now().timestamp() / 600);
+        let summary = format!("!{number} ({} de {agent}) tiene {} hilo(s) por responder. {agent} ya fue avisado para corregirlos; tú analiza si algo no es suyo (una decisión, otra tarea) y díselo a quien toque.", card.key, result.pending);
+        let _ = with_conn(app, |c| super::routing::record(c, "mr_comment", Some(&card.project_id), &subject, &summary).map(|_| ()));
     }
     if was_fixing && result.pending == 0 {
         back_in_review(app, &card);

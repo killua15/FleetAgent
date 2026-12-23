@@ -49,7 +49,11 @@ impl Effects for Fake {
         self.calls.borrow_mut().push(format!("task comment {source_id} {task_id} {body}"));
         Ok(())
     }
-    fn message(&self, terminal: &str, text: &str) -> Result<(), String> {
+    fn message_agent(&self, from: &str, to: &str, card: Option<&str>, text: &str) -> Result<String, String> {
+        self.calls.borrow_mut().push(format!("agent {from}->{to} {card:?} {text}"));
+        Ok("delivered".into())
+    }
+    fn message(&self, _from: &str, terminal: &str, text: &str) -> Result<(), String> {
         self.calls.borrow_mut().push(format!("message {terminal} {text}"));
         Ok(())
     }
@@ -219,4 +223,16 @@ fn turning_a_block_on_works_on_the_next_call_and_the_agent_hears_it_once() {
     assert!(levels_change(&mut seen, "t2", &on).is_some());
     let cleared = agent(&conn, "late-off", &[], None);
     assert!(levels_change(&mut seen, "t1", &cleared).unwrap().contains("no longer"));
+}
+
+#[test]
+fn act_is_a_level_only_where_the_block_writes_something() {
+    let conn = conn();
+    let doer = agent(&conn, "doer", &[("coordination", "act"), ("code", "act"), ("mrs_tasks", "propose")], None);
+    assert_eq!(doer.tools.get("coordination").map(String::as_str), Some("act"));
+    assert_eq!(doer.tools.get("code").map(String::as_str), Some("read"), "a block that writes nothing reads");
+    assert!(allowed(&doer, "propose_message").is_ok());
+    let told = rules(&doer).unwrap();
+    assert!(told.contains("Coordinación (read and act") && told.contains("`propose_message`"), "{told}");
+    assert!(told.contains("MRs y tareas (read and propose)"), "{told}");
 }

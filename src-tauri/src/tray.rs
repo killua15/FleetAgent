@@ -370,6 +370,7 @@ mod tests {
             parent: None,
             depends_on: Vec::new(),
             order: None,
+            tags: Vec::new(),
         };
         let tasks = vec![task("done", "done"), task("verificar", "custom"), task("to do", "open"), task("verificar", "custom")];
         assert_eq!(status_counts(&tasks), vec![("to do".into(), 1), ("verificar".into(), 2), ("done".into(), 1)]);

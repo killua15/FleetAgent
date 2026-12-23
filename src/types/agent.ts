@@ -33,10 +33,18 @@ export interface Agent {
   projects: string[] | null;
   /** The docs sources it reads; `null` is each project's. */
   docs: string[] | null;
-  /** Hangar's tool blocks it gets (spec 13): block id → `read` | `propose`. */
+  /** Hangar's tool blocks it gets (spec 13): block id → `read` | `propose` | `act`. */
   tools: Record<string, string>;
+  /** Spec 14, «qué trabajo acepta»: tags it takes, what it does, events it listens to. */
+  accepts: AgentAccepts;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface AgentAccepts {
+  tags: string[];
+  about: string;
+  events: string[];
 }
 
 /** A split the chief proposes, until the user decides it (spec 12). */

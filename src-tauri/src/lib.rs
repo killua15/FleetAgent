@@ -99,6 +99,11 @@ fn heartbeat(name: &'static str, body: impl Fn() + Send + 'static) {
 /// `hangar --chat-mcp …`: the chat MCP for agents (`chat::mcp`), before and
 /// instead of the app.
 pub fn chat_mcp_main(argv: &[String]) -> bool {
+    // Spec 14: an agent's Claude Code starting Hangar's channel.
+    if argv.iter().any(|a| a == agents::channel::FLAG) {
+        agents::channel::main(argv);
+        return true;
+    }
     if !argv.iter().any(|a| a == chat::mcp::FLAG) {
         return false;
     }
@@ -184,6 +189,8 @@ pub fn run() {
             // Reads the trackers' statuses for the cards' dependencies (spec 6).
             agents::deps::watch(app.handle().clone());
             agents::heartbeat::watch(app.handle().clone());
+            // Spec 14: events to their listeners, and the chief's rounds.
+            agents::routing::start(app.handle().clone());
             app.manage(RestoreGuard::new());
             app.manage(task_sources::cache::TaskCache::new());
             // The PID file sits with the database, so a dev instance
@@ -405,6 +412,20 @@ pub fn run() {
             commands::projects::set_project_path,
             agents::toolbox::list_tool_blocks,
             agents::toolbox::list_agent_actions,
+            agents::inbox::agent_inbox,
+            agents::inbox::autonomy_settings,
+            agents::inbox::save_autonomy_settings,
+            agents::inbox::set_autonomy_paused,
+            agents::inbox::agent_conversation,
+            agents::inbox::agent_timeline,
+            agents::inbox::send_to_agent,
+            agents::inbox::list_agent_routes,
+            agents::inbox::save_agent_route,
+            agents::inbox::delete_agent_route,
+            agents::inbox::learn_agent_route,
+            agents::inbox::agent_events,
+            agents::inbox::agent_event_kinds,
+            agents::inbox::run_chief_round,
             agents::toolbox::decide_agent_action,
             commands::projects::missing_project_paths,
             commands::projects::set_project_hidden,

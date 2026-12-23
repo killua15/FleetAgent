@@ -472,6 +472,12 @@ const MIGRATIONS: &[Migration] = &[
         run: agent_toolbox,
         transactional: true,
     },
+    Migration {
+        version: 65,
+        name: "autonomous_agents",
+        run: autonomous_agents,
+        transactional: true,
+    },
 ];
 
 /// Whether `table` already has a column named `column`.
@@ -1355,7 +1361,8 @@ pub(crate) const AGENTS_DDL: &str = "CREATE TABLE IF NOT EXISTS agents (
   sees_json    TEXT,
   projects_json TEXT,
   docs_json    TEXT,
-  tools_json   TEXT NOT NULL DEFAULT '{}'
+  tools_json   TEXT NOT NULL DEFAULT '{}',
+  accepts_json TEXT NOT NULL DEFAULT '{}'
 );";
 
 /// What an agent proposed with one of Hangar's tools (`toolbox`) and the user
@@ -1749,6 +1756,55 @@ fn agent_toolbox(conn: &Connection) -> Result<(), String> {
         conn.execute_batch("ALTER TABLE agents ADD COLUMN tools_json TEXT NOT NULL DEFAULT '{}';").map_err(|e| format!("could not add agents.tools_json: {e}"))?;
     }
     conn.execute_batch(AGENT_ACTIONS_DDL).map_err(|e| format!("could not create agent_actions: {e}"))
+}
+
+/// Spec 14: what each agent accepts, the messages between agents and the
+/// user (the conversation and the audit log), the triage rules and the
+/// events. Who listens to which event is in `agents.accepts_json`.
+pub(crate) const AUTONOMOUS_AGENTS_DDL: &str = "
+CREATE TABLE IF NOT EXISTS agent_messages (
+  id          TEXT PRIMARY KEY,
+  from_kind   TEXT NOT NULL,
+  from_id     TEXT NOT NULL DEFAULT '',
+  from_label  TEXT NOT NULL DEFAULT '',
+  to_kind     TEXT NOT NULL,
+  to_id       TEXT NOT NULL DEFAULT '',
+  to_label    TEXT NOT NULL DEFAULT '',
+  text        TEXT NOT NULL,
+  via         TEXT NOT NULL DEFAULT '',
+  state       TEXT NOT NULL DEFAULT 'sent',
+  created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS agent_messages_to ON agent_messages(to_kind, to_id, created_at);
+CREATE INDEX IF NOT EXISTS agent_messages_from ON agent_messages(from_kind, from_id, created_at);
+CREATE TABLE IF NOT EXISTS agent_routes (
+  id          TEXT PRIMARY KEY,
+  project_id  TEXT,
+  match_kind  TEXT NOT NULL,
+  match_value TEXT NOT NULL,
+  agent_id    TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  mode        TEXT NOT NULL DEFAULT 'auto',
+  origin      TEXT NOT NULL DEFAULT 'user',
+  created_at  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_events (
+  id          TEXT PRIMARY KEY,
+  kind        TEXT NOT NULL,
+  project_id  TEXT,
+  subject     TEXT NOT NULL DEFAULT '',
+  summary     TEXT NOT NULL DEFAULT '',
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  created_at  TEXT NOT NULL,
+  handled_at  TEXT,
+  outcome     TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS agent_events_once ON agent_events(kind, subject);";
+
+fn autonomous_agents(conn: &Connection) -> Result<(), String> {
+    if !has_column(conn, "agents", "accepts_json")? {
+        conn.execute_batch("ALTER TABLE agents ADD COLUMN accepts_json TEXT NOT NULL DEFAULT '{}';").map_err(|e| format!("could not add agents.accepts_json: {e}"))?;
+    }
+    conn.execute_batch(AUTONOMOUS_AGENTS_DDL).map_err(|e| format!("could not create the autonomous agents' tables: {e}"))
 }
 
 fn agent_projects_docs(conn: &Connection) -> Result<(), String> {

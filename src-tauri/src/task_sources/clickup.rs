@@ -437,6 +437,7 @@ pub(crate) fn parse_tasks_with_assignees(body: &serde_json::Value, source_id: &s
                 source_id: source_id.to_string(),
                 source_kind: "clickup".to_string(),
                 container: task.get("list").and_then(|l| l.get("name")).and_then(|n| n.as_str()).map(str::to_string),
+                tags: task.get("tags").and_then(|t| t.as_array()).map(|a| a.iter().filter_map(|t| t.get("name").and_then(|n| n.as_str()).map(str::to_lowercase)).collect()).unwrap_or_default(),
                 suggested_branch: String::new(),
                 parent: task.get("parent").and_then(value_as_id).filter(|p| !p.is_empty()),
                 depends_on: waits_on(task),

@@ -1448,10 +1448,25 @@ pub(crate) fn prepare_launch<R: Runtime>(
             let base = context.agent_mcp.config.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
             let file = crate::auto_continue::terminals_dir(root).join(format!("{id}.mcp.json"));
             let docs: Vec<String> = context.agent_mcp.remote.iter().map(|r| r.name.clone()).collect();
-            match std::fs::write(&file, crate::agents::mcp::merged_config(base.as_deref(), port, &docs)) {
+            // Spec 14: Hangar's channel, for a Claude agent on this machine.
+            let channel = launch.remote.is_none()
+                && account.as_ref().is_some_and(|a| crate::providers::spec(&a.provider).is_some_and(|s| s.binary == "claude"))
+                && app.state::<DbConnection>().0.lock().map(|c| crate::agents::channel::enabled(&c)).unwrap_or(false);
+            let mut config = crate::agents::mcp::merged_config(base.as_deref(), port, &docs);
+            if channel {
+                if let (Ok(mut doc), Some(entry)) = (serde_json::from_str::<serde_json::Value>(&config), crate::agents::channel::server_entry(port)) {
+                    doc["mcpServers"][crate::agents::channel::NAME] = entry;
+                    config = serde_json::to_string_pretty(&doc).unwrap_or(config);
+                }
+            }
+            match std::fs::write(&file, config) {
                 Ok(()) => {
                     context.agent_mcp.config = Some(file);
                     mcp_token = Some(token);
+                    if channel {
+                        context.extra_args.extend(crate::agents::channel::launch_args());
+                        crate::agents::channel::expect(&id);
+                    }
                 }
                 Err(e) => log::warn!("open_terminal: could not write the agent's MCP config — {e}"),
             }
@@ -1680,6 +1695,9 @@ fn open_terminal_with<R: Runtime>(
         let status_account = account_id.clone();
         let id = id.clone();
         let app_for_reader = app.clone();
+        // Spec 14: Claude Code confirms a development channel once, at start.
+        // Hangar loaded it, so Hangar answers (option 1 is the default).
+        let mut channel_watch = crate::agents::channel::take_expected(&id).then(|| (Instant::now() + crate::agents::channel::PROMPT_WATCH, String::new()));
         std::thread::spawn(move || {
             let mut buf = vec![0u8; READ_CHUNK_BYTES];
             loop {
@@ -1741,6 +1759,23 @@ fn open_terminal_with<R: Runtime>(
                         // throttles the emit, this just keeps the buffer current.
                         if let Ok(mut tail) = mobile_tail.lock() {
                             tail.ingest(chunk);
+                        }
+                        if let Some((until, seen)) = channel_watch.as_mut() {
+                            seen.push_str(&crate::auto_continue::plain_text(chunk));
+                            if crate::agents::channel::is_dev_prompt(seen) {
+                                channel_watch = None;
+                                let (app, id) = (app_for_reader.clone(), id.clone());
+                                std::thread::spawn(move || {
+                                    std::thread::sleep(std::time::Duration::from_millis(400));
+                                    let _ = write_terminal(app, id, "\r".to_string());
+                                });
+                            } else if Instant::now() > *until {
+                                channel_watch = None;
+                            } else if seen.len() > 16_384 {
+                                let cut = seen.len() - 4096;
+                                let start = seen.char_indices().map(|(i, _)| i).find(|&i| i >= cut).unwrap_or(0);
+                                *seen = seen[start..].to_string();
+                            }
                         }
                         // Claude Code saying it won't wait out this limit — one of
                         // the two gaps Hangar covers, and only where the user asked.
@@ -2607,9 +2642,34 @@ pub(crate) fn terminal_for_session<R: Runtime>(app: &AppHandle<R>, session_id: &
         .map(|handle| handle.info.clone())
 }
 
-/// Types a line into a terminal that's already open, as if the user had.
+/// How long the text sits before its Enter (spec 14). Claude Code and Codex
+/// take a chunk with its own line break as pasted text and leave it in the
+/// input box; the Enter must arrive on its own, a moment later.
+const SUBMIT_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// What to type for `text`: as is when it's one line, as a bracketed paste
+/// when it has several, so no line break submits half of it.
+pub(crate) fn typed(text: &str) -> String {
+    let text = text.trim_end_matches(['\n', '\r']);
+    if text.contains('\n') {
+        format!("\x1b[200~{}\x1b[201~", text.replace("\x1b[201~", ""))
+    } else {
+        text.to_string()
+    }
+}
+
+/// Types a message into a terminal that's already open and sends it, as if the
+/// user had: the text, then Enter on its own (spec 14, experiment A).
 pub(crate) fn send_line_to_terminal<R: Runtime>(app: &AppHandle<R>, id: &str, line: &str) -> Result<(), String> {
-    write_terminal(app.clone(), id.to_string(), format!("{line}\n"))
+    write_terminal(app.clone(), id.to_string(), typed(line))?;
+    let (app, id) = (app.clone(), id.to_string());
+    std::thread::spawn(move || {
+        std::thread::sleep(SUBMIT_DELAY);
+        if let Err(e) = write_terminal(app, id, "\r".to_string()) {
+            log::warn!("terminals: the Enter didn't reach the terminal: {e}");
+        }
+    });
+    Ok(())
 }
 
 /// One terminal's live state, for the UI.
@@ -3549,6 +3609,16 @@ mod digest_tests {
 
 #[cfg(test)]
 mod tests {
+    /// One line goes as is; several go as one bracketed paste, so no line
+    /// break submits half of the message. The Enter is never part of it.
+    #[test]
+    fn a_message_is_typed_without_its_enter() {
+        assert_eq!(super::typed("revisa la !413\n"), "revisa la !413");
+        let several = super::typed("hilo 1: usa ;\nhilo 2: test vacío");
+        assert_eq!(several, "\x1b[200~hilo 1: usa ;\nhilo 2: test vacío\x1b[201~");
+        assert!(!super::typed("a\x1b[201~\nb").contains("\x1b[201~\nb"), "a paste can't be closed early");
+    }
+
     /// Remote output is cut so every slice fits one bridge message, and the
     /// slices put back together are exactly the original bytes.
     #[test]

@@ -442,6 +442,13 @@ pub fn set_state(conn: &Connection, id: &str, state: &str, by: &str, status: Opt
     if matches!(state, "review" | "done") && !matches!(before.state.as_str(), "review" | "done") {
         super::chief::stage_reached(conn, &get(conn, id)?)?;
     }
+    // Spec 14: whoever listens to «etapa en revisión» hears it.
+    if state == "review" && before.state != "review" {
+        let agent = super::get(conn, &before.agent_id).map(|a| a.name).unwrap_or_default();
+        let mr = conn.query_row("SELECT number, url FROM card_mrs WHERE card_id = ?1", params![id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).ok();
+        let mr = mr.map(|(n, url)| format!(" — !{n} {url}")).unwrap_or_default();
+        super::routing::record(conn, "stage_review", Some(&before.project_id), &format!("review:{id}"), &format!("{} «{}» de {agent} llegó a revisión{mr}.", before.key, before.title))?;
+    }
     Ok(())
 }
 
@@ -614,6 +621,8 @@ pub(crate) mod tests {
         conn.execute_batch(crate::db::HEARTBEAT_DDL).unwrap();
         // `set_state` looks for a chain's next stage (the chief).
         conn.execute_batch(crate::db::CHIEF_DDL).unwrap();
+        // And tells whoever listens to «etapa en revisión» (spec 14).
+        conn.execute_batch(crate::db::AUTONOMOUS_AGENTS_DDL).unwrap();
         conn
     }
 
@@ -634,6 +643,7 @@ pub(crate) mod tests {
             parent: None,
             depends_on: Vec::new(),
             order: None,
+            tags: Vec::new(),
         }
     }
 

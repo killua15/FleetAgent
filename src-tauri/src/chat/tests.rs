@@ -8,7 +8,7 @@ fn config(mode: &str, channel: Option<&str>) -> ChatConfig {
 }
 
 fn msg() -> Message {
-    Message { title: "Approval <needed> & now".into(), body: "Dev TMS wants to run `rm -rf build`".into(), footer: "Hangar · Mac mini".into(), buttons: None }
+    Message { title: "Approval <needed> & now".into(), body: "Dev TMS wants to run `rm -rf build`".into(), footer: "Hangar · Mac mini".into(), buttons: None, topic: None }
 }
 
 const TG_TOKEN: &str = "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ";

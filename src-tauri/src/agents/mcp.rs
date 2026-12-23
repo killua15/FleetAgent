@@ -147,6 +147,7 @@ pub fn revoke_terminal<R: Runtime>(app: &AppHandle<R>, terminal_id: &str) {
             checked.remove(terminal_id);
         }
     }
+    super::channel::forget(terminal_id);
     let _ = with_conn(app, |c| {
         super::recall::forget_terminal(c, terminal_id);
         Ok(())
@@ -414,7 +415,7 @@ fn serve_connection<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) -> Re
     stream.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok();
     let request = read_request(&mut stream)?;
     let path = request.path.split('?').next().unwrap_or_default().to_string();
-    if !matches!(path.as_str(), "/mcp" | "/memory-notice" | "/ask" | "/asked" | "/turn-end") {
+    if !matches!(path.as_str(), "/mcp" | "/memory-notice" | "/ask" | "/asked" | "/turn-end" | "/channel/wait" | "/channel/reply" | "/channel/permission") {
         return respond(&mut stream, "404 Not Found", None);
     }
     if request.method != "POST" {
@@ -437,6 +438,15 @@ fn serve_connection<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) -> Re
                 stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(text.as_bytes())).map_err(|e| e.to_string())
             }
         };
+    }
+    // Spec 14: the terminal's channel (`super::channel`).
+    if path.starts_with("/channel/") {
+        let input: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        if path == "/channel/wait" {
+            stream.set_write_timeout(Some(std::time::Duration::from_secs(10))).ok();
+        }
+        let answer = super::channel::handle(app, &grant, &path, &input).unwrap_or(Value::Null);
+        return respond(&mut stream, "200 OK", Some(&answer));
     }
     // The hooks of spec 5 (`hooks`): the body is the hook's own input.
     if matches!(path.as_str(), "/ask" | "/asked" | "/turn-end") {
@@ -965,6 +975,9 @@ pub(crate) fn memory_notice<R: Runtime>(app: &AppHandle<R>, server: &HangarMcp, 
 
 /// `Stop`: what the agent said at the end of its turn, kept on its card.
 pub(crate) fn turn_ended<R: Runtime>(app: &AppHandle<R>, grant: &Grant, input: &Value) {
+    // A permission it asked through its channel was answered in the terminal.
+    super::channel::forget_permissions(&grant.terminal_id);
+    let _ = app.emit("agent-inbox-changed", ());
     let (Some(card_id), Some(text)) = (grant.card_id.as_deref(), input.get("last_assistant_message").and_then(Value::as_str)) else { return };
     if text.trim().is_empty() {
         return;

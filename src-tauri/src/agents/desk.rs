@@ -490,10 +490,10 @@ fn tell<R: Runtime>(app: &AppHandle<R>, grant: &Grant, project: &str, key: &str,
     let open = card.terminal_id.as_deref().and_then(|id| crate::terminals::terminal_by_id(app, id));
     match open {
         Some(info) => {
-            // One line: a newline would send what comes before it alone.
-            let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            crate::terminals::send_line_to_terminal(app, &info.id, &line)?;
-            Ok(format!("Told {}.", card.key))
+            // Through the card's channel when it listens (it wakes), typed in
+            // otherwise — whole, line breaks and all (spec 14).
+            let via = super::channel::deliver(app, &info.id, &super::autonomy::Party::user(), text)?;
+            Ok(format!("Told {}{}.", card.key, if via == super::channel::Via::Channel { " (its session woke up with it)" } else { "" }))
         }
         None => resume(app, grant, project, key, Some(text)),
     }

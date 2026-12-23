@@ -15,7 +15,12 @@ const sessions = new Map<string, string>();
 export function sendToBrainSession(projectId: string, text: string): boolean {
   const id = sessions.get(`${projectId}:amend`) ?? sessions.get(`${projectId}:define`);
   if (!id) return false;
-  invoke('write_terminal', { id, data: `${text.replace(/\s*\n\s*/g, ' ')}\n` }).catch((e) => toastError(String(e)));
+  // The text, then Enter on its own a moment later: in one chunk the CLI
+  // takes it as pasted text and leaves it unsent.
+  invoke('write_terminal', { id, data: text.replace(/\s*\n\s*/g, ' ') })
+    .then(() => new Promise((done) => window.setTimeout(done, 300)))
+    .then(() => invoke('write_terminal', { id, data: '\r' }))
+    .catch((e) => toastError(String(e)));
   return true;
 }
 

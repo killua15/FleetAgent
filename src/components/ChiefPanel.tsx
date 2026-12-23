@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "../lib/invoke";
-import { toastError } from "./ErrorOverlay";
+import { toastError, toastSuccess } from "./ErrorOverlay";
 import { Button } from "./ui/button";
 import { useNavigation } from "../nav/NavigationProvider";
 import type { Agent, ChiefProposal } from "../types/agent";
@@ -117,6 +117,19 @@ export function ChiefPanel({ chief, agents }: { chief: Agent; agents: Agent[] })
                   })()}
                   {p.reason ? <span className={styles.scope}> — {p.kind === "skip" ? `parece hecha o no es para un agente: ${p.reason}` : p.reason}</span> : null}
                 </span>
+                {p.kind === "assign" && (
+                  <button
+                    className={styles.remove}
+                    title="📌 Siempre así: crea una regla para que las tareas con esta etiqueta (o lista) vayan solas a este agente"
+                    onClick={() =>
+                      invoke<{ matchKind: string; matchValue: string }>("learn_agent_route", { proposalId: p.id })
+                        .then((r) => toastSuccess(`Regla creada: ${r.matchKind === "tag" ? "#" + r.matchValue : r.matchValue} → ${p.agentName}`))
+                        .catch((e) => toastError(String(e)))
+                    }
+                  >
+                    📌
+                  </button>
+                )}
               </li>
             ))}
           </ul>

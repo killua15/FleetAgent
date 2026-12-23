@@ -134,9 +134,38 @@ fn threads_are_recorded_closed_and_unlinking_closes_them() {
 #[test]
 fn a_telegram_approval_carries_its_buttons() {
     let cfg = config(Some("7"), "42");
-    let msg = Message { title: "Approve".into(), body: "b".into(), footer: "f".into(), buttons: Some(("y:th1".into(), "n:th1".into())) };
+    let msg = Message { title: "Approve".into(), body: "b".into(), footer: "f".into(), buttons: Some(("y:th1".into(), "n:th1".into())), topic: None };
     let req = super::super::request("telegram", &cfg, "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ", &msg).unwrap();
     assert_eq!(req.body["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "y:th1");
     assert_eq!(super::super::external_id("telegram", &json!({ "ok": true, "result": { "message_id": 100 } })).as_deref(), Some("100"));
     assert_eq!(super::super::external_id("slack", &json!({ "ok": true, "ts": "17.5" })).as_deref(), Some("17.5"));
+}
+
+/// Spec 14: an agent's topic. Loose text there goes to the topic's agent;
+/// in the general topic, to the chief; with topics off, nowhere.
+#[test]
+fn text_in_an_agent_s_topic_is_for_that_agent() {
+    let updates = json!({ "result": [
+        { "update_id": 5, "message": { "message_id": 900, "message_thread_id": 321, "is_topic_message": true, "reply_to_message": { "message_id": 321 }, "from": { "id": 7, "username": "ana" }, "chat": { "id": 42 }, "text": "prioriza CE-3.2" } },
+        { "update_id": 6, "message": { "message_id": 901, "from": { "id": 7 }, "chat": { "id": 42 }, "text": "¿cómo vamos?" } }
+    ] });
+    let (incoming, _) = telegram_updates(&updates);
+    assert_eq!(incoming[0], Incoming::TopicText { from: "7".into(), chat: "42".into(), text: "prioriza CE-3.2".into(), topic: 321 });
+    let mut cfg = config(Some("7"), "42");
+    assert_eq!(decide(&incoming[0], &cfg, &[]), None, "topics off");
+    assert_eq!(decide(&incoming[1], &cfg, &[]), None, "topics off: loose text is ignored as before");
+    cfg.extra.insert("topics".into(), json!(true));
+    assert_eq!(decide(&incoming[0], &cfg, &[]), Some(Action::Topic { topic: 321, text: "prioriza CE-3.2".into() }));
+    assert_eq!(decide(&incoming[1], &cfg, &[]), Some(Action::Topic { topic: 0, text: "¿cómo vamos?".into() }), "the general topic: the chief");
+    let stranger = Incoming::TopicText { from: "8".into(), chat: "42".into(), text: "hola".into(), topic: 321 };
+    assert_eq!(decide(&stranger, &cfg, &[]), None, "only the linked user");
+}
+
+#[test]
+fn a_message_for_a_topic_carries_its_thread() {
+    let cfg = config(Some("7"), "-100123");
+    let msg = Message { title: "Dev TMS".into(), body: "listo".into(), footer: "f".into(), buttons: None, topic: Some(321) };
+    let req = super::super::telegram::request(&cfg, "secret", &msg);
+    assert_eq!(req.body["message_thread_id"], 321);
+    assert_eq!(super::super::topics::create_request("-100123", "Dev TMS")["name"], "Dev TMS");
 }

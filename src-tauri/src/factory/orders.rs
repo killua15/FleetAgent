@@ -414,6 +414,7 @@ mod tests {
             parent: None,
             depends_on: Vec::new(),
             order: None,
+            tags: Vec::new(),
         };
         assert_eq!(sync_provider(&c, "p1", &[task("12", "Login")]).unwrap(), 1);
         assert_eq!(sync_provider(&c, "p1", &[task("12", "Login con email"), task("13", "Logout")]).unwrap(), 1);
