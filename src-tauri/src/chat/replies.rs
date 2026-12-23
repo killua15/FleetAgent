@@ -472,6 +472,24 @@ pub fn retry_topics(connection_id: &str) {
     }
 }
 
+/// An agent was saved or deleted in Hangar: Telegram's topics follow now,
+/// off the caller's thread.
+pub fn topics_now<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    use tauri::Manager;
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let Some(db) = app.try_state::<DbConnection>() else { return };
+        let all = match db.0.lock().map_err(|e| e.to_string()).and_then(|c| super::stored(&c)) {
+            Ok(all) => all,
+            Err(e) => return log::warn!("chat topics: couldn't read the connections — {e}"),
+        };
+        for s in all.into_iter().filter(|s| super::topics::on(&s.kind, &s.config)) {
+            let Ok(secret) = crate::credential_vault::get(&s.credential_ref) else { continue };
+            create_topics(&db, &s, &secret, true);
+        }
+    });
+}
+
 /// Spec 14: the agents' topics up front, not only when one first speaks —
 /// at most every [`TOPICS_EVERY`], or at once when `now` (a new link).
 pub fn create_topics(db: &DbConnection, s: &Stored, secret: &str, now: bool) {
@@ -489,7 +507,7 @@ pub fn create_topics(db: &DbConnection, s: &Stored, secret: &str, now: bool) {
     if !matches!(due, Ok(true)) {
         return;
     }
-    let outcome = super::topics::ensure_all(db, s, secret);
+    let outcome = super::topics::sync(db, s, secret);
     if let Ok(mut t) = TOPIC_TROUBLE.lock() {
         let map = t.get_or_insert_with(HashMap::new);
         match outcome {

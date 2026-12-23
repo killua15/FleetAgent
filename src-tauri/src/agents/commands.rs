@@ -15,18 +15,27 @@ pub fn list_agents(db: State<DbConnection>) -> Result<Vec<Agent>, String> {
 }
 
 #[tauri::command]
-pub fn save_agent(db: State<DbConnection>, input: AgentInput) -> Result<Agent, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
-    let saved = super::save(&conn, input)?;
+pub fn save_agent<R: Runtime>(app: AppHandle<R>, db: State<DbConnection>, input: AgentInput) -> Result<Agent, String> {
+    let saved = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        super::save(&conn, input)?
+    };
     // A new heartbeat interval counts from now (spec 7).
     super::heartbeat::nudge();
+    // Its chat topic, made or renamed now.
+    crate::chat::replies::topics_now(&app);
     Ok(saved)
 }
 
 #[tauri::command]
-pub fn delete_agent(db: State<DbConnection>, id: String) -> Result<(), String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
-    super::delete(&conn, &id)
+pub fn delete_agent<R: Runtime>(app: AppHandle<R>, db: State<DbConnection>, id: String) -> Result<(), String> {
+    {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        super::delete(&conn, &id)?;
+    }
+    // Its chat topic, closed.
+    crate::chat::replies::topics_now(&app);
+    Ok(())
 }
 
 /// What a directory is and which modes it allows — what the picker shows

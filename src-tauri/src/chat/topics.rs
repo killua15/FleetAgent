@@ -149,6 +149,94 @@ pub fn ensure_all(db: &crate::db::DbConnection, s: &Stored, secret: &str) -> Res
     Ok(made + todo.len())
 }
 
+/// The chief this PC's topic last introduced, kept under this id (thread 0):
+/// when it changes, the topic says who answers now.
+pub const CHIEF: &str = "@chief";
+
+/// What changed in Hangar since the topics were made: agents renamed
+/// (`(agent id, thread, new name)`) and agents deleted (`(agent id, thread,
+/// last name)`). This PC's own rows (`@…`) are left alone.
+#[allow(clippy::type_complexity)]
+pub fn plan(conn: &Connection, connection_id: &str) -> Result<(Vec<(String, i64, String)>, Vec<(String, i64, String)>), String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT t.agent_id, t.thread_id, t.name, a.name FROM chat_topics t LEFT JOIN agents a ON a.id = t.agent_id
+             WHERE t.connection_id = ?1 AND t.agent_id NOT LIKE '@%' ORDER BY t.thread_id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows: Vec<(String, i64, String, Option<String>)> = stmt.query_map(params![connection_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(|e| e.to_string())?.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+    let (mut renames, mut closes) = (Vec::new(), Vec::new());
+    for (agent, thread, was, now) in rows {
+        match now {
+            Some(now) if now != was => renames.push((agent, thread, now)),
+            Some(_) => {}
+            None => closes.push((agent, thread, was)),
+        }
+    }
+    Ok((renames, closes))
+}
+
+fn telegram(s: &Stored, secret: &str, method: &str, body: Value) -> Result<(), String> {
+    let req = super::http::Request { url: format!("{}/bot{secret}/{method}", super::telegram::API), headers: vec![], body };
+    super::http::post("Telegram", &req).map(|_| ())
+        .or_else(|e| if e.contains("TOPIC_NOT_MODIFIED") || e.contains("not modified") { Ok(()) } else { Err(e) })
+        .map_err(|e| { log::warn!("chat topics: {method} on {} — {e}", s.label); e })
+}
+
+/// Telegram as Hangar is: every topic made (`ensure_all`), renamed with its
+/// agent, closed when its agent is deleted, and a word in this PC's topic
+/// when the chief changes. Run when an agent is saved or deleted, and with
+/// the replies' tick.
+pub fn sync(db: &crate::db::DbConnection, s: &Stored, secret: &str) -> Result<(), String> {
+    if !on(&s.kind, &s.config) {
+        return Ok(());
+    }
+    // One at a time: a save and the tick at once would make a topic twice.
+    static SYNCING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_all(db, s, secret)?;
+    let chat = s.config.channel().ok_or("the connection has no chat id")?.to_string();
+    let ((renames, closes), chief, greeted, machine_topic) = {
+        let c = db.0.lock().map_err(|e| e.to_string())?;
+        let greeted: Option<String> = c.query_row("SELECT name FROM chat_topics WHERE connection_id = ?1 AND agent_id = ?2", params![s.id, CHIEF], |r| r.get(0)).optional().ok().flatten();
+        (plan(&c, &s.id)?, crate::agents::chief::chief(&c).ok().flatten().map(|a| a.name), greeted, machine_thread(&c, &s.id))
+    };
+    for (agent, thread, name) in renames {
+        if telegram(s, secret, "editForumTopic", json!({ "chat_id": chat, "message_thread_id": thread, "name": name.chars().take(128).collect::<String>() })).is_ok() {
+            if let Ok(c) = db.0.lock() {
+                remember(&c, &s.id, &agent, thread, &name)?;
+            }
+        }
+    }
+    for (agent, thread, name) in closes {
+        let _ = telegram(s, secret, "editForumTopic", json!({ "chat_id": chat, "message_thread_id": thread, "name": format!("{name} (eliminado)").chars().take(128).collect::<String>() }));
+        let _ = telegram(s, secret, "closeForumTopic", json!({ "chat_id": chat, "message_thread_id": thread }));
+        if let Ok(c) = db.0.lock() {
+            c.execute("DELETE FROM chat_topics WHERE connection_id = ?1 AND agent_id = ?2", params![s.id, agent]).map_err(|e| e.to_string())?;
+        }
+    }
+    // Who answers in this PC's topic: said when it changes (the welcome said
+    // it the first time).
+    let now = chief.clone().unwrap_or_default();
+    if let (Some(topic), true) = (machine_topic, greeted.as_deref() != Some(now.as_str())) {
+        if greeted.is_some() {
+            let machine = crate::bridge::session::machine_name(db);
+            let body = match &chief {
+                Some(name) => format!("Ahora te responde {name}, el jefe de este PC."),
+                None => "Este PC ya no tiene jefe: crea un agente de tipo «jefe» en Hangar › Agentes para hablar conmigo aquí.".to_string(),
+            };
+            let msg = super::Message { title: format!("Hangar · {machine}"), body, footer: super::dispatch::footer(&machine), buttons: None, topic: Some(topic) };
+            if let Err(e) = super::send(&s.kind, &s.config, secret, &msg) {
+                log::warn!("chat topics: couldn't say who answers now — {e}");
+            }
+        }
+        if let Ok(c) = db.0.lock() {
+            remember(&c, &s.id, CHIEF, 0, &now)?;
+        }
+    }
+    Ok(())
+}
+
 /// Telegram's refusal, in what the user has to change.
 pub fn explain(error: &str) -> String {
     let e = error.to_lowercase();
