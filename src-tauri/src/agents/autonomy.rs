@@ -40,6 +40,10 @@ impl Party {
     pub fn user() -> Party {
         Party { kind: "user".into(), id: String::new(), label: "you".into() }
     }
+    /// The user, writing from a chat (`super::channel::CHAT`).
+    pub fn user_chat(chat: &str) -> Party {
+        Party { kind: "user".into(), id: super::channel::CHAT.into(), label: chat.into() }
+    }
     pub fn hangar() -> Party {
         Party { kind: "hangar".into(), id: String::new(), label: "Hangar".into() }
     }
