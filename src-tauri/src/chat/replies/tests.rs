@@ -215,3 +215,17 @@ fn each_pc_answers_only_in_its_own_topics() {
     assert!(hello.contains("MASTER") && hello.contains("✅/❌") && hello.contains("General"));
     assert!(super::super::topics::welcome(None).contains("«jefe»"));
 }
+
+/// An agent's distinct answers each get through the debounce; the same one
+/// repeated doesn't.
+#[test]
+fn distinct_answers_are_distinct_keys() {
+    use super::super::dispatch::{first_in_a_while, short_hash};
+    let mut sent = std::collections::HashMap::new();
+    let now = std::time::Instant::now();
+    let key = |body: &str| format!("agents:talk:a1:{}", short_hash(&format!("MASTER\n{body}")));
+    assert!(first_in_a_while(&mut sent, "agent", &key("quota: 81%"), now));
+    assert!(first_in_a_while(&mut sent, "agent", &key("26 terminals open"), now), "another answer");
+    assert!(!first_in_a_while(&mut sent, "agent", &key("quota: 81%"), now), "the same one twice");
+    assert_eq!(short_hash("x"), short_hash("x"));
+}

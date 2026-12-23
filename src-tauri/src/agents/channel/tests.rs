@@ -155,3 +155,47 @@ fn a_chat_party_is_the_user_with_its_chat() {
     crate::chat::dispatch::chatting("agent-chat-test");
     assert!(crate::chat::dispatch::is_chatting("agent-chat-test") && !crate::chat::dispatch::is_chatting("someone-else"));
 }
+
+#[test]
+fn a_permission_hook_shows_what_is_asked_and_answers_in_claude_codes_shape() {
+    assert_eq!(permission_preview(&json!({ "command": "npm run migrate", "description": "x" })), "npm run migrate");
+    assert_eq!(permission_preview(&json!({ "file_path": "/repo/a.rs", "old_string": "a" })), "/repo/a.rs");
+    assert!(permission_preview(&json!({ "q": "y".repeat(900) })).chars().count() <= 600);
+    let allow = permission_decision(true);
+    assert_eq!(allow["hookSpecificOutput"]["hookEventName"], "PermissionRequest");
+    assert_eq!(allow["hookSpecificOutput"]["decision"]["behavior"], "allow");
+    let deny = permission_decision(false);
+    assert_eq!(deny["hookSpecificOutput"]["decision"]["behavior"], "deny");
+    assert!(deny["hookSpecificOutput"]["decision"]["message"].as_str().unwrap().contains("denied"));
+    let hooks = crate::agents::mcp::hooks(4242);
+    assert!(hooks["PermissionRequest"][0]["hooks"][0]["command"].as_str().unwrap().contains("/permission"));
+}
+
+/// The user's ✅ (from a chat or the inbox) is the only way it's allowed;
+/// unanswered, nothing is decided and the terminal shows its own dialog.
+#[test]
+fn a_permission_hook_waits_for_the_user_and_leaves_the_dialog_when_unanswered() {
+    use tauri::Manager;
+    let app = tauri::test::mock_app();
+    app.manage(crate::permission_bridge::PendingApprovals::new());
+    let grant = Grant { agent_id: "a1".into(), agent_name: "Dev TMS".into(), terminal_id: "t-hook-test".into(), ..Default::default() };
+    let input = json!({ "tool_name": "Bash", "tool_input": { "command": "ls" } });
+
+    assert!(permission_hook(app.handle(), &grant, &input, Duration::from_millis(50)).is_none(), "nobody answered");
+    assert!(pending_permissions().iter().all(|p| p.terminal_id != "t-hook-test"), "taken out of the inbox");
+
+    let (handle, g, i) = (app.handle().clone(), grant.clone(), input.clone());
+    let worker = std::thread::spawn(move || permission_hook(&handle, &g, &i, Duration::from_secs(5)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let key = loop {
+        if let Some(p) = pending_permissions().into_iter().find(|p| p.terminal_id == "t-hook-test") {
+            break p.key;
+        }
+        assert!(Instant::now() < deadline, "it reached the inbox");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(pending_permissions().iter().any(|p| p.key == key && p.tool_name == "Bash" && p.preview == "ls"));
+    crate::permission_bridge::respond_to_permission_request_impl(app.handle(), &key, true).unwrap();
+    let out = worker.join().unwrap().expect("answered");
+    assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "allow");
+}

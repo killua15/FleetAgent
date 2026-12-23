@@ -415,7 +415,7 @@ fn serve_connection<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) -> Re
     stream.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok();
     let request = read_request(&mut stream)?;
     let path = request.path.split('?').next().unwrap_or_default().to_string();
-    if !matches!(path.as_str(), "/mcp" | "/memory-notice" | "/ask" | "/asked" | "/turn-end" | "/channel/wait" | "/channel/reply" | "/channel/permission") {
+    if !matches!(path.as_str(), "/mcp" | "/memory-notice" | "/ask" | "/asked" | "/turn-end" | "/permission" | "/channel/wait" | "/channel/reply" | "/channel/permission") {
         return respond(&mut stream, "404 Not Found", None);
     }
     if request.method != "POST" {
@@ -449,9 +449,14 @@ fn serve_connection<R: Runtime>(app: &AppHandle<R>, mut stream: TcpStream) -> Re
         return respond(&mut stream, "200 OK", Some(&answer));
     }
     // The hooks of spec 5 (`hooks`): the body is the hook's own input.
-    if matches!(path.as_str(), "/ask" | "/asked" | "/turn-end") {
+    if matches!(path.as_str(), "/ask" | "/asked" | "/turn-end" | "/permission") {
         let input: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
         return match path.as_str() {
+            // Waits for the user's ✅/❌ (up to `channel::PERMISSION_WAIT`).
+            "/permission" => match super::channel::permission_hook(app, &grant, &input, super::channel::PERMISSION_WAIT) {
+                Some(output) => respond(&mut stream, "200 OK", Some(&output)),
+                None => respond(&mut stream, "200 OK", None),
+            },
             // Waits for the user's answer (up to `questions::WAIT`).
             "/ask" => match super::questions::ask(app, &grant, &input) {
                 Some(output) => respond(&mut stream, "200 OK", Some(&output)),
@@ -1019,11 +1024,14 @@ pub fn hooks(port: u16) -> Value {
     let post = |path: &str, secs: u64| format!("curl -sf -m {secs} -X POST {auth} -H \"Content-Type: application/json\" --data-binary @- http://127.0.0.1:{port}{path} || true");
     let notice = format!("curl -sf -m 4 -X POST {auth} http://127.0.0.1:{port}/memory-notice || true");
     let wait = super::questions::HOOK_TIMEOUT_SECS;
+    let perm = super::channel::PERMISSION_WAIT.as_secs();
     json!({
         "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": notice, "timeout": 10 }] }],
         "PreToolUse": [{ "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": post("/ask", wait), "timeout": wait + 10 }] }],
         "PostToolUse": [{ "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": post("/asked", 4), "timeout": 10 }] }],
         "Stop": [{ "hooks": [{ "type": "command", "command": post("/turn-end", 4), "timeout": 10 }] }],
+        // Spec 14: permissions to the chats and the inbox when the channel can't.
+        "PermissionRequest": [{ "hooks": [{ "type": "command", "command": post("/permission", perm + 10), "timeout": perm + 20 }] }],
     })
 }
 

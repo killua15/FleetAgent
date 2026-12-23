@@ -74,7 +74,10 @@ pub fn announce_to<R: Runtime>(app: &AppHandle<R>, category: &str, title: &str, 
         if notify.chat == "never" {
             return;
         }
-        if !crate::agents::autonomy::chat_now(&notify, crate::agents::autonomy::idle_seconds()) {
+        // A permission waits for the user with the terminal's dialog held
+        // back (`channel::permission_hook`): it goes at once.
+        let approval = matches!(reply, Some(super::replies::ReplyRef::Approval(_)));
+        if !approval && !crate::agents::autonomy::chat_now(&notify, crate::agents::autonomy::idle_seconds()) {
             delay = Some(Duration::from_secs(notify.away_minutes.max(0) as u64 * 60));
         }
     }
@@ -141,7 +144,12 @@ pub fn announce_notification<R: Runtime>(app: &AppHandle<R>, kind: &str, title: 
     // Each approval is its own: never held back behind another of the session.
     let key = match &reply {
         Some(super::replies::ReplyRef::Approval(id)) => Some(format!("approval:{id}")),
-        _ => target.map(|t| format!("{}:{}", t.kind, t.id.clone().unwrap_or_default())),
+        // An agent's messages are each their own: only the same one twice
+        // waits out the debounce.
+        _ => target.map(|t| {
+            let id = t.id.clone().unwrap_or_default();
+            if id.starts_with("talk:") { format!("{}:{id}:{}", t.kind, short_hash(&format!("{title}\n{body}"))) } else { format!("{}:{id}", t.kind) }
+        }),
     };
     // Spec 14: an agent's notice goes to its topic, by «¿Dónde te aviso?» —
     // unless the user is talking to it from a chat right now: then at once.
@@ -154,6 +162,16 @@ pub fn announce_notification<R: Runtime>(app: &AppHandle<R>, kind: &str, title: 
         crate::agents::get(&conn, &id).ok().filter(|a| !a.is_chief()).map(|a| (a.id, a.name))
     });
     announce_to(app, category, title, body, key.as_deref(), reply, agent, presence);
+}
+
+/// A short, stable fingerprint of a text (FNV-1a).
+pub fn short_hash(text: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in text.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
 }
 
 /// How long after the user wrote to an agent from a chat its answers still
