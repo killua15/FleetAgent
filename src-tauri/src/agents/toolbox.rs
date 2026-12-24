@@ -394,7 +394,7 @@ fn repo_dir(p: &Proj) -> Result<&Path, String> {
     }
 }
 
-fn strip_ansi(text: &str) -> String {
+pub(crate) fn strip_ansi(text: &str) -> String {
     let re = regex::Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[@-_]").expect("valid regex");
     re.replace_all(text, "").replace('\r', "")
 }
