@@ -281,9 +281,10 @@ fn open_question<R: Runtime>(app: &AppHandle<R>, grant: &Grant, id: &str, tool_i
         }
     }
     let key = grant.card_id.as_deref().and_then(|cid| with_conn(app, |c| cards::get(c, cid)).ok()).map(|c| c.key);
+    let who = super::channel::who(app, grant);
     let title = match &key {
-        Some(key) => format!("{} asks · {key}", grant.agent_name),
-        None => format!("{} asks", grant.agent_name),
+        Some(key) => format!("❓ {who} pregunta · {key}"),
+        None => format!("❓ {who} pregunta"),
     };
     crate::notifications::record(app, crate::notifications::kind::QUESTION, |s| s.notify_session_waiting, &title, &describe(&questions), crate::notifications::Target::new("question", id.clone()));
     // The whole question, for the phone (spec 10): answered there at once,

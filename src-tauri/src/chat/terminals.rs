@@ -77,35 +77,51 @@ fn dot(state: TerminalState) -> &'static str {
 /// A button: its text and its callback data.
 pub type Button = (String, String);
 
+/// Where a terminal works, as the user knows it: the Hangar project whose
+/// folder holds `cwd` (the deepest, for nested ones), or «📂 <folder>» when
+/// it's in none. Every place that names a terminal in Telegram uses this.
+pub fn place(projects: &[(String, String)], cwd: &str) -> String {
+    let cwd = if cwd.len() > 1 { cwd.trim_end_matches('/') } else { cwd };
+    let under = |path: &str| {
+        let path = path.trim_end_matches('/');
+        !path.is_empty() && (cwd == path || cwd.starts_with(&format!("{path}/")))
+    };
+    match projects.iter().filter(|(_, path)| under(path)).max_by_key(|(_, path)| path.trim_end_matches('/').len()) {
+        Some((name, _)) => name.clone(),
+        None => {
+            let folder = cwd.rsplit('/').next().filter(|f| !f.is_empty()).unwrap_or("/");
+            format!("📂 {folder}")
+        }
+    }
+}
+
+/// A terminal's button: its state and its project first, then its name —
+/// the name is what gets cut when it doesn't fit, never the project.
+pub fn button_label(state: TerminalState, place: &str, name: &str) -> String {
+    const MAX: usize = 60;
+    let head = format!("{} {} › ", dot(state), place);
+    let room = MAX.saturating_sub(head.chars().count()).max(8);
+    let name: String = if name.chars().count() > room { format!("{}…", name.chars().take(room - 1).collect::<String>()) } else { name.to_string() };
+    format!("{head}{name}")
+}
+
 /// The board: grouped by project like the sidebar (a cwd under the project's
-/// path), «Otras» for the rest, who needs the user first. Its HTML text and
-/// its buttons, one row per terminal and 🔄 last.
+/// path), by folder for the rest, who needs the user first. Its HTML text
+/// and its buttons, one row per terminal and 🔄 last.
 pub fn board(machine: &str, rows: &[Row], projects: &[(String, String)]) -> (String, Vec<Vec<Button>>) {
-    let under = |cwd: &str, path: &str| !path.is_empty() && (cwd == path || cwd.starts_with(&format!("{}/", path.trim_end_matches('/'))));
+    // Projects in the user's order, then the loose folders by name.
     let mut groups: Vec<(String, Vec<&Row>)> = Vec::new();
-    let mut placed = std::collections::HashSet::new();
-    // The deepest project wins a nested path.
-    let mut by_depth: Vec<&(String, String)> = projects.iter().collect();
-    by_depth.sort_by_key(|(_, path)| std::cmp::Reverse(path.len()));
-    let mut owner: HashMap<&str, &str> = HashMap::new();
     for r in rows {
-        if let Some((name, _)) = by_depth.iter().find(|(_, path)| under(&r.cwd, path)) {
-            owner.insert(r.id.as_str(), name.as_str());
+        let at = place(projects, &r.cwd);
+        match groups.iter_mut().find(|(g, _)| *g == at) {
+            Some((_, list)) => list.push(r),
+            None => groups.push((at, vec![r])),
         }
     }
-    for (name, _) in projects {
-        let mut mine: Vec<&Row> = rows.iter().filter(|r| owner.get(r.id.as_str()) == Some(&name.as_str())).collect();
-        if mine.is_empty() || groups.iter().any(|(n, _)| n == name) {
-            continue;
-        }
-        mine.sort_by_key(|r| (rank(r.state), r.name.to_lowercase()));
-        placed.extend(mine.iter().map(|r| r.id.clone()));
-        groups.push((name.clone(), mine));
-    }
-    let mut loose: Vec<&Row> = rows.iter().filter(|r| !placed.contains(&r.id)).collect();
-    loose.sort_by_key(|r| (rank(r.state), r.name.to_lowercase()));
-    if !loose.is_empty() {
-        groups.push(("Otras".into(), loose));
+    let order = |g: &str| projects.iter().position(|(name, _)| name == g).unwrap_or(usize::MAX);
+    groups.sort_by(|(a, _), (b, _)| order(a).cmp(&order(b)).then_with(|| a.to_lowercase().cmp(&b.to_lowercase())));
+    for (_, list) in &mut groups {
+        list.sort_by_key(|r| (rank(r.state), r.name.to_lowercase()));
     }
     let waiting = rows.iter().filter(|r| r.state == TerminalState::Waiting).count();
     let mut text = format!("<b>{}</b>\n", super::telegram::escape(&title(machine)));
@@ -115,19 +131,19 @@ pub fn board(machine: &str, rows: &[Row], projects: &[(String, String)]) -> (Str
         (n, w) => format!("{n} abiertas · {w} te esperan."),
     });
     let mut buttons: Vec<Vec<Button>> = Vec::new();
-    for (project, rows) in &groups {
-        text.push_str(&format!("\n\n<b>📁 {}</b>", super::telegram::escape(project)));
+    'all: for (at, rows) in &groups {
+        let head = if at.starts_with("📂") { at.clone() } else { format!("📁 {at}") };
+        text.push_str(&format!("\n\n<b>{}</b>", super::telegram::escape(&head)));
         for r in rows {
             let line = format!("\n{} {}", dot(r.state), super::telegram::escape(&r.name));
             if text.len() + line.len() > 3800 {
                 text.push_str("\n…");
-                break;
+                break 'all;
             }
             text.push_str(&line);
             // Telegram allows 100 buttons; the board keeps to 90 terminals.
             if buttons.len() < 90 {
-                let label: String = format!("{} {} · {}", dot(r.state), r.name, project).chars().take(60).collect();
-                buttons.push(vec![(label, format!("{PICK}{}", r.id))]);
+                buttons.push(vec![(button_label(r.state, at, &r.name), format!("{PICK}{}", r.id))]);
             }
         }
     }
@@ -183,7 +199,7 @@ pub fn unquote(text: &str) -> &str {
 }
 
 /// The view of one terminal: its name, project and last lines.
-pub fn view_text(name: &str, project: Option<&str>, tail: &str) -> String {
+pub fn view_text(name: &str, place: &str, tail: &str) -> String {
     let clean = crate::agents::toolbox::strip_ansi(tail);
     let lines: Vec<&str> = clean.lines().filter(|l| !l.trim().is_empty()).collect();
     let mut last = lines[lines.len().saturating_sub(VIEW_LINES)..].join("\n");
@@ -191,10 +207,7 @@ pub fn view_text(name: &str, project: Option<&str>, tail: &str) -> String {
         let skip = last.chars().count() - VIEW_CHARS;
         last = format!("…{}", last.chars().skip(skip).collect::<String>());
     }
-    let head = match project {
-        Some(p) => format!("<b>🖥 {}</b> · {}", super::telegram::escape(name), super::telegram::escape(p)),
-        None => format!("<b>🖥 {}</b>", super::telegram::escape(name)),
-    };
+    let head = format!("<b>🖥 {}</b> · {}", super::telegram::escape(name), super::telegram::escape(place));
     let body = if last.trim().is_empty() { "(sin salida aún)".to_string() } else { super::telegram::escape(&last) };
     format!("{head}\n<pre>{body}</pre>\n<i>Lo que escribas aquí va a esta terminal.</i>")
 }
@@ -275,7 +288,7 @@ fn rows<R: tauri::Runtime>(app: &AppHandle<R>) -> (Vec<Row>, Vec<TerminalInfo>) 
     (rows, infos)
 }
 
-fn projects(db: &DbConnection) -> Vec<(String, String)> {
+pub(crate) fn projects(db: &DbConnection) -> Vec<(String, String)> {
     let Ok(c) = db.0.lock() else { return Vec::new() };
     c.prepare("SELECT name, path FROM projects ORDER BY created_at ASC")
         .and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>())
@@ -362,9 +375,9 @@ pub fn show<R: tauri::Runtime>(app: &AppHandle<R>, db: &DbConnection, s: &Stored
         refresh(app, db, s, secret, true);
         return;
     };
-    let project = projects(db).into_iter().filter(|(_, p)| !p.is_empty() && (row.cwd == *p || row.cwd.starts_with(&format!("{}/", p.trim_end_matches('/'))))).max_by_key(|(_, p)| p.len()).map(|(n, _)| n);
+    let at = place(&projects(db), &row.cwd);
     let tail = crate::terminals::get_terminal_tail(app.clone(), terminal.to_string()).unwrap_or_default();
-    let text = view_text(&row.name, project.as_deref(), &tail);
+    let text = view_text(&row.name, &at, &tail);
     let mut b = db.0.lock().ok().map(|c| load(&c, &s.id)).unwrap_or_default();
     // Another terminal: its view replaces the old one, posted anew at the
     // bottom; there's only ever one view.
@@ -521,11 +534,25 @@ mod tests {
         assert!(text[tms..].find("🟠 dev &lt;tms&gt;").unwrap() < text[tms..].find("⚪ build").unwrap(), "waiting first, escaped: {text}");
         assert!(text.contains("📁 api</b>\n🟢 server"), "the deepest project wins: {text}");
         assert!(!text.contains("📁 fleet"), "a project with nothing open isn't listed");
-        assert!(text.contains("📁 Otras</b>\n⚫ zsh"));
+        assert!(text.contains("<b>📂 tmp</b>\n⚫ zsh"), "outside every project: its folder");
+        assert!(text.find("📁 tms").unwrap() < text.find("📁 api").unwrap() && text.find("📁 api").unwrap() < text.find("📂 tmp").unwrap(), "projects in the user's order, folders last");
         assert_eq!(buttons.len(), 5);
-        assert_eq!(buttons[0][0].1, "term:b");
+        assert_eq!(buttons[0][0], ("🟠 tms › dev <tms>".to_string(), "term:b".to_string()), "the project comes first");
+        assert_eq!(buttons[3][0].0, "⚫ 📂 tmp › zsh");
         assert_eq!(buttons.last().unwrap()[0].1, REFRESH);
         assert!(buttons.iter().flatten().all(|(_, data)| data.len() <= 64));
+    }
+
+    #[test]
+    fn a_terminal_always_says_where_it_works() {
+        let projects = vec![("tms".to_string(), "/w/tms/".to_string()), ("api".to_string(), "/w/tms/api".to_string())];
+        assert_eq!(place(&projects, "/w/tms"), "tms");
+        assert_eq!(place(&projects, "/w/tms/api/src"), "api", "the deepest project");
+        assert_eq!(place(&projects, "/w/tmsx"), "📂 tmsx", "a sibling folder isn't inside");
+        assert_eq!(place(&projects, "/Users/me/Downloads/"), "📂 Downloads");
+        assert_eq!(place(&[], "/"), "📂 /");
+        let long = button_label(TerminalState::Working, "tms-server", "a terminal with a very very very long name indeed");
+        assert!(long.starts_with("🟢 tms-server › a terminal") && long.ends_with('…') && long.chars().count() <= 60, "{long}");
     }
 
     #[test]
@@ -555,10 +582,10 @@ mod tests {
     #[test]
     fn the_view_shows_the_last_lines_and_types_only_what_was_written() {
         let tail = (1..=40).map(|i| format!("\x1b[32mline {i}\x1b[0m <x>")).collect::<Vec<_>>().join("\r\n");
-        let v = view_text("dev", Some("tms"), &tail);
+        let v = view_text("dev", "tms", &tail);
         assert!(v.starts_with("<b>🖥 dev</b> · tms\n<pre>line 16 &lt;x&gt;"), "{v}");
         assert!(v.contains("line 40") && !v.contains("line 15 ") && !v.contains('\x1b'));
-        assert!(view_text("dev", None, "").contains("(sin salida aún)"));
+        assert!(view_text("zsh", "📂 Downloads", "").starts_with("<b>🖥 zsh</b> · 📂 Downloads\n<pre>(sin salida aún)"));
         assert_eq!(unquote("(respondiendo a «$ ls») git status"), "git status");
         assert_eq!(unquote("git status"), "git status");
     }

@@ -409,7 +409,7 @@ fn register_permission<R: Runtime>(app: &AppHandle<R>, grant: &Grant, key: &str,
         m.insert(key.to_string(), pending.clone());
     }
     let _ = app.emit("agent-inbox-changed", ());
-    let (title, detail) = permission_text(&grant.agent_name, &pending.tool_name, &pending.preview);
+    let (title, detail) = permission_text(&who(app, grant), &pending.tool_name, &pending.preview);
     crate::notifications::record_with_reply(
         app,
         crate::notifications::kind::APPROVAL,
@@ -483,6 +483,18 @@ pub fn permission_preview(tool_input: &Value) -> String {
 /// A permission as the user reads it: what the agent wants to do, in plain
 /// words, and the thing it touches — never the tool's internal name alone
 /// or its description for the model.
+/// Who is asking, and where: «Dev TMS · tms-server» — the project of its
+/// grant, or where its terminal works (`chat::terminals::place`). Every
+/// notice an agent sends the user names its project.
+pub fn who<R: Runtime>(app: &AppHandle<R>, grant: &Grant) -> String {
+    let project = grant.project_id.as_deref().and_then(|id| with_conn(app, |c| c.query_row("SELECT name FROM projects WHERE id = ?1", rusqlite::params![id], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())).ok());
+    let at = project.unwrap_or_else(|| {
+        let projects = app.try_state::<crate::db::DbConnection>().map(|db| crate::chat::terminals::projects(&db)).unwrap_or_default();
+        crate::chat::terminals::place(&projects, &grant.cwd.to_string_lossy())
+    });
+    format!("{} · {at}", grant.agent_name)
+}
+
 pub fn permission_text(agent: &str, tool: &str, preview: &str) -> (String, String) {
     let input: Option<Value> = serde_json::from_str(preview).ok().filter(Value::is_object);
     let arg = |k: &str| input.as_ref().and_then(|v| v.get(k)).and_then(Value::as_str).map(str::to_string);
@@ -611,7 +623,7 @@ pub fn tell_user<R: Runtime>(app: &AppHandle<R>, grant: &Grant, text: &str) -> R
         app,
         crate::notifications::kind::AGENT,
         |_| true,
-        &grant.agent_name,
+        &who(app, grant),
         text,
         crate::notifications::Target::new("agents", format!("talk:{}", grant.agent_id)),
         Some(crate::chat::replies::ReplyRef::Terminal(grant.terminal_id.clone())),
