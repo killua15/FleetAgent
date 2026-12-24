@@ -2198,6 +2198,8 @@ pub fn close_terminal<R: Runtime>(app: AppHandle<R>, id: String) -> Result<(), S
     crate::agents::remote::terminal_closed(&app, &id);
     crate::agents::desk::terminal_closed(&app, &id);
     crate::agents::chief::terminal_closed(&app, &id);
+    // Off Telegram's terminals topic too (one way: Telegram never closes one).
+    crate::chat::terminals::terminal_closed(&app, &id);
     if let Ok(root) = crate::app_data::root(&app) {
         crate::auto_continue::forget_terminal(&root, &id);
         let _ = std::fs::remove_file(crate::auto_continue::terminals_dir(&root).join(format!("{id}.mcp.json")));

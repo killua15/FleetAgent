@@ -4,6 +4,11 @@
 //! with a few keys; what the linked user writes in the topic is typed into
 //! the terminal picked, as if at the keyboard.
 //!
+//! One way only: closing a terminal in Hangar takes it off Telegram (the
+//! board, and its view), but nothing deleted in Telegram — the topic, the
+//! board, a view — ever closes or deletes anything in Hangar; Hangar just
+//! makes it again.
+//!
 //! Telegram has no topics inside topics, so one topic holds them all.
 //! Only the linked user, in the connection's own chat, gets here
 //! (`replies::decide`).
@@ -349,9 +354,14 @@ pub fn show<R: tauri::Runtime>(app: &AppHandle<R>, db: &DbConnection, s: &Stored
     let tail = crate::terminals::get_terminal_tail(app.clone(), terminal.to_string()).unwrap_or_default();
     let text = view_text(&row.name, project.as_deref(), &tail);
     let mut b = db.0.lock().ok().map(|c| load(&c, &s.id)).unwrap_or_default();
-    // Another terminal: a new view under the board, so the old one stays
-    // as it was.
-    let existing = if b.selected == terminal { b.view_message_id } else { 0 };
+    // Another terminal: its view replaces the old one, posted anew at the
+    // bottom; there's only ever one view.
+    let existing = if b.selected == terminal {
+        b.view_message_id
+    } else {
+        drop_message(s, secret, b.view_message_id);
+        0
+    };
     match put(s, secret, topic, existing, &text, &keys(terminal)) {
         Ok(id) => {
             b.selected = terminal.to_string();
@@ -362,6 +372,44 @@ pub fn show<R: tauri::Runtime>(app: &AppHandle<R>, db: &DbConnection, s: &Stored
         }
         Err(e) => log::warn!("chat terminals: couldn't show {} — {e}", row.name),
     }
+}
+
+fn drop_message(s: &Stored, secret: &str, message: i64) {
+    if message <= 0 {
+        return;
+    }
+    let Some(chat) = s.config.channel() else { return };
+    // A bot can't always delete (too old): then it says so in place.
+    if call(secret, "deleteMessage", json!({ "chat_id": chat, "message_id": message })).is_err() {
+        let _ = call(secret, "editMessageText", json!({ "chat_id": chat, "message_id": message, "text": "⚫ Terminal cerrada en Hangar." }));
+    }
+}
+
+/// A terminal closed in Hangar: off the board now, and its view deleted.
+/// (The other way never happens: nothing done in Telegram closes a terminal.)
+pub fn terminal_closed<R: tauri::Runtime>(app: &AppHandle<R>, id: &str) {
+    use tauri::Manager;
+    let (app, id) = (app.clone(), id.to_string());
+    std::thread::spawn(move || {
+        let Some(db) = app.try_state::<DbConnection>() else { return };
+        let all = db.0.lock().ok().and_then(|c| super::stored(&c).ok()).unwrap_or_default();
+        for s in all.into_iter().filter(|s| s.enabled && super::topics::on(&s.kind, &s.config)) {
+            let Ok(secret) = crate::credential_vault::get(&s.credential_ref) else { continue };
+            let mut b = db.0.lock().ok().map(|c| load(&c, &s.id)).unwrap_or_default();
+            if b.message_id == 0 {
+                continue;
+            }
+            if b.selected == id {
+                drop_message(&s, &secret, b.view_message_id);
+                b.selected.clear();
+                b.view_message_id = 0;
+                if let Ok(c) = db.0.lock() {
+                    let _ = store(&c, &s.id, &b);
+                }
+            }
+            refresh(&app, &db, &s, &secret, true);
+        }
+    });
 }
 
 fn show_later(app: &AppHandle, s: &Stored, secret: &str, terminal: String) {
