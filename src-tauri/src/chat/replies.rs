@@ -403,7 +403,7 @@ pub fn send_waiting(conn_db: &DbConnection, s: &Stored, secret: &str, mut msg: M
         msg.buttons = Some((format!("y:{thread}"), format!("n:{thread}")));
     }
     let title = msg.title.clone();
-    let external = super::post(&s.kind, &s.config, secret, &msg)?.ok_or("the service gave the message no id")?;
+    let external = super::topics::post_in_topic(conn_db, s, secret, &msg)?.ok_or("the service gave the message no id")?;
     let conn = conn_db.0.lock().map_err(|e| e.to_string())?;
     record(&conn, &thread, &s.id, &external, reply.kind(), reply.id(), &title)?;
     drop(conn);
@@ -462,6 +462,8 @@ static TROUBLE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 static TOPIC_TROUBLE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 /// When each connection last tried to create the missing topics.
 static TOPICS_TRIED: Mutex<Option<HashMap<String, std::time::Instant>>> = Mutex::new(None);
+/// The connections whose topics were checked against Telegram in this run.
+static TOPICS_VERIFIED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
 /// How often a connection retries the agents' missing topics.
 const TOPICS_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
@@ -494,7 +496,14 @@ pub fn topics_now<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         };
         for s in all.into_iter().filter(|s| super::topics::on(&s.kind, &s.config)) {
             let Ok(secret) = crate::credential_vault::get(&s.credential_ref) else { continue };
+            // A topic deleted in the group is made again with the rest.
+            super::topics::verify(&db, &s, &secret);
             create_topics(&db, &s, &secret, true);
+            // The user just saved an agent: if its topic couldn't be made,
+            // say why where they are.
+            if let Some(why) = TOPIC_TROUBLE.lock().ok().and_then(|t| t.as_ref()?.get(&s.id).cloned()) {
+                crate::notifications::record(&app, crate::notifications::kind::AGENT, |_| true, "No se pudo crear el tema en Telegram", &why, crate::notifications::Target::new("agents", "autonomy"));
+            }
         }
     });
 }
@@ -565,7 +574,12 @@ pub fn tick(app: &AppHandle) {
         }
         let Ok(secret) = crate::credential_vault::get(&s.credential_ref) else { continue };
         if topics {
-            create_topics(&db, &s, &secret, false);
+            // Once per run: topics deleted in the group while Hangar was off.
+            let first = TOPICS_VERIFIED.lock().map(|mut v| v.get_or_insert_with(std::collections::HashSet::new).insert(s.id.clone())).unwrap_or(false);
+            if first {
+                super::topics::verify(&db, &s, &secret);
+            }
+            create_topics(&db, &s, &secret, first);
         }
         // What the chief proposed before this run, with its ✅/❌ (once).
         if !PROPOSALS_TOLD.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -818,7 +832,7 @@ fn act(app: &AppHandle, db: &DbConnection, s: &Stored, secret: &str, threads: &[
                         buttons: None,
                         topic: (topic != 0).then_some(topic),
                     };
-                    let _ = super::send(&s.kind, &s.config, secret, &msg);
+                    let _ = super::topics::post_in_topic(db, s, secret, &msg);
                 }
                 _ => log::info!("chat topics: a message in a topic that isn't this PC's was left"),
             }
