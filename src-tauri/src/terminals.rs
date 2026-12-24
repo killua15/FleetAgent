@@ -1889,6 +1889,8 @@ fn open_terminal_with<R: Runtime>(
     // Mirror the terminal to disk so it can be reopened next launch. Only a
     // registered terminal is persisted, so this can't outlive the shell.
     persist_terminal(&app, &info);
+    // Telegram's terminals topic lists it (in the background).
+    crate::chat::terminals::changed(&app);
     // A card's terminal: the card holds it (and its conversation) from now on.
     // A card from another machine is held there (spec 11).
     if let Some(card) = info.agent.as_ref().filter(|a| !a.remote).and_then(|a| a.card.as_ref()) {
@@ -2646,6 +2648,8 @@ pub fn rename_terminal<R: Runtime>(app: AppHandle<R>, id: String, name: String) 
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     conn.execute("UPDATE open_terminals SET display_name = ?2 WHERE id = ?1", rusqlite::params![id, display_name])
         .map_err(|e| e.to_string())?;
+    drop(conn);
+    crate::chat::terminals::changed(&app);
     Ok(())
 }
 

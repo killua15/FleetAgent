@@ -304,11 +304,23 @@ pub fn refresh<R: tauri::Runtime>(app: &AppHandle<R>, db: &DbConnection, s: &Sto
         return;
     }
     let Some(topic) = topic_of(db, s) else { return };
+    // One at a time: the tick and a change at once would post two boards.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let machine = crate::bridge::session::machine_name(db);
     let (rows, _) = rows(app);
     let (text, buttons) = board(&machine, &rows, &projects(db));
     let hash = format!("{:x}", board_hash(&text, &buttons));
     let mut b = db.0.lock().ok().map(|c| load(&c, &s.id)).unwrap_or_default();
+    // Its terminal was closed (maybe while Hangar was off): the view goes.
+    if !b.selected.is_empty() && !rows.iter().any(|r| r.id == b.selected) {
+        drop_message(s, secret, b.view_message_id);
+        b.selected.clear();
+        b.view_message_id = 0;
+        if let Ok(c) = db.0.lock() {
+            let _ = store(&c, &s.id, &b);
+        }
+    }
     if b.message_id > 0 && b.hash == hash && !force {
         return;
     }
@@ -383,6 +395,32 @@ fn drop_message(s: &Stored, secret: &str, message: i64) {
     if call(secret, "deleteMessage", json!({ "chat_id": chat, "message_id": message })).is_err() {
         let _ = call(secret, "editMessageText", json!({ "chat_id": chat, "message_id": message, "text": "⚫ Terminal cerrada en Hangar." }));
     }
+}
+
+/// Set while a background sync is waiting to run (`changed`).
+static PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How long a burst of changes (a launch restoring every terminal) waits
+/// before the one sync it adds up to.
+const SETTLE: Duration = Duration::from_millis(1500);
+
+/// A terminal opened or renamed in Hangar: Telegram follows, off the
+/// caller's thread. A burst of them is one sync.
+pub fn changed<R: tauri::Runtime>(app: &AppHandle<R>) {
+    use tauri::Manager;
+    if PENDING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(SETTLE);
+        PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        let Some(db) = app.try_state::<DbConnection>() else { return };
+        let all = db.0.lock().ok().and_then(|c| super::stored(&c).ok()).unwrap_or_default();
+        for s in all.into_iter().filter(|s| s.enabled && super::topics::on(&s.kind, &s.config) && super::replies::linked_user(&s.config).is_some()) {
+            let Ok(secret) = crate::credential_vault::get(&s.credential_ref) else { continue };
+            refresh(&app, &db, &s, &secret, true);
+        }
+    });
 }
 
 /// A terminal closed in Hangar: off the board now, and its view deleted.

@@ -585,7 +585,9 @@ pub fn tick(app: &AppHandle) {
                 super::topics::verify(&db, &s, &secret);
             }
             create_topics(&db, &s, &secret, first);
-            super::terminals::refresh(app, &db, &s, &secret, false);
+            // On launch everything is put right at once: the agents' topics
+            // above, and the terminals as Hangar has them now.
+            super::terminals::refresh(app, &db, &s, &secret, first);
         }
         // What the chief proposed before this run, with its ✅/❌ (once).
         if !PROPOSALS_TOLD.swap(true, std::sync::atomic::Ordering::SeqCst) {
