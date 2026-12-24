@@ -191,6 +191,8 @@ pub enum Action {
     Answer { thread: String, to: ReplyRef, text: String },
     /// Spec 14: to the agent of a topic; topic 0 is the general one (the chief).
     Topic { topic: i64, text: String },
+    /// A button of this PC's terminals topic (`chat::terminals`).
+    Terminals { data: String },
 }
 
 /// Turns what came in into what to do. Only the linked user counts (or, to
@@ -236,6 +238,9 @@ pub fn decide(incoming: &Incoming, config: &ChatConfig, threads: &[Thread]) -> O
         Incoming::Button { from, chat, data, .. } => {
             if linked.as_deref() != Some(from.as_str()) || !own_chat(chat) {
                 return None;
+            }
+            if super::terminals::press(data).is_some() {
+                return Some(Action::Terminals { data: data.clone() });
             }
             let (allow, id) = match data.split_once(':') {
                 Some(("y", id)) => (true, id),
@@ -580,6 +585,7 @@ pub fn tick(app: &AppHandle) {
                 super::topics::verify(&db, &s, &secret);
             }
             create_topics(&db, &s, &secret, first);
+            super::terminals::refresh(app, &db, &s, &secret, false);
         }
         // What the chief proposed before this run, with its ✅/❌ (once).
         if !PROPOSALS_TOLD.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -632,6 +638,8 @@ pub enum TopicRoute {
     To(Box<crate::agents::Agent>),
     /// This PC's topic, but it has no chief.
     NoChief,
+    /// This PC's terminals topic: typed into the terminal picked.
+    Terminals,
     /// Another PC's topic, or General once this PC has its own: with one
     /// bot per PC in a group, every bot reads them, so none answers.
     Ignore,
@@ -649,6 +657,7 @@ pub fn topic_route(topic: i64, machine: Option<i64>, owner: Option<&str>) -> Top
         return TopicRoute::Chief;
     }
     match owner {
+        Some(super::topics::TERMINALS) => TopicRoute::Terminals,
         Some(id) if id != super::topics::MACHINE => TopicRoute::Agent(id.to_string()),
         _ => TopicRoute::Ignore,
     }
@@ -834,9 +843,11 @@ fn act(app: &AppHandle, db: &DbConnection, s: &Stored, secret: &str, threads: &[
                     };
                     let _ = super::topics::post_in_topic(db, s, secret, &msg);
                 }
+                Some(TopicRoute::Terminals) => super::terminals::on_text(app, db, s, secret, &text),
                 _ => log::info!("chat topics: a message in a topic that isn't this PC's was left"),
             }
         }
+        Action::Terminals { data } => super::terminals::on_button(app, db, s, secret, &data),
         Action::Answer { thread: _, to, text } => {
             let done = match &to {
                 ReplyRef::Session(session) => crate::commands::sessions::send_message_blocking(app.clone(), session.clone(), text.clone()),
