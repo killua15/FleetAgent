@@ -27,8 +27,102 @@ pub const DDL: &str = "CREATE TABLE IF NOT EXISTS chat_topics (
 /// group, each Hangar keeps to its own topics.
 pub const MACHINE: &str = "@machine";
 
-pub fn machine_title(machine: &str) -> String {
-    format!("🖥 {machine}")
+/// This PC's topic, with its chief: «🖥 David's MacBook Pro · Boss-TMS».
+pub fn machine_title(machine: &str, chief: Option<&str>) -> String {
+    let title = match chief.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(chief) => format!("🖥 {machine} · {chief}"),
+        None => format!("🖥 {machine}"),
+    };
+    title.chars().take(128).collect()
+}
+
+/// Telegram's answer for a topic that isn't there any more (deleted in
+/// the group).
+pub fn gone(error: &str) -> bool {
+    error.contains("message thread not found") || error.contains("TOPIC_DELETED") || error.contains("TOPIC_ID_INVALID")
+}
+
+/// Forgets the topic a thread was (it's gone): whose it was, and its name.
+/// The chief's marker row (thread 0) isn't a topic and stays.
+pub fn forget_thread(conn: &Connection, connection_id: &str, thread: i64) -> Option<(String, String)> {
+    let row: Option<(String, String)> = conn
+        .query_row("SELECT agent_id, name FROM chat_topics WHERE connection_id = ?1 AND thread_id = ?2 AND agent_id <> ?3", params![connection_id, thread, CHIEF], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .ok()
+        .flatten();
+    if let Some((agent, _)) = &row {
+        let _ = conn.execute("DELETE FROM chat_topics WHERE connection_id = ?1 AND agent_id = ?2", params![connection_id, agent]);
+    }
+    row
+}
+
+/// A topic deleted in Telegram, made again: this PC's (with its greeting)
+/// or an agent's. The new thread.
+pub fn recover(db: &crate::db::DbConnection, s: &Stored, secret: &str, thread: i64) -> Option<i64> {
+    let (owner, was, chief, agent_name) = {
+        let c = db.0.lock().ok()?;
+        let (owner, was) = forget_thread(&c, &s.id, thread)?;
+        let chief = crate::agents::chief::chief(&c).ok().flatten().map(|a| a.name);
+        let agent_name = crate::agents::get(&c, &owner).ok().map(|a| a.name);
+        (owner, was, chief, agent_name)
+    };
+    log::info!("chat topics: «{was}» was deleted in Telegram — making it again");
+    let made = if owner == MACHINE {
+        let machine = crate::bridge::session::machine_name(db);
+        create(db, s, secret, MACHINE, &machine_title(&machine, chief.as_deref())).inspect(|id| {
+            let hello = super::Message { title: format!("Hangar · {machine}"), body: welcome(chief.as_deref()), footer: super::dispatch::footer(&machine), buttons: None, topic: Some(*id) };
+            let _ = super::send(&s.kind, &s.config, secret, &hello);
+            if let Ok(c) = db.0.lock() {
+                let _ = remember(&c, &s.id, CHIEF, 0, chief.as_deref().unwrap_or_default());
+            }
+        })
+    } else {
+        create(db, s, secret, &owner, agent_name.as_deref().unwrap_or(&was))
+    };
+    made.map_err(|e| log::warn!("chat topics: couldn't make «{was}» again — {e}")).ok()
+}
+
+/// Sends to a topic; if Telegram says the topic is gone, makes it again and
+/// sends once more there.
+pub fn post_in_topic(db: &crate::db::DbConnection, s: &Stored, secret: &str, msg: &super::Message) -> Result<Option<String>, String> {
+    match super::post(&s.kind, &s.config, secret, msg) {
+        Err(e) if gone(&e) => {
+            let thread = msg.topic.ok_or(e.clone())?;
+            let again = recover(db, s, secret, thread).ok_or(e)?;
+            let mut msg = msg.clone();
+            msg.topic = Some(again);
+            super::post(&s.kind, &s.config, secret, &msg)
+        }
+        other => other,
+    }
+}
+
+/// Every topic Hangar remembers, checked against Telegram: one deleted in
+/// the group is forgotten, so the next `ensure_all` makes it again. Asks
+/// Telegram to rename each to the name it has (nothing changes when it's
+/// there).
+pub fn verify(db: &crate::db::DbConnection, s: &Stored, secret: &str) {
+    if !on(&s.kind, &s.config) {
+        return;
+    }
+    let Some(chat) = s.config.channel().map(str::to_string) else { return };
+    let rows: Vec<(i64, String)> = match db.0.lock() {
+        Ok(c) => c
+            .prepare("SELECT thread_id, name FROM chat_topics WHERE connection_id = ?1 AND thread_id > 0")
+            .and_then(|mut st| st.query_map(params![s.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>())
+            .unwrap_or_default(),
+        Err(_) => return,
+    };
+    for (thread, name) in rows {
+        if let Err(e) = telegram(s, secret, "editForumTopic", json!({ "chat_id": chat, "message_thread_id": thread, "name": name })) {
+            if gone(&e) {
+                if let Ok(c) = db.0.lock() {
+                    forget_thread(&c, &s.id, thread);
+                }
+                log::info!("chat topics: «{name}» was deleted in Telegram — it will be made again");
+            }
+        }
+    }
 }
 
 pub fn machine_thread(conn: &Connection, connection_id: &str) -> Option<i64> {
@@ -136,10 +230,16 @@ pub fn ensure_all(db: &crate::db::DbConnection, s: &Stored, secret: &str) -> Res
     let mut made = 0;
     if !has_machine {
         let machine = crate::bridge::session::machine_name(db);
-        let id = create(db, s, secret, MACHINE, &machine_title(&machine)).map_err(|e| explain(&e))?;
+        let id = create(db, s, secret, MACHINE, &machine_title(&machine, chief.as_deref())).map_err(|e| explain(&e))?;
         let hello = super::Message { title: format!("Hangar · {machine}"), body: welcome(chief.as_deref()), footer: super::dispatch::footer(&machine), buttons: None, topic: Some(id) };
-        if let Err(e) = super::send(&s.kind, &s.config, secret, &hello) {
-            log::warn!("chat topics: couldn't greet in {}'s topic — {e}", machine);
+        match super::send(&s.kind, &s.config, secret, &hello) {
+            // The greeting named the chief: no «now X answers» after it.
+            Ok(()) => {
+                if let Ok(c) = db.0.lock() {
+                    let _ = remember(&c, &s.id, CHIEF, 0, chief.as_deref().unwrap_or_default());
+                }
+            }
+            Err(e) => log::warn!("chat topics: couldn't greet in {}'s topic — {e}", machine),
         }
         made += 1;
     }
@@ -219,19 +319,27 @@ pub fn sync(db: &crate::db::DbConnection, s: &Stored, secret: &str) -> Result<()
     // it the first time).
     let now = chief.clone().unwrap_or_default();
     if let (Some(topic), true) = (machine_topic, greeted.as_deref() != Some(now.as_str())) {
-        if greeted.is_some() {
-            let machine = crate::bridge::session::machine_name(db);
-            let body = match &chief {
-                Some(name) => format!("Ahora te responde {name}, el jefe de este PC."),
-                None => "Este PC ya no tiene jefe: crea un agente de tipo «jefe» en Hangar › Agentes para hablar conmigo aquí.".to_string(),
-            };
-            let msg = super::Message { title: format!("Hangar · {machine}"), body, footer: super::dispatch::footer(&machine), buttons: None, topic: Some(topic) };
-            if let Err(e) = super::send(&s.kind, &s.config, secret, &msg) {
-                log::warn!("chat topics: couldn't say who answers now — {e}");
+        let machine = crate::bridge::session::machine_name(db);
+        // The topic carries its chief's name.
+        let title = machine_title(&machine, chief.as_deref());
+        if telegram(s, secret, "editForumTopic", json!({ "chat_id": chat, "message_thread_id": topic, "name": title })).is_ok() {
+            if let Ok(c) = db.0.lock() {
+                remember(&c, &s.id, MACHINE, topic, &title)?;
             }
         }
-        if let Ok(c) = db.0.lock() {
-            remember(&c, &s.id, CHIEF, 0, &now)?;
+        let body = match &chief {
+            Some(name) => format!("Ahora te responde {name}, el jefe de este PC."),
+            None => "Este PC ya no tiene jefe: crea un agente de tipo «jefe» en Hangar › Agentes para hablar conmigo aquí.".to_string(),
+        };
+        let msg = super::Message { title: format!("Hangar · {machine}"), body, footer: super::dispatch::footer(&machine), buttons: None, topic: Some(topic) };
+        // Said only once it's out: a failed send is tried again next time.
+        match post_in_topic(db, s, secret, &msg) {
+            Ok(_) => {
+                if let Ok(c) = db.0.lock() {
+                    remember(&c, &s.id, CHIEF, 0, &now)?;
+                }
+            }
+            Err(e) => log::warn!("chat topics: couldn't say who answers now — {e}"),
         }
     }
     Ok(())

@@ -277,3 +277,25 @@ fn a_reply_in_a_topic_carries_what_it_answers() {
     cfg.extra.insert("topics".into(), json!(true));
     assert_eq!(decide(&incoming[0], &cfg, &[]), Some(Action::Topic { topic: 321, text: "(respondiendo a «¿Abro la terminal de Dev TMS?») sí".into() }));
 }
+
+/// A topic deleted in the group: Telegram's answer is recognised, its row is
+/// forgotten (so it's made again), and this PC's topic carries its chief.
+#[test]
+fn a_deleted_topic_is_forgotten_and_the_pc_topic_names_its_chief() {
+    use super::super::topics::{forget_thread, gone, machine_title, remember, thread_of, CHIEF, MACHINE};
+    assert!(gone(r#"Telegram answered 400: {"ok":false,"error_code":400,"description":"Bad Request: message thread not found"}"#));
+    assert!(gone("Bad Request: TOPIC_DELETED") && gone("Bad Request: TOPIC_ID_INVALID"));
+    assert!(!gone("Bad Request: TOPIC_NOT_MODIFIED") && !gone("Forbidden: bot was kicked"));
+    assert_eq!(machine_title("David's MacBook Pro", Some("Boss-TMS")), "🖥 David's MacBook Pro · Boss-TMS");
+    assert_eq!(machine_title("David's MacBook Pro", None), "🖥 David's MacBook Pro");
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(&format!("CREATE TABLE chat_connections (id TEXT PRIMARY KEY); INSERT INTO chat_connections VALUES ('c1'); {}", super::super::topics::DDL)).unwrap();
+    remember(&conn, "c1", MACHINE, 18, "🖥 Mac").unwrap();
+    remember(&conn, "c1", CHIEF, 0, "Boss-TMS").unwrap();
+    remember(&conn, "c1", "a1", 30, "Dev TMS").unwrap();
+    assert_eq!(forget_thread(&conn, "c1", 18), Some((MACHINE.to_string(), "🖥 Mac".to_string())));
+    assert_eq!(thread_of(&conn, "c1", MACHINE), None, "made again on the next pass");
+    assert_eq!(forget_thread(&conn, "c1", 0), None, "the chief's marker isn't a topic");
+    assert_eq!(thread_of(&conn, "c1", "a1"), Some(30), "the other topics stay");
+    assert_eq!(forget_thread(&conn, "c1", 99), None);
+}

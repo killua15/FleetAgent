@@ -132,6 +132,7 @@ pub fn announce_to<R: Runtime>(app: &AppHandle<R>, category: &str, title: &str, 
             };
             let sent = match (&reply, app.try_state::<DbConnection>()) {
                 (Some(r), Some(db)) if super::replies::answers(&s) => super::replies::send_waiting(&db, &s, &secret, msg.clone(), r),
+                (_, Some(db)) if msg.topic.is_some() => super::topics::post_in_topic(&db, &s, &secret, &msg).map(|_| ()),
                 _ => super::send(&s.kind, &s.config, &secret, &msg),
             };
             if let Err(e) = sent {
