@@ -178,7 +178,9 @@ pub enum Incoming {
     /// Text: a reply to one of Hangar's messages (`reply_to`), or loose.
     Text { from: String, name: String, chat: String, text: String, reply_to: Option<String> },
     /// Spec 14: loose text in a forum topic (Telegram), for that topic's agent.
-    TopicText { from: String, chat: String, text: String, topic: i64 },
+    /// `reply_to` and `quoted` when the user answered one message of the
+    /// topic (not its header) with «Reply».
+    TopicText { from: String, chat: String, text: String, topic: i64, reply_to: Option<String>, quoted: Option<String> },
 }
 
 /// What to do with it, once checked.
@@ -220,11 +222,16 @@ pub fn decide(incoming: &Incoming, config: &ChatConfig, threads: &[Thread]) -> O
             let text = text.trim();
             (!text.is_empty()).then(|| Action::Answer { thread: t.id.clone(), to, text: text.to_string() })
         }
-        Incoming::TopicText { from, chat, text, topic } => {
+        Incoming::TopicText { from, chat, text, topic, reply_to, quoted } => {
             if linked.as_deref() != Some(from.as_str()) || !own_chat(chat) || !super::topics::on("telegram", config) || text.trim().is_empty() {
                 return None;
             }
-            Some(Action::Topic { topic: *topic, text: text.trim().to_string() })
+            // An answer to a session or terminal waiting on one.
+            if let Some(t) = threads.iter().find(|t| Some(&t.external_id) == reply_to.as_ref() && matches!(t.kind.as_str(), "session" | "terminal")) {
+                let to = ReplyRef::from_row(&t.kind, &t.reply_ref)?;
+                return Some(Action::Answer { thread: t.id.clone(), to, text: text.trim().to_string() });
+            }
+            Some(Action::Topic { topic: *topic, text: with_quote(text.trim(), quoted.as_deref()) })
         }
         Incoming::Button { from, chat, data, .. } => {
             if linked.as_deref() != Some(from.as_str()) || !own_chat(chat) {
@@ -278,8 +285,10 @@ pub fn telegram_updates(updates: &Value) -> (Vec<Incoming>, Option<i64>) {
             // In a forum every message of a topic "replies" to the topic's
             // first message: that is loose text for the topic's agent.
             let topic = m.get("message_thread_id").and_then(Value::as_i64).filter(|_| m.get("is_topic_message").and_then(Value::as_bool) == Some(true));
-            if let Some(topic) = topic.filter(|t| reply_to.as_deref().is_none_or(|r| r == t.to_string())) {
-                out.push(Incoming::TopicText { from, chat, text: text.to_string(), topic });
+            if let Some(topic) = topic {
+                let header = reply_to.as_deref().is_none_or(|r| r == topic.to_string());
+                let quoted = (!header).then(|| m.get("reply_to_message").and_then(|r| r.get("text").or_else(|| r.get("caption"))).and_then(Value::as_str).map(str::to_string)).flatten();
+                out.push(Incoming::TopicText { from, chat, text: text.to_string(), topic, reply_to: if header { None } else { reply_to }, quoted });
                 continue;
             }
             out.push(Incoming::Text { from, name, chat, text: text.to_string(), reply_to });
@@ -650,6 +659,17 @@ pub fn approval_target(id: &str) -> ApprovalTarget<'_> {
         ApprovalTarget::Dep(d)
     } else {
         ApprovalTarget::Permission
+    }
+}
+
+/// A short answer reads with what it answers: «sí» to which message.
+pub fn with_quote(text: &str, quoted: Option<&str>) -> String {
+    match quoted.map(|q| q.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|q| !q.is_empty()) {
+        Some(q) => {
+            let q: String = if q.chars().count() > 300 { format!("{}…", q.chars().take(300).collect::<String>()) } else { q };
+            format!("(respondiendo a «{q}») {text}")
+        }
+        None => text.to_string(),
     }
 }
 

@@ -214,3 +214,12 @@ fn a_permission_reads_in_plain_words() {
     assert_eq!(title, "🔐 Dev quiere modificar un archivo");
     assert_eq!(crate::agents::mcp::own_tools(), vec!["mcp__hangar".to_string(), "mcp__hangar-channel".to_string()]);
 }
+
+#[test]
+fn hangar_s_own_tools_never_reach_the_user() {
+    assert!(own_tool("mcp__hangar__terminal_tail"));
+    assert!(own_tool("mcp__hangar-channel__reply"));
+    assert!(!own_tool("mcp__clickup__update_task"));
+    assert!(!own_tool("Bash"));
+    assert!(!own_tool("mcp__hangarx__evil"));
+}

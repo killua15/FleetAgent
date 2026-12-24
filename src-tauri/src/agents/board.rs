@@ -27,6 +27,11 @@ fn changed<R: Runtime>(app: &AppHandle<R>) {
     super::chief::tell_stages(app);
 }
 
+/// Opens a card now at the board's size (the user's ✅ on «start it now»).
+pub async fn start_now<R: Runtime>(app: AppHandle<R>, card_id: String) -> Result<(), String> {
+    start(app.clone(), card_id, COLS, ROWS).await.map(|_| changed(&app))
+}
+
 /// Opens a card: its worktree on its branch, then the agent's terminal —
 /// resuming its conversation when it has one, otherwise starting in plan mode
 /// with the brief.

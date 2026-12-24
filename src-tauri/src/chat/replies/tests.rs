@@ -150,14 +150,14 @@ fn text_in_an_agent_s_topic_is_for_that_agent() {
         { "update_id": 6, "message": { "message_id": 901, "from": { "id": 7 }, "chat": { "id": 42 }, "text": "¿cómo vamos?" } }
     ] });
     let (incoming, _) = telegram_updates(&updates);
-    assert_eq!(incoming[0], Incoming::TopicText { from: "7".into(), chat: "42".into(), text: "prioriza CE-3.2".into(), topic: 321 });
+    assert_eq!(incoming[0], Incoming::TopicText { from: "7".into(), chat: "42".into(), text: "prioriza CE-3.2".into(), topic: 321, reply_to: None, quoted: None });
     let mut cfg = config(Some("7"), "42");
     assert_eq!(decide(&incoming[0], &cfg, &[]), None, "topics off");
     assert_eq!(decide(&incoming[1], &cfg, &[]), None, "topics off: loose text is ignored as before");
     cfg.extra.insert("topics".into(), json!(true));
     assert_eq!(decide(&incoming[0], &cfg, &[]), Some(Action::Topic { topic: 321, text: "prioriza CE-3.2".into() }));
     assert_eq!(decide(&incoming[1], &cfg, &[]), Some(Action::Topic { topic: 0, text: "¿cómo vamos?".into() }), "the general topic: the chief");
-    let stranger = Incoming::TopicText { from: "8".into(), chat: "42".into(), text: "hola".into(), topic: 321 };
+    let stranger = Incoming::TopicText { from: "8".into(), chat: "42".into(), text: "hola".into(), topic: 321, reply_to: None, quoted: None };
     assert_eq!(decide(&stranger, &cfg, &[]), None, "only the linked user");
 }
 
@@ -262,4 +262,18 @@ fn an_approval_id_says_what_it_decides() {
     assert_eq!(approval_target("dep:p|s|2|1"), ApprovalTarget::Dep("p|s|2|1"));
     assert_eq!(approval_target("hook:t1:abc"), ApprovalTarget::Permission);
     assert_eq!(approval_target("chan:t1:r2"), ApprovalTarget::Permission);
+}
+
+/// «sí» as a «Reply» to one of the topic's messages reaches the agent with
+/// what it answers; it used to be dropped.
+#[test]
+fn a_reply_in_a_topic_carries_what_it_answers() {
+    let updates = json!({ "result": [
+        { "update_id": 7, "message": { "message_id": 950, "message_thread_id": 321, "is_topic_message": true, "reply_to_message": { "message_id": 940, "text": "¿Abro la terminal de Dev TMS?" }, "from": { "id": 7 }, "chat": { "id": 42 }, "text": "sí" } }
+    ] });
+    let (incoming, _) = telegram_updates(&updates);
+    assert_eq!(incoming[0], Incoming::TopicText { from: "7".into(), chat: "42".into(), text: "sí".into(), topic: 321, reply_to: Some("940".into()), quoted: Some("¿Abro la terminal de Dev TMS?".into()) });
+    let mut cfg = config(Some("7"), "42");
+    cfg.extra.insert("topics".into(), json!(true));
+    assert_eq!(decide(&incoming[0], &cfg, &[]), Some(Action::Topic { topic: 321, text: "(respondiendo a «¿Abro la terminal de Dev TMS?») sí".into() }));
 }

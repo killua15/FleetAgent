@@ -79,6 +79,9 @@ fn notifications_map_to_categories() {
     assert_eq!(dispatch::category("approval", None), Some("approval"));
     assert_eq!(dispatch::category("pr", None), Some("pr"));
     assert_eq!(dispatch::category("update", None), None);
+    let terminal = crate::notifications::Target::screen("terminal").unwrap();
+    assert_eq!(dispatch::category("agent", Some(&terminal)), None, "«N terminals waiting» stays on the Mac");
+    assert_eq!(dispatch::category("approval", Some(&terminal)), Some("approval"));
     assert_eq!(dispatch::category("question", None), Some("agent"), "an agent asking you goes with agents waiting");
     assert_eq!(dispatch::category("decision", None), Some("agent"));
     let card = crate::notifications::Target::new("agent", "a1");

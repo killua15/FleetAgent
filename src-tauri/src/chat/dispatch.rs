@@ -30,6 +30,11 @@ pub fn category(kind: &str, target: Option<&Target>) -> Option<&'static str> {
     if matches!(kind, "question" | "decision") {
         return Some("agent");
     }
+    // «N terminals waiting» and the like stay on the Mac: in the chat they
+    // were noise, and the agents' own answers come with `reply`.
+    if kind == "agent" && target.is_some_and(|t| t.kind == "terminal") {
+        return None;
+    }
     super::CATEGORIES.iter().find(|c| **c == kind).copied()
 }
 
@@ -155,7 +160,9 @@ pub fn announce_notification<R: Runtime>(app: &AppHandle<R>, kind: &str, title: 
     // unless the user is talking to it from a chat right now: then at once.
     let behind = agent_behind(app, target);
     let presence = target.is_some_and(|t| t.kind == "agents") && !behind.as_deref().is_some_and(is_chatting);
-    let agent = behind.and_then(|id| {
+    // The user's one door is this PC's topic: an agent's notice goes to its
+    // own topic only while the user is talking to it there.
+    let agent = behind.filter(|id| is_chatting(id)).and_then(|id| {
         let db = app.try_state::<DbConnection>()?;
         let conn = db.0.lock().ok()?;
         // The chief speaks in this PC's topic.
