@@ -36,7 +36,7 @@ pub fn post(service: &str, request: &Request) -> Result<Value, String> {
         return Err(match status.as_u16() {
             401 | 403 => format!("{service} refused the token or the webhook — create it again and paste it here"),
             404 => format!("{service} doesn't know that webhook or channel (deleted?)"),
-            429 => format!("{service} rate-limited the message — it will go with the next one"),
+            429 => format!("{service} rate-limited the message — it will go with the next one ({})", clip(&text)),
             code => format!("{service} answered {code}: {}", clip(&text)),
         });
     }

@@ -300,16 +300,16 @@ fn a_deleted_topic_is_forgotten_and_the_pc_topic_names_its_chief() {
     assert_eq!(forget_thread(&conn, "c1", 99), None);
 }
 
-/// This PC's terminals topic: its text goes to the terminal picked, and its
-/// buttons only count from the linked user in the connection's chat.
+/// A terminal's keys only count from the linked user in the connection's
+/// chat; the old «🗂 Terminales» topic answers nobody.
 #[test]
-fn the_terminals_topic_types_into_the_terminal_picked() {
+fn a_terminal_s_keys_answer_only_the_linked_user() {
     use super::super::topics::TERMINALS;
-    assert_eq!(topic_route(90, Some(50), Some(TERMINALS)), TopicRoute::Terminals);
+    assert_eq!(topic_route(90, Some(50), Some(TERMINALS)), TopicRoute::Ignore, "the old 🗂 topic");
     let cfg = config(Some("7"), "42");
     let press = |from: &str, chat: &str, data: &str| Incoming::Button { from: from.into(), chat: chat.into(), data: data.into(), query_id: "q".into() };
-    assert_eq!(decide(&press("7", "42", "term:t1"), &cfg, &[]), Some(Action::Terminals { data: "term:t1".into() }));
     assert_eq!(decide(&press("7", "42", "tk:enter:t1"), &cfg, &[]), Some(Action::Terminals { data: "tk:enter:t1".into() }));
+    assert_eq!(decide(&press("7", "42", "term:t1"), &cfg, &[]), None, "the old board's buttons");
     assert_eq!(decide(&press("8", "42", "tk:enter:t1"), &cfg, &[]), None, "someone else in the group");
-    assert_eq!(decide(&press("7", "99", "term:t1"), &cfg, &[]), None, "another chat");
+    assert_eq!(decide(&press("7", "99", "tk:enter:t1"), &cfg, &[]), None, "another chat");
 }
