@@ -1,81 +1,70 @@
-//! This PC's terminals in Telegram: a topic, «🗂 Terminales · <PC>», whose
-//! pinned message is the fleet sidebar (projects › terminals, who needs you
-//! first) with one button per terminal. Pressing one shows its last lines
-//! with a few keys; what the linked user writes in the topic is typed into
-//! the terminal picked, as if at the keyboard.
+//! This PC's terminals in Telegram: one topic per terminal that isn't an
+//! agent's (an agent's terminal already speaks in its agent's topic), named
+//! «⌨ <project> · <terminal>». Its view (last lines and a few keys) sits in
+//! the topic, and what the linked user writes there is typed into that
+//! terminal, as if at the keyboard.
 //!
-//! One way only: closing a terminal in Hangar takes it off Telegram (the
-//! board, and its view), but nothing deleted in Telegram — the topic, the
-//! board, a view — ever closes or deletes anything in Hangar; Hangar just
-//! makes it again.
+//! One way only: opening, renaming or closing a terminal in Hangar makes,
+//! renames or deletes its topic; nothing deleted in Telegram ever closes or
+//! deletes anything in Hangar — Hangar makes the topic again.
 //!
-//! Telegram has no topics inside topics, so one topic holds them all.
-//! Only the linked user, in the connection's own chat, gets here
+//! Everything here runs off the caller's thread and keeps to
+//! [`PER_MINUTE`] calls a minute per connection: Telegram lets a bot send
+//! 20 messages a minute to a group, and the permissions and notices need
+//! the rest. Only the linked user, in the connection's own chat, gets here
 //! (`replies::decide`).
 
 use super::Stored;
 use crate::db::DbConnection;
-use crate::terminals::{TerminalInfo, TerminalState};
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::terminals::TerminalInfo;
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
 
-pub const DDL: &str = "CREATE TABLE IF NOT EXISTS chat_terminal_board (
-  connection_id   TEXT PRIMARY KEY REFERENCES chat_connections(id) ON DELETE CASCADE,
-  message_id      INTEGER NOT NULL DEFAULT 0,
-  selected        TEXT NOT NULL DEFAULT '',
+/// The old single «🗂 Terminales» topic's table (0.27) goes; each terminal's
+/// topic is kept here.
+pub const DDL: &str = "DROP TABLE IF EXISTS chat_terminal_board;
+CREATE TABLE IF NOT EXISTS chat_terminal_topics (
+  connection_id   TEXT NOT NULL REFERENCES chat_connections(id) ON DELETE CASCADE,
+  terminal_id     TEXT NOT NULL,
+  thread_id       INTEGER NOT NULL,
+  name            TEXT NOT NULL DEFAULT '',
   view_message_id INTEGER NOT NULL DEFAULT 0,
-  hash            TEXT NOT NULL DEFAULT ''
+  created_at      TEXT NOT NULL,
+  PRIMARY KEY (connection_id, terminal_id)
 );";
 
-/// How often the pinned board is looked at again.
-const BOARD_EVERY: Duration = Duration::from_secs(10);
+/// Calls a minute these topics may make, per connection.
+pub const PER_MINUTE: usize = 10;
 /// How long after typing the view shows what the terminal answered.
 const ANSWER_AFTER: Duration = Duration::from_secs(2);
+/// A terminal waiting on the user refreshes its view at most this often.
+const WAITING_EVERY: Duration = Duration::from_secs(30);
+/// A launch that never restores (no terminals screen) counts as restored
+/// after this long, so orphan topics still go.
+const RESTORE_GRACE: Duration = Duration::from_secs(180);
+/// How long a burst of changes waits before the one sync it adds up to.
+const SETTLE: Duration = Duration::from_millis(1500);
 /// The view's lines, and its ceiling (Telegram allows 4096 per message).
 const VIEW_LINES: usize = 25;
 const VIEW_CHARS: usize = 3500;
-/// Callback data: a terminal picked, the board refreshed, a key pressed.
-const PICK: &str = "term:";
-const REFRESH: &str = "term:↻";
+/// Callback data of a key: `tk:<key>:<terminal id>`.
 const KEY: &str = "tk:";
 
-pub fn title(machine: &str) -> String {
-    format!("🗂 Terminales · {machine}").chars().take(128).collect()
+/// A terminal's topic name: «⌨ tms-server · Dev TMS».
+pub fn topic_name(place: &str, name: &str) -> String {
+    format!("⌨ {place} · {name}").chars().take(128).collect()
 }
 
-/// One terminal as the board shows it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Row {
-    pub id: String,
-    pub name: String,
-    pub cwd: String,
-    pub state: TerminalState,
+/// Whether a terminal gets its own topic: not when an agent runs in it
+/// (its agent's topic is where it speaks).
+pub fn gets_topic(t: &TerminalInfo) -> bool {
+    t.agent.is_none()
 }
-
-fn rank(state: TerminalState) -> u8 {
-    match state {
-        TerminalState::Waiting => 0,
-        TerminalState::Working => 1,
-        TerminalState::Idle => 2,
-        TerminalState::Exited => 3,
-    }
-}
-
-fn dot(state: TerminalState) -> &'static str {
-    match state {
-        TerminalState::Waiting => "🟠",
-        TerminalState::Working => "🟢",
-        TerminalState::Idle => "⚪",
-        TerminalState::Exited => "⚫",
-    }
-}
-
-/// A button: its text and its callback data.
-pub type Button = (String, String);
 
 /// Where a terminal works, as the user knows it: the Hangar project whose
 /// folder holds `cwd` (the deepest, for nested ones), or «📂 <folder>» when
@@ -95,81 +84,6 @@ pub fn place(projects: &[(String, String)], cwd: &str) -> String {
     }
 }
 
-/// A terminal's button: its state and its project first, then its name —
-/// the name is what gets cut when it doesn't fit, never the project.
-pub fn button_label(state: TerminalState, place: &str, name: &str) -> String {
-    const MAX: usize = 60;
-    let head = format!("{} {} › ", dot(state), place);
-    let room = MAX.saturating_sub(head.chars().count()).max(8);
-    let name: String = if name.chars().count() > room { format!("{}…", name.chars().take(room - 1).collect::<String>()) } else { name.to_string() };
-    format!("{head}{name}")
-}
-
-/// The board: grouped by project like the sidebar (a cwd under the project's
-/// path), by folder for the rest, who needs the user first. Its HTML text
-/// and its buttons, one row per terminal and 🔄 last.
-pub fn board(machine: &str, rows: &[Row], projects: &[(String, String)]) -> (String, Vec<Vec<Button>>) {
-    // Projects in the user's order, then the loose folders by name.
-    let mut groups: Vec<(String, Vec<&Row>)> = Vec::new();
-    for r in rows {
-        let at = place(projects, &r.cwd);
-        match groups.iter_mut().find(|(g, _)| *g == at) {
-            Some((_, list)) => list.push(r),
-            None => groups.push((at, vec![r])),
-        }
-    }
-    let order = |g: &str| projects.iter().position(|(name, _)| name == g).unwrap_or(usize::MAX);
-    groups.sort_by(|(a, _), (b, _)| order(a).cmp(&order(b)).then_with(|| a.to_lowercase().cmp(&b.to_lowercase())));
-    for (_, list) in &mut groups {
-        list.sort_by_key(|r| (rank(r.state), r.name.to_lowercase()));
-    }
-    let waiting = rows.iter().filter(|r| r.state == TerminalState::Waiting).count();
-    let mut text = format!("<b>{}</b>\n", super::telegram::escape(&title(machine)));
-    text.push_str(&match (rows.len(), waiting) {
-        (0, _) => "No hay terminales abiertas.".to_string(),
-        (n, 0) => format!("{n} abiertas."),
-        (n, w) => format!("{n} abiertas · {w} te esperan."),
-    });
-    let mut buttons: Vec<Vec<Button>> = Vec::new();
-    'all: for (at, rows) in &groups {
-        let head = if at.starts_with("📂") { at.clone() } else { format!("📁 {at}") };
-        text.push_str(&format!("\n\n<b>{}</b>", super::telegram::escape(&head)));
-        for r in rows {
-            let line = format!("\n{} {}", dot(r.state), super::telegram::escape(&r.name));
-            if text.len() + line.len() > 3800 {
-                text.push_str("\n…");
-                break 'all;
-            }
-            text.push_str(&line);
-            // Telegram allows 100 buttons; the board keeps to 90 terminals.
-            if buttons.len() < 90 {
-                buttons.push(vec![(button_label(r.state, at, &r.name), format!("{PICK}{}", r.id))]);
-            }
-        }
-    }
-    text.push_str("\n\n<i>Toca una para ver sus últimas líneas; lo que escribas aquí se teclea en la elegida.</i>");
-    buttons.push(vec![("🔄 Actualizar".into(), REFRESH.into())]);
-    (text, buttons)
-}
-
-/// What a button in this topic asks for.
-#[derive(Debug, PartialEq)]
-pub enum Press<'a> {
-    Pick(&'a str),
-    Refresh,
-    Key(&'a str, &'a str),
-}
-
-pub fn press(data: &str) -> Option<Press<'_>> {
-    if data == REFRESH {
-        return Some(Press::Refresh);
-    }
-    if let Some(id) = data.strip_prefix(PICK) {
-        return (!id.is_empty()).then_some(Press::Pick(id));
-    }
-    let (key, id) = data.strip_prefix(KEY)?.split_once(':')?;
-    (bytes(key).is_some() || key == "view").then_some(Press::Key(key, id))
-}
 
 /// What a key types into the terminal.
 pub fn bytes(key: &str) -> Option<&'static str> {
@@ -184,10 +98,6 @@ pub fn bytes(key: &str) -> Option<&'static str> {
     })
 }
 
-fn keys(id: &str) -> Vec<Vec<Button>> {
-    let k = |label: &str, key: &str| (label.to_string(), format!("{KEY}{key}:{id}"));
-    vec![vec![k("⏎ Enter", "enter"), k("⎋ Esc", "esc"), k("^C", "ctrlc")], vec![k("1", "1"), k("2", "2"), k("3", "3"), k("🔄", "view")]]
-}
 
 /// A reply in the topic carries what it answered (`replies::with_quote`);
 /// the terminal gets only what was written.
@@ -197,6 +107,7 @@ pub fn unquote(text: &str) -> &str {
         None => text,
     }
 }
+
 
 /// The view of one terminal: its name, project and last lines.
 pub fn view_text(name: &str, place: &str, tail: &str) -> String {
@@ -212,81 +123,6 @@ pub fn view_text(name: &str, place: &str, tail: &str) -> String {
     format!("{head}\n<pre>{body}</pre>\n<i>Lo que escribas aquí va a esta terminal.</i>")
 }
 
-// ---------------------------------------------------------------- the board's row
-
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct Board {
-    pub message_id: i64,
-    pub selected: String,
-    pub view_message_id: i64,
-    pub hash: String,
-}
-
-pub fn load(conn: &Connection, connection_id: &str) -> Board {
-    conn.query_row("SELECT message_id, selected, view_message_id, hash FROM chat_terminal_board WHERE connection_id = ?1", params![connection_id], |r| {
-        Ok(Board { message_id: r.get(0)?, selected: r.get(1)?, view_message_id: r.get(2)?, hash: r.get(3)? })
-    })
-    .optional()
-    .ok()
-    .flatten()
-    .unwrap_or_default()
-}
-
-pub fn store(conn: &Connection, connection_id: &str, b: &Board) -> Result<(), String> {
-    conn.execute(
-        "INSERT INTO chat_terminal_board (connection_id, message_id, selected, view_message_id, hash) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(connection_id) DO UPDATE SET message_id = ?2, selected = ?3, view_message_id = ?4, hash = ?5",
-        params![connection_id, b.message_id, b.selected, b.view_message_id, b.hash],
-    )
-    .map(|_| ())
-    .map_err(|e| e.to_string())
-}
-
-/// The topic was made again: its messages went with it.
-pub fn forget(conn: &Connection, connection_id: &str) {
-    let _ = conn.execute("DELETE FROM chat_terminal_board WHERE connection_id = ?1", params![connection_id]);
-}
-
-// ---------------------------------------------------------------- Telegram
-
-fn call(secret: &str, method: &str, body: Value) -> Result<Value, String> {
-    super::http::post("Telegram", &super::http::Request { url: format!("{}/bot{secret}/{method}", super::telegram::API), headers: vec![], body })
-}
-
-fn markup(buttons: &[Vec<Button>]) -> Value {
-    json!({ "inline_keyboard": buttons.iter().map(|row| row.iter().map(|(text, data)| json!({ "text": text, "callback_data": data })).collect::<Vec<_>>()).collect::<Vec<_>>() })
-}
-
-/// Posts a new message in the topic, or edits `existing`; the message's id.
-fn put(s: &Stored, secret: &str, topic: i64, existing: i64, text: &str, buttons: &[Vec<Button>]) -> Result<i64, String> {
-    let chat = s.config.channel().ok_or("the connection has no chat id")?.to_string();
-    if existing > 0 {
-        match call(secret, "editMessageText", json!({ "chat_id": chat, "message_id": existing, "text": text, "parse_mode": "HTML", "disable_web_page_preview": true, "reply_markup": markup(buttons) })) {
-            Ok(_) => return Ok(existing),
-            Err(e) if e.contains("not modified") => return Ok(existing),
-            // Deleted, or too old to edit: a new one.
-            Err(e) => log::info!("chat terminals: couldn't edit message {existing} — {e}"),
-        }
-    }
-    let sent = call(secret, "sendMessage", json!({ "chat_id": chat, "message_thread_id": topic, "text": text, "parse_mode": "HTML", "disable_web_page_preview": true, "reply_markup": markup(buttons) }))?;
-    sent.get("result").and_then(|r| r.get("message_id")).and_then(Value::as_i64).ok_or_else(|| "Telegram gave the message no id".to_string())
-}
-
-fn say(s: &Stored, secret: &str, topic: i64, text: &str) {
-    if let Some(chat) = s.config.channel() {
-        let _ = call(secret, "sendMessage", json!({ "chat_id": chat, "message_thread_id": topic, "text": super::telegram::escape(text) }));
-    }
-}
-
-fn rows<R: tauri::Runtime>(app: &AppHandle<R>) -> (Vec<Row>, Vec<TerminalInfo>) {
-    let infos = crate::terminals::list_terminals(app.clone()).unwrap_or_default();
-    let states: HashMap<String, TerminalState> = crate::terminals::list_terminal_states(app.clone()).unwrap_or_default().into_iter().map(|a| (a.id, a.state)).collect();
-    let rows = infos
-        .iter()
-        .map(|t| Row { id: t.id.clone(), name: t.display_name.clone().unwrap_or_else(|| t.title.clone()), cwd: t.cwd.clone(), state: states.get(&t.id).copied().unwrap_or(TerminalState::Idle) })
-        .collect();
-    (rows, infos)
-}
 
 pub(crate) fn projects(db: &DbConnection) -> Vec<(String, String)> {
     let Ok(c) = db.0.lock() else { return Vec::new() };
@@ -295,253 +131,468 @@ pub(crate) fn projects(db: &DbConnection) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-fn topic_of(db: &DbConnection, s: &Stored) -> Option<i64> {
-    db.0.lock().ok().and_then(|c| super::topics::thread_of(&c, &s.id, super::topics::TERMINALS))
+
+/// What a button asks for: a key for a terminal.
+#[derive(Debug, PartialEq)]
+pub enum Press<'a> {
+    Key(&'a str, &'a str),
 }
 
-/// When each connection's board was last looked at.
-static LOOKED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+pub fn press(data: &str) -> Option<Press<'_>> {
+    let (key, id) = data.strip_prefix(KEY)?.split_once(':')?;
+    (!id.is_empty() && (bytes(key).is_some() || key == "view")).then_some(Press::Key(key, id))
+}
 
-/// With the replies' tick: the board, edited only when it changed and at
-/// most every [`BOARD_EVERY`] — or now when `force`.
-pub fn refresh<R: tauri::Runtime>(app: &AppHandle<R>, db: &DbConnection, s: &Stored, secret: &str, force: bool) {
-    let due = LOOKED.lock().map(|mut l| {
-        let map = l.get_or_insert_with(HashMap::new);
-        let due = force || map.get(&s.id).is_none_or(|at| at.elapsed() >= BOARD_EVERY);
+fn keys(id: &str) -> Vec<Vec<(String, String)>> {
+    let k = |label: &str, key: &str| (label.to_string(), format!("{KEY}{key}:{id}"));
+    vec![vec![k("⏎ Enter", "enter"), k("⎋ Esc", "esc"), k("^C", "ctrlc")], vec![k("1", "1"), k("2", "2"), k("3", "3"), k("🔄", "view")]]
+}
+
+// ---------------------------------------------------------------- what to do (pure)
+
+/// An open terminal that should have a topic, with the name it should have.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Want {
+    pub id: String,
+    pub name: String,
+}
+
+/// A topic Hangar made for a terminal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Have {
+    pub terminal_id: String,
+    pub thread: i64,
+    pub name: String,
+    pub view: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    /// Only once the launch restored its terminals: a reopened one takes
+    /// its old topic over (`moved`), and making it one first would leave two.
+    Create { terminal_id: String, name: String },
+    Rename { thread: i64, name: String },
+    /// Its terminal is gone. Only once the launch restored its terminals:
+    /// before that, «not open» may just mean «not reopened yet».
+    Delete { terminal_id: String, thread: i64 },
+}
+
+pub fn plan(want: &[Want], have: &[Have], restored: bool) -> Vec<Step> {
+    let mut steps = Vec::new();
+    for w in want {
+        match have.iter().find(|h| h.terminal_id == w.id) {
+            None if restored => steps.push(Step::Create { terminal_id: w.id.clone(), name: w.name.clone() }),
+            None => {}
+            Some(h) if h.name != w.name => steps.push(Step::Rename { thread: h.thread, name: w.name.clone() }),
+            Some(_) => {}
+        }
+    }
+    if restored {
+        for h in have.iter().filter(|h| !want.iter().any(|w| w.id == h.terminal_id)) {
+            steps.push(Step::Delete { terminal_id: h.terminal_id.clone(), thread: h.thread });
+        }
+    }
+    steps
+}
+
+// ---------------------------------------------------------------- rows
+
+pub fn rows(conn: &Connection, connection_id: &str) -> Vec<Have> {
+    conn.prepare("SELECT terminal_id, thread_id, name, view_message_id FROM chat_terminal_topics WHERE connection_id = ?1 ORDER BY created_at")
+        .and_then(|mut st| st.query_map(params![connection_id], |r| Ok(Have { terminal_id: r.get(0)?, thread: r.get(1)?, name: r.get(2)?, view: r.get(3)? }))?.collect::<Result<Vec<_>, _>>())
+        .unwrap_or_default()
+}
+
+pub fn remember(conn: &Connection, connection_id: &str, terminal_id: &str, thread: i64, name: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO chat_terminal_topics (connection_id, terminal_id, thread_id, name, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(connection_id, terminal_id) DO UPDATE SET thread_id = ?3, name = ?4, view_message_id = 0",
+        params![connection_id, terminal_id, thread, name, chrono::Utc::now().to_rfc3339()],
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+fn set_name(conn: &Connection, connection_id: &str, thread: i64, name: &str) {
+    let _ = conn.execute("UPDATE chat_terminal_topics SET name = ?3 WHERE connection_id = ?1 AND thread_id = ?2", params![connection_id, thread, name]);
+}
+
+fn set_view(conn: &Connection, connection_id: &str, terminal_id: &str, view: i64) {
+    let _ = conn.execute("UPDATE chat_terminal_topics SET view_message_id = ?3 WHERE connection_id = ?1 AND terminal_id = ?2", params![connection_id, terminal_id, view]);
+}
+
+pub fn forget(conn: &Connection, connection_id: &str, terminal_id: &str) {
+    let _ = conn.execute("DELETE FROM chat_terminal_topics WHERE connection_id = ?1 AND terminal_id = ?2", params![connection_id, terminal_id]);
+}
+
+/// The terminal a topic is for.
+pub fn terminal_of_thread(conn: &Connection, connection_id: &str, thread: i64) -> Option<String> {
+    conn.query_row("SELECT terminal_id FROM chat_terminal_topics WHERE connection_id = ?1 AND thread_id = ?2", params![connection_id, thread], |r| r.get(0)).ok()
+}
+
+/// A terminal reopened at launch gets a new id: its topic follows it.
+pub fn moved_rows(conn: &Connection, old: &str, new: &str) {
+    let _ = conn.execute("UPDATE chat_terminal_topics SET terminal_id = ?2 WHERE terminal_id = ?1", params![old, new]);
+}
+
+// ---------------------------------------------------------------- pace
+
+/// The calls each connection made in the last minute.
+static CALLS: Mutex<Option<HashMap<String, VecDeque<Instant>>>> = Mutex::new(None);
+
+/// How long to wait before one more call, given the calls of the last minute.
+pub fn wait_for(calls: &VecDeque<Instant>, now: Instant) -> Duration {
+    let recent: Vec<&Instant> = calls.iter().filter(|t| now.duration_since(**t) < Duration::from_secs(60)).collect();
+    if recent.len() < PER_MINUTE {
+        return Duration::ZERO;
+    }
+    let oldest = recent[recent.len() - PER_MINUTE];
+    Duration::from_secs(60).saturating_sub(now.duration_since(*oldest))
+}
+
+/// Telegram's «retry after N seconds», from its 429 answer.
+pub fn retry_after(error: &str) -> Option<u64> {
+    let at = error.find("retry_after")?;
+    let digits: String = error[at..].chars().skip_while(|c| !c.is_ascii_digit()).take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+fn paced(s: &Stored) {
+    loop {
+        let wait = match CALLS.lock() {
+            Ok(mut c) => {
+                let calls = c.get_or_insert_with(HashMap::new).entry(s.id.clone()).or_default();
+                let now = Instant::now();
+                while calls.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60)) {
+                    calls.pop_front();
+                }
+                let wait = wait_for(calls, now);
+                if wait.is_zero() {
+                    calls.push_back(now);
+                }
+                wait
+            }
+            Err(_) => Duration::ZERO,
+        };
+        if wait.is_zero() {
+            return;
+        }
+        std::thread::sleep(wait);
+    }
+}
+
+fn call(s: &Stored, secret: &str, method: &str, body: Value) -> Result<Value, String> {
+    paced(s);
+    let req = super::http::Request { url: format!("{}/bot{secret}/{method}", super::telegram::API), headers: vec![], body };
+    match super::http::post("Telegram", &req) {
+        Err(e) if e.contains("rate-limited") => {
+            let secs = retry_after(&e).unwrap_or(30).min(300);
+            log::info!("chat terminals: Telegram asks to wait {secs} s");
+            std::thread::sleep(Duration::from_secs(secs));
+            paced(s);
+            super::http::post("Telegram", &req)
+        }
+        other => other,
+    }
+}
+
+fn markup(buttons: &[Vec<(String, String)>]) -> Value {
+    json!({ "inline_keyboard": buttons.iter().map(|row| row.iter().map(|(text, data)| json!({ "text": text, "callback_data": data })).collect::<Vec<_>>()).collect::<Vec<_>>() })
+}
+
+// ---------------------------------------------------------------- Telegram
+
+/// Set when the launch's terminals were reopened (`restore_terminals`).
+pub static RESTORED: AtomicBool = AtomicBool::new(false);
+static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// The launch's clock for [`RESTORE_GRACE`], started with the chat schema.
+pub fn started() {
+    STARTED.get_or_init(Instant::now);
+}
+
+fn restored() -> bool {
+    RESTORED.load(Ordering::SeqCst) || STARTED.get_or_init(Instant::now).elapsed() >= RESTORE_GRACE
+}
+
+fn connections(db: &DbConnection) -> Vec<(Stored, String)> {
+    let all = db.0.lock().ok().and_then(|c| super::stored(&c).ok()).unwrap_or_default();
+    all.into_iter()
+        .filter(|s| s.enabled && super::topics::on(&s.kind, &s.config) && super::replies::linked_user(&s.config).is_some())
+        .filter_map(|s| crate::credential_vault::get(&s.credential_ref).ok().map(|secret| (s, secret)))
+        .collect()
+}
+
+fn wanted<R: tauri::Runtime>(app: &AppHandle<R>, db: &DbConnection) -> (Vec<Want>, Vec<TerminalInfo>) {
+    let infos = crate::terminals::list_terminals(app.clone()).unwrap_or_default();
+    let projects = projects(db);
+    let want = infos
+        .iter()
+        .filter(|t| gets_topic(t))
+        .map(|t| Want { id: t.id.clone(), name: topic_name(&place(&projects, &t.cwd), t.display_name.as_deref().unwrap_or(&t.title)) })
+        .collect();
+    (want, infos)
+}
+
+/// The single «🗂 Terminales» topic of 0.27 goes.
+fn drop_old_board(db: &DbConnection, s: &Stored, secret: &str) {
+    let Some(thread) = db.0.lock().ok().and_then(|c| super::topics::thread_of(&c, &s.id, super::topics::TERMINALS)) else { return };
+    if let Some(chat) = s.config.channel() {
+        if call(s, secret, "deleteForumTopic", json!({ "chat_id": chat, "message_thread_id": thread })).is_err() {
+            let _ = call(s, secret, "closeForumTopic", json!({ "chat_id": chat, "message_thread_id": thread }));
+        }
+    }
+    if let Ok(c) = db.0.lock() {
+        let _ = c.execute("DELETE FROM chat_topics WHERE connection_id = ?1 AND agent_id = ?2", params![s.id, super::topics::TERMINALS]);
+    }
+}
+
+/// One connection's terminal topics as Hangar has them now. `check`: ask
+/// Telegram whether each is still there (once per run) — one deleted in the
+/// group is made again.
+fn sync_one<R: tauri::Runtime>(app: &AppHandle<R>, db: &DbConnection, s: &Stored, secret: &str, check: bool) {
+    let Some(chat) = s.config.channel().map(str::to_string) else { return };
+    drop_old_board(db, s, secret);
+    if check {
+        for h in db.0.lock().ok().map(|c| rows(&c, &s.id)).unwrap_or_default() {
+            if let Err(e) = call(s, secret, "editForumTopic", json!({ "chat_id": chat, "message_thread_id": h.thread, "name": h.name })) {
+                if super::topics::gone(&e) {
+                    if let Ok(c) = db.0.lock() {
+                        forget(&c, &s.id, &h.terminal_id);
+                    }
+                }
+            }
+        }
+    }
+    let (want, _) = wanted(app, db);
+    let have = db.0.lock().ok().map(|c| rows(&c, &s.id)).unwrap_or_default();
+    for step in plan(&want, &have, restored()) {
+        match step {
+            Step::Create { terminal_id, name } => {
+                let req = super::topics::create_request(&chat, &name);
+                match call(s, secret, "createForumTopic", req) {
+                    Ok(v) => {
+                        let Some(thread) = v.get("result").and_then(|r| r.get("message_thread_id")).and_then(Value::as_i64) else { continue };
+                        if let Ok(c) = db.0.lock() {
+                            let _ = remember(&c, &s.id, &terminal_id, thread, &name);
+                        }
+                        show(app, db, s, secret, &terminal_id, true);
+                    }
+                    Err(e) => log::warn!("chat terminals: couldn't make «{name}» — {}", super::topics::explain(&e)),
+                }
+            }
+            Step::Rename { thread, name } => match call(s, secret, "editForumTopic", json!({ "chat_id": chat, "message_thread_id": thread, "name": name })) {
+                Ok(_) => {
+                    if let Ok(c) = db.0.lock() {
+                        set_name(&c, &s.id, thread, &name);
+                    }
+                }
+                // Deleted in the group: made again on the next sync.
+                Err(e) if super::topics::gone(&e) => {
+                    let terminal = db.0.lock().ok().and_then(|c| terminal_of_thread(&c, &s.id, thread));
+                    if let (Some(t), Ok(c)) = (terminal, db.0.lock()) {
+                        forget(&c, &s.id, &t);
+                    }
+                    changed(app);
+                }
+                Err(_) => {}
+            },
+            Step::Delete { terminal_id, thread } => delete_topic(db, s, secret, &terminal_id, thread),
+        }
+    }
+}
+
+fn delete_topic(db: &DbConnection, s: &Stored, secret: &str, terminal_id: &str, thread: i64) {
+    if let Some(chat) = s.config.channel() {
+        // A bot that can't delete it closes it, marked.
+        if call(s, secret, "deleteForumTopic", json!({ "chat_id": chat, "message_thread_id": thread })).is_err() {
+            let name = db.0.lock().ok().and_then(|c| rows(&c, &s.id).into_iter().find(|h| h.thread == thread)).map(|h| h.name).unwrap_or_default();
+            let _ = call(s, secret, "editForumTopic", json!({ "chat_id": chat, "message_thread_id": thread, "name": format!("{name} (cerrada)").chars().take(128).collect::<String>() }));
+            let _ = call(s, secret, "closeForumTopic", json!({ "chat_id": chat, "message_thread_id": thread }));
+        }
+    }
+    if let Ok(c) = db.0.lock() {
+        forget(&c, &s.id, terminal_id);
+    }
+}
+
+/// Set while a background sync is waiting to run.
+static PENDING: AtomicBool = AtomicBool::new(false);
+/// Whether this run already checked its topics against Telegram.
+static CHECKED: AtomicBool = AtomicBool::new(false);
+
+/// A terminal opened or renamed in Hangar (or the launch): Telegram
+/// follows, off the caller's thread. A burst of them is one sync.
+pub fn changed<R: tauri::Runtime>(app: &AppHandle<R>) {
+    use tauri::Manager;
+    STARTED.get_or_init(Instant::now);
+    if PENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(SETTLE);
+        PENDING.store(false, Ordering::SeqCst);
+        let Some(db) = app.try_state::<DbConnection>() else { return };
+        // One sync at a time: two would make a topic twice.
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let check = !CHECKED.swap(true, Ordering::SeqCst);
+        for (s, secret) in connections(&db) {
+            sync_one(&app, &db, &s, &secret, check);
+        }
+        // Orphans wait for the restore: look again once it's surely done.
+        if !restored() {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(RESTORE_GRACE);
+                changed(&app);
+            });
+        }
+    });
+}
+
+/// The launch reopened its terminals: orphan topics may go now.
+pub fn restored_now<R: tauri::Runtime>(app: &AppHandle<R>) {
+    RESTORED.store(true, Ordering::SeqCst);
+    changed(app);
+}
+
+/// A terminal reopened at launch under a new id keeps its topic.
+pub fn moved<R: tauri::Runtime>(app: &AppHandle<R>, old: &str, new: &str) {
+    use tauri::Manager;
+    if let Some(db) = app.try_state::<DbConnection>() {
+        if let Ok(c) = db.0.lock() {
+            moved_rows(&c, old, new);
+        }
+    }
+}
+
+/// A terminal closed in Hangar: its topic goes now. (Never the other way.)
+pub fn terminal_closed<R: tauri::Runtime>(app: &AppHandle<R>, id: &str) {
+    use tauri::Manager;
+    let (app, id) = (app.clone(), id.to_string());
+    std::thread::spawn(move || {
+        let Some(db) = app.try_state::<DbConnection>() else { return };
+        for (s, secret) in connections(&db) {
+            let thread = db.0.lock().ok().and_then(|c| rows(&c, &s.id).into_iter().find(|h| h.terminal_id == id)).map(|h| h.thread);
+            if let Some(thread) = thread {
+                delete_topic(&db, &s, &secret, &id, thread);
+            }
+        }
+    });
+}
+
+/// The terminal's view in its topic: posted anew at the bottom (`fresh`,
+/// after the user typed) or edited in place.
+fn show<R: tauri::Runtime>(app: &AppHandle<R>, db: &DbConnection, s: &Stored, secret: &str, terminal: &str, fresh: bool) {
+    let Some(chat) = s.config.channel().map(str::to_string) else { return };
+    let Some(have) = db.0.lock().ok().and_then(|c| rows(&c, &s.id).into_iter().find(|h| h.terminal_id == terminal)) else { return };
+    let Some(info) = crate::terminals::list_terminals(app.clone()).unwrap_or_default().into_iter().find(|t| t.id == terminal) else { return };
+    let at = place(&projects(db), &info.cwd);
+    let tail = crate::terminals::get_terminal_tail(app.clone(), terminal.to_string()).unwrap_or_default();
+    let text = view_text(info.display_name.as_deref().unwrap_or(&info.title), &at, &tail);
+    if !fresh && have.view > 0 {
+        match call(s, secret, "editMessageText", json!({ "chat_id": chat, "message_id": have.view, "text": text, "parse_mode": "HTML", "reply_markup": markup(&keys(terminal)) })) {
+            Ok(_) => return,
+            Err(e) if e.contains("not modified") => return,
+            Err(_) => {}
+        }
+    }
+    if fresh && have.view > 0 {
+        let _ = call(s, secret, "deleteMessage", json!({ "chat_id": chat, "message_id": have.view }));
+    }
+    match call(s, secret, "sendMessage", json!({ "chat_id": chat, "message_thread_id": have.thread, "text": text, "parse_mode": "HTML", "disable_web_page_preview": true, "reply_markup": markup(&keys(terminal)) })) {
+        Ok(v) => {
+            if let Some(id) = v.get("result").and_then(|r| r.get("message_id")).and_then(Value::as_i64) {
+                if let Ok(c) = db.0.lock() {
+                    set_view(&c, &s.id, terminal, id);
+                }
+            }
+        }
+        // Deleted in the group: forgotten, and made again by the sync.
+        Err(e) if super::topics::gone(&e) => {
+            if let Ok(c) = db.0.lock() {
+                forget(&c, &s.id, terminal);
+            }
+            changed(app);
+        }
+        Err(e) => log::warn!("chat terminals: couldn't show {} — {e}", info.title),
+    }
+}
+
+fn show_later(app: &AppHandle, s: &Stored, secret: &str, terminal: String, after: Duration) {
+    use tauri::Manager;
+    let (app, s, secret) = (app.clone(), s.clone(), secret.to_string());
+    std::thread::spawn(move || {
+        std::thread::sleep(after);
+        if let Some(db) = app.try_state::<DbConnection>() {
+            show(&app, &db, &s, &secret, &terminal, true);
+        }
+    });
+}
+
+/// When each terminal last refreshed its view for waiting.
+static WAITED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+
+/// A terminal finished its turn and waits: its view is edited in place (no
+/// new message, no notification), at most every [`WAITING_EVERY`].
+pub fn waiting<R: tauri::Runtime>(app: &AppHandle<R>, id: &str) {
+    use tauri::Manager;
+    let due = WAITED.lock().map(|mut w| {
+        let map = w.get_or_insert_with(HashMap::new);
+        let due = map.get(id).is_none_or(|at| at.elapsed() >= WAITING_EVERY);
         if due {
-            map.insert(s.id.clone(), Instant::now());
+            map.insert(id.to_string(), Instant::now());
         }
         due
     });
     if !matches!(due, Ok(true)) {
         return;
     }
-    let Some(topic) = topic_of(db, s) else { return };
-    // One at a time: the tick and a change at once would post two boards.
-    static ONE: Mutex<()> = Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let machine = crate::bridge::session::machine_name(db);
-    let (rows, _) = rows(app);
-    let (text, buttons) = board(&machine, &rows, &projects(db));
-    let hash = format!("{:x}", board_hash(&text, &buttons));
-    let mut b = db.0.lock().ok().map(|c| load(&c, &s.id)).unwrap_or_default();
-    // Its terminal was closed (maybe while Hangar was off): the view goes.
-    if !b.selected.is_empty() && !rows.iter().any(|r| r.id == b.selected) {
-        drop_message(s, secret, b.view_message_id);
-        b.selected.clear();
-        b.view_message_id = 0;
-        if let Ok(c) = db.0.lock() {
-            let _ = store(&c, &s.id, &b);
-        }
-    }
-    if b.message_id > 0 && b.hash == hash && !force {
-        return;
-    }
-    match put(s, secret, topic, b.message_id, &text, &buttons) {
-        Ok(id) => {
-            if id != b.message_id {
-                if let Some(chat) = s.config.channel() {
-                    let _ = call(secret, "pinChatMessage", json!({ "chat_id": chat, "message_id": id, "disable_notification": true }));
-                }
-            }
-            b.message_id = id;
-            b.hash = hash;
-            if let Ok(c) = db.0.lock() {
-                let _ = store(&c, &s.id, &b);
-            }
-        }
-        Err(e) if super::topics::gone(&e) => {
-            super::topics::recover(db, s, secret, topic);
-        }
-        Err(e) => log::warn!("chat terminals: couldn't show the board — {e}"),
-    }
-}
-
-fn board_hash(text: &str, buttons: &[Vec<Button>]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    text.hash(&mut h);
-    buttons.hash(&mut h);
-    h.finish()
-}
-
-/// One terminal's view, posted or edited in place; it becomes the one
-/// typed into.
-pub fn show<R: tauri::Runtime>(app: &AppHandle<R>, db: &DbConnection, s: &Stored, secret: &str, terminal: &str) {
-    let Some(topic) = topic_of(db, s) else { return };
-    let (rows, _) = rows(app);
-    let Some(row) = rows.iter().find(|r| r.id == terminal) else {
-        say(s, secret, topic, "Esa terminal ya no está abierta.");
-        refresh(app, db, s, secret, true);
-        return;
-    };
-    let at = place(&projects(db), &row.cwd);
-    let tail = crate::terminals::get_terminal_tail(app.clone(), terminal.to_string()).unwrap_or_default();
-    let text = view_text(&row.name, &at, &tail);
-    let mut b = db.0.lock().ok().map(|c| load(&c, &s.id)).unwrap_or_default();
-    // Another terminal: its view replaces the old one, posted anew at the
-    // bottom; there's only ever one view.
-    let existing = if b.selected == terminal {
-        b.view_message_id
-    } else {
-        drop_message(s, secret, b.view_message_id);
-        0
-    };
-    match put(s, secret, topic, existing, &text, &keys(terminal)) {
-        Ok(id) => {
-            b.selected = terminal.to_string();
-            b.view_message_id = id;
-            if let Ok(c) = db.0.lock() {
-                let _ = store(&c, &s.id, &b);
-            }
-        }
-        Err(e) => log::warn!("chat terminals: couldn't show {} — {e}", row.name),
-    }
-}
-
-fn drop_message(s: &Stored, secret: &str, message: i64) {
-    if message <= 0 {
-        return;
-    }
-    let Some(chat) = s.config.channel() else { return };
-    // A bot can't always delete (too old): then it says so in place.
-    if call(secret, "deleteMessage", json!({ "chat_id": chat, "message_id": message })).is_err() {
-        let _ = call(secret, "editMessageText", json!({ "chat_id": chat, "message_id": message, "text": "⚫ Terminal cerrada en Hangar." }));
-    }
-}
-
-/// Set while a background sync is waiting to run (`changed`).
-static PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// How long a burst of changes (a launch restoring every terminal) waits
-/// before the one sync it adds up to.
-const SETTLE: Duration = Duration::from_millis(1500);
-
-/// A terminal opened or renamed in Hangar: Telegram follows, off the
-/// caller's thread. A burst of them is one sync.
-pub fn changed<R: tauri::Runtime>(app: &AppHandle<R>) {
-    use tauri::Manager;
-    if PENDING.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return;
-    }
-    let app = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(SETTLE);
-        PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
-        let Some(db) = app.try_state::<DbConnection>() else { return };
-        let all = db.0.lock().ok().and_then(|c| super::stored(&c).ok()).unwrap_or_default();
-        for s in all.into_iter().filter(|s| s.enabled && super::topics::on(&s.kind, &s.config) && super::replies::linked_user(&s.config).is_some()) {
-            let Ok(secret) = crate::credential_vault::get(&s.credential_ref) else { continue };
-            refresh(&app, &db, &s, &secret, true);
-        }
-    });
-}
-
-/// A terminal closed in Hangar: off the board now, and its view deleted.
-/// (The other way never happens: nothing done in Telegram closes a terminal.)
-pub fn terminal_closed<R: tauri::Runtime>(app: &AppHandle<R>, id: &str) {
-    use tauri::Manager;
     let (app, id) = (app.clone(), id.to_string());
     std::thread::spawn(move || {
         let Some(db) = app.try_state::<DbConnection>() else { return };
-        let all = db.0.lock().ok().and_then(|c| super::stored(&c).ok()).unwrap_or_default();
-        for s in all.into_iter().filter(|s| s.enabled && super::topics::on(&s.kind, &s.config)) {
-            let Ok(secret) = crate::credential_vault::get(&s.credential_ref) else { continue };
-            let mut b = db.0.lock().ok().map(|c| load(&c, &s.id)).unwrap_or_default();
-            if b.message_id == 0 {
-                continue;
-            }
-            if b.selected == id {
-                drop_message(&s, &secret, b.view_message_id);
-                b.selected.clear();
-                b.view_message_id = 0;
-                if let Ok(c) = db.0.lock() {
-                    let _ = store(&c, &s.id, &b);
-                }
-            }
-            refresh(&app, &db, &s, &secret, true);
+        for (s, secret) in connections(&db) {
+            show(&app, &db, &s, &secret, &id, false);
         }
     });
 }
 
-fn show_later(app: &AppHandle, s: &Stored, secret: &str, terminal: String) {
-    use tauri::Manager;
-    let (app, s, secret) = (app.clone(), s.clone(), secret.to_string());
-    std::thread::spawn(move || {
-        std::thread::sleep(ANSWER_AFTER);
-        if let Some(db) = app.try_state::<DbConnection>() {
-            show(&app, &db, &s, &secret, &terminal);
-        }
-    });
-}
-
-/// A button of this topic.
-pub fn on_button(app: &AppHandle, db: &DbConnection, s: &Stored, secret: &str, data: &str) {
-    match press(data) {
-        Some(Press::Refresh) => refresh(app, db, s, secret, true),
-        Some(Press::Pick(id)) => show(app, db, s, secret, id),
-        Some(Press::Key("view", id)) => show(app, db, s, secret, id),
-        Some(Press::Key(key, id)) => {
-            let Some(typed) = bytes(key) else { return };
-            match crate::terminals::write_terminal(app.clone(), id.to_string(), typed.to_string()) {
-                Ok(()) => show_later(app, s, secret, id.to_string()),
-                Err(e) => {
-                    if let Some(topic) = topic_of(db, s) {
-                        say(s, secret, topic, &format!("No llegó a la terminal: {e}"));
-                    }
-                }
-            }
-        }
-        None => {}
+fn say(s: &Stored, secret: &str, thread: i64, text: &str) {
+    if let Some(chat) = s.config.channel() {
+        let _ = call(s, secret, "sendMessage", json!({ "chat_id": chat, "message_thread_id": thread, "text": super::telegram::escape(text) }));
     }
 }
 
-/// Text written in this topic: typed into the terminal picked.
-pub fn on_text(app: &AppHandle, db: &DbConnection, s: &Stored, secret: &str, text: &str) {
-    let Some(topic) = topic_of(db, s) else { return };
-    let selected = db.0.lock().ok().map(|c| load(&c, &s.id).selected).unwrap_or_default();
-    let open = rows(app).0;
-    let Some(row) = open.iter().find(|r| r.id == selected) else {
-        say(s, secret, topic, "Elige una terminal en el panel fijado (📌) y escribe de nuevo.");
-        refresh(app, db, s, secret, true);
-        return;
-    };
-    match crate::terminals::send_line_to_terminal(app, &row.id, unquote(text)) {
-        Ok(()) => show_later(app, s, secret, row.id.clone()),
-        Err(e) => say(s, secret, topic, &format!("No llegó a {}: {e}", row.name)),
+/// A key pressed under a terminal's view.
+pub fn on_button(app: &AppHandle, s: &Stored, secret: &str, data: &str) {
+    let Some(Press::Key(key, id)) = press(data) else { return };
+    let id = id.to_string();
+    if key == "view" {
+        return show_later(app, s, secret, id, Duration::ZERO);
+    }
+    let Some(typed) = bytes(key) else { return };
+    match crate::terminals::write_terminal(app.clone(), id.clone(), typed.to_string()) {
+        Ok(()) => show_later(app, s, secret, id, ANSWER_AFTER),
+        Err(e) => log::info!("chat terminals: a key didn't reach {id} — {e}"),
+    }
+}
+
+/// Text written in a terminal's topic: typed into it.
+pub fn on_text(app: &AppHandle, s: &Stored, secret: &str, thread: i64, terminal: &str, text: &str) {
+    match crate::terminals::send_line_to_terminal(app, terminal, unquote(text)) {
+        Ok(()) => show_later(app, s, secret, terminal.to_string(), ANSWER_AFTER),
+        Err(e) => {
+            let (s, secret, msg) = (s.clone(), secret.to_string(), format!("No llegó a la terminal: {e}"));
+            std::thread::spawn(move || say(&s, &secret, thread, &msg));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn row(id: &str, name: &str, cwd: &str, state: TerminalState) -> Row {
-        Row { id: id.into(), name: name.into(), cwd: cwd.into(), state }
-    }
-
-    #[test]
-    fn the_board_groups_by_project_and_puts_who_waits_first() {
-        let projects = vec![("tms".to_string(), "/w/tms".to_string()), ("api".to_string(), "/w/tms/api".to_string()), ("fleet".to_string(), "/w/fleet".to_string())];
-        let rows = vec![
-            row("a", "build", "/w/tms", TerminalState::Idle),
-            row("b", "dev <tms>", "/w/tms/src", TerminalState::Waiting),
-            row("c", "server", "/w/tms/api", TerminalState::Working),
-            row("d", "zsh", "/tmp", TerminalState::Exited),
-        ];
-        let (text, buttons) = board("Mac", &rows, &projects);
-        assert!(text.starts_with("<b>🗂 Terminales · Mac</b>\n4 abiertas · 1 te esperan."), "{text}");
-        let tms = text.find("📁 tms").unwrap();
-        assert!(text[tms..].find("🟠 dev &lt;tms&gt;").unwrap() < text[tms..].find("⚪ build").unwrap(), "waiting first, escaped: {text}");
-        assert!(text.contains("📁 api</b>\n🟢 server"), "the deepest project wins: {text}");
-        assert!(!text.contains("📁 fleet"), "a project with nothing open isn't listed");
-        assert!(text.contains("<b>📂 tmp</b>\n⚫ zsh"), "outside every project: its folder");
-        assert!(text.find("📁 tms").unwrap() < text.find("📁 api").unwrap() && text.find("📁 api").unwrap() < text.find("📂 tmp").unwrap(), "projects in the user's order, folders last");
-        assert_eq!(buttons.len(), 5);
-        assert_eq!(buttons[0][0], ("🟠 tms › dev <tms>".to_string(), "term:b".to_string()), "the project comes first");
-        assert_eq!(buttons[3][0].0, "⚫ 📂 tmp › zsh");
-        assert_eq!(buttons.last().unwrap()[0].1, REFRESH);
-        assert!(buttons.iter().flatten().all(|(_, data)| data.len() <= 64));
-    }
 
     #[test]
     fn a_terminal_always_says_where_it_works() {
@@ -551,54 +602,66 @@ mod tests {
         assert_eq!(place(&projects, "/w/tmsx"), "📂 tmsx", "a sibling folder isn't inside");
         assert_eq!(place(&projects, "/Users/me/Downloads/"), "📂 Downloads");
         assert_eq!(place(&[], "/"), "📂 /");
-        let long = button_label(TerminalState::Working, "tms-server", "a terminal with a very very very long name indeed");
-        assert!(long.starts_with("🟢 tms-server › a terminal") && long.ends_with('…') && long.chars().count() <= 60, "{long}");
+        assert_eq!(topic_name("tms-server", "Dev TMS"), "⌨ tms-server · Dev TMS");
+        assert_eq!(topic_name("p", &"x".repeat(300)).chars().count(), 128);
     }
 
     #[test]
-    fn a_long_board_stays_within_telegram_s_limits() {
-        let rows: Vec<Row> = (0..300).map(|i| row(&format!("{i:036}"), &format!("terminal número {i} con un nombre largo"), "/x", TerminalState::Idle)).collect();
-        let (text, buttons) = board("Mac", &rows, &[]);
-        assert!(text.len() <= 4096 && text.ends_with("en la elegida.</i>"));
-        assert!(buttons.len() <= 100);
-        assert_eq!(board("Mac", &[], &[]).0.lines().nth(1), Some("No hay terminales abiertas."));
+    fn the_topics_follow_the_open_terminals_and_wait_for_the_restore() {
+        let want = vec![Want { id: "a".into(), name: "⌨ p · a".into() }, Want { id: "b".into(), name: "⌨ p · B2".into() }];
+        let have = vec![
+            Have { terminal_id: "b".into(), thread: 20, name: "⌨ p · b".into(), view: 0 },
+            Have { terminal_id: "gone".into(), thread: 30, name: "⌨ p · old".into(), view: 0 },
+        ];
+        let before = plan(&want, &have, false);
+        assert_eq!(before, vec![Step::Rename { thread: 20, name: "⌨ p · B2".into() }], "nothing made or deleted before the restore");
+        let after = plan(&want, &have, true);
+        assert_eq!(
+            after,
+            vec![Step::Create { terminal_id: "a".into(), name: "⌨ p · a".into() }, Step::Rename { thread: 20, name: "⌨ p · B2".into() }, Step::Delete { terminal_id: "gone".into(), thread: 30 }]
+        );
+        assert!(plan(&want[..1], &[Have { terminal_id: "a".into(), thread: 5, name: "⌨ p · a".into(), view: 9 }], true).is_empty(), "nothing to do");
     }
 
     #[test]
-    fn buttons_and_keys_say_what_they_do() {
+    fn a_topic_follows_its_terminal_reopened_under_a_new_id() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!("CREATE TABLE chat_connections (id TEXT PRIMARY KEY); INSERT INTO chat_connections VALUES ('c1'); {DDL}")).unwrap();
+        remember(&conn, "c1", "old", 44, "⌨ p · zsh").unwrap();
+        set_view(&conn, "c1", "old", 7);
+        moved_rows(&conn, "old", "new");
+        assert_eq!(rows(&conn, "c1"), vec![Have { terminal_id: "new".into(), thread: 44, name: "⌨ p · zsh".into(), view: 7 }]);
+        assert_eq!(terminal_of_thread(&conn, "c1", 44).as_deref(), Some("new"));
+        forget(&conn, "c1", "new");
+        assert!(rows(&conn, "c1").is_empty());
+    }
+
+    #[test]
+    fn telegram_is_paced_and_its_wait_is_honoured() {
+        let now = Instant::now();
+        let mut calls: VecDeque<Instant> = VecDeque::new();
+        assert_eq!(wait_for(&calls, now), Duration::ZERO);
+        for i in 0..PER_MINUTE {
+            calls.push_back(now - Duration::from_secs(50) + Duration::from_secs(i as u64));
+        }
+        let wait = wait_for(&calls, now);
+        assert!(wait > Duration::from_secs(9) && wait <= Duration::from_secs(10), "{wait:?}");
+        assert_eq!(retry_after(r#"Telegram rate-limited the message — it will go with the next one ({"ok":false,"error_code":429,"description":"Too Many Requests: retry after 17","parameters":{"retry_after":17}})"#), Some(17));
+        assert_eq!(retry_after("no number"), None);
+    }
+
+    #[test]
+    fn keys_say_what_they_type_and_the_view_shows_the_last_lines() {
         let id = "0b4c6a1e-9f8e-4d2a-b1c3-123456789abc";
-        assert_eq!(press(&format!("term:{id}")), Some(Press::Pick(id)));
-        assert_eq!(press(REFRESH), Some(Press::Refresh));
         assert_eq!(press(&format!("tk:enter:{id}")), Some(Press::Key("enter", id)));
         assert_eq!(press(&format!("tk:view:{id}")), Some(Press::Key("view", id)));
         assert_eq!(press("tk:rm:x"), None);
-        assert_eq!(press("y:123"), None);
-        assert_eq!(bytes("enter"), Some("\r"));
-        assert_eq!(bytes("esc"), Some("\x1b"));
+        assert_eq!(press("term:x"), None, "the old board's buttons do nothing");
         assert_eq!(bytes("ctrlc"), Some("\x03"));
         assert!(keys(id).iter().flatten().all(|(_, data)| data.len() <= 64 && press(data).is_some()));
-    }
-
-    #[test]
-    fn the_view_shows_the_last_lines_and_types_only_what_was_written() {
         let tail = (1..=40).map(|i| format!("\x1b[32mline {i}\x1b[0m <x>")).collect::<Vec<_>>().join("\r\n");
         let v = view_text("dev", "tms", &tail);
         assert!(v.starts_with("<b>🖥 dev</b> · tms\n<pre>line 16 &lt;x&gt;"), "{v}");
-        assert!(v.contains("line 40") && !v.contains("line 15 ") && !v.contains('\x1b'));
-        assert!(view_text("zsh", "📂 Downloads", "").starts_with("<b>🖥 zsh</b> · 📂 Downloads\n<pre>(sin salida aún)"));
         assert_eq!(unquote("(respondiendo a «$ ls») git status"), "git status");
-        assert_eq!(unquote("git status"), "git status");
-    }
-
-    #[test]
-    fn the_board_s_row_is_kept_per_connection() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(&format!("CREATE TABLE chat_connections (id TEXT PRIMARY KEY); INSERT INTO chat_connections VALUES ('c1'); {DDL}")).unwrap();
-        assert_eq!(load(&conn, "c1"), Board::default());
-        let b = Board { message_id: 7, selected: "t1".into(), view_message_id: 9, hash: "h".into() };
-        store(&conn, "c1", &b).unwrap();
-        assert_eq!(load(&conn, "c1"), b);
-        forget(&conn, "c1");
-        assert_eq!(load(&conn, "c1"), Board::default());
     }
 }

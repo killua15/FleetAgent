@@ -2247,6 +2247,9 @@ pub async fn terminal_branches<R: Runtime>(app: AppHandle<R>) -> Result<HashMap<
 }
 
 struct PersistedTerminal {
+    /// Its id last run: the new terminal takes over what hung on it (its
+    /// Telegram topic).
+    id: String,
     target_kind: String,
     source_id: String,
     account_id: Option<String>,
@@ -2292,11 +2295,12 @@ fn restore_terminals_blocking<R: Runtime>(app: AppHandle<R>, cols: u16, rows: u1
         let db = app.state::<DbConnection>();
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
-            .prepare("SELECT target_kind, source_id, account_id, session_uuid, display_name, minimized, auto_continue, agent_id, read_only, card_id, desk_project_id FROM open_terminals ORDER BY created_at ASC")
+            .prepare("SELECT target_kind, source_id, account_id, session_uuid, display_name, minimized, auto_continue, agent_id, read_only, card_id, desk_project_id, id FROM open_terminals ORDER BY created_at ASC")
             .map_err(|e| e.to_string())?;
         let collected: Vec<PersistedTerminal> = stmt
             .query_map([], |r| {
                 Ok(PersistedTerminal {
+                    id: r.get(11)?,
                     target_kind: r.get(0)?,
                     source_id: r.get(1)?,
                     account_id: r.get(2)?,
@@ -2330,6 +2334,8 @@ fn restore_terminals_blocking<R: Runtime>(app: AppHandle<R>, cols: u16, rows: u1
         // Code's own wait is lost, so this is when it matters most.
         match open_terminal_with(app.clone(), target, row.account_id.clone(), init, session_uuid, None, cols, rows, row.auto_continue, agent) {
             Ok(mut info) => {
+                // Its Telegram topic follows it to the new id.
+                crate::chat::terminals::moved(&app, &row.id, &info.id);
                 // The name the user gave this panel is part of what "restore"
                 // means — without it, three panels on one project come back
                 // indistinguishable.
@@ -2348,6 +2354,8 @@ fn restore_terminals_blocking<R: Runtime>(app: AppHandle<R>, cols: u16, rows: u1
             Err(e) => log::info!("restore: skipping terminal for {} ({}): {e}", row.target_kind, row.source_id),
         }
     }
+    // What wasn't reopened has no terminal any more: its topic may go now.
+    crate::chat::terminals::restored_now(&app);
     Ok(restored)
 }
 
@@ -2508,6 +2516,8 @@ fn reopen_with_account_inner<R: Runtime>(app: AppHandle<R>, id: String, account_
     // they had rather than losing both. `session_uuid` carries the conversation
     // when `plan_conversation_handoff` set up a resume.
     let info = open_terminal_blocking(app.clone(), target, Some(account_id.clone()), init, session_uuid, None, cols, rows)?;
+    // The same panel on another account: its Telegram topic stays.
+    crate::chat::terminals::moved(&app, &id, &info.id);
     close_terminal(app.clone(), id)?;
 
     // Best-effort ledger write — the user already has their new terminal, so a
@@ -2858,6 +2868,10 @@ pub fn tick_terminal_states<R: Runtime>(app: &AppHandle<R>) {
         record_terminal_usage(app, &info);
         learn_assigned_session_id(app, &id, &info);
         emit_state(app, &id, TerminalState::Waiting, agent_title.clone());
+        // Its Telegram topic shows where it stopped (edited, no new message).
+        if info.agent.is_none() {
+            crate::chat::terminals::waiting(app, &id);
+        }
         // A queued run finishes when its agent stops talking — the only
         // completion signal available from outside the CLI.
         crate::run_queue::note_terminal_waiting(app, &id);
@@ -3025,6 +3039,7 @@ fn relaunch_terminal<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<Termina
         map.get(id).ok_or_else(|| format!("no terminal with id {id}"))?.info.clone()
     };
     let row = PersistedTerminal {
+        id: id.to_string(),
         target_kind: kind_name(old.kind).to_string(),
         source_id: old.source_id.clone(),
         account_id: old.account_id.clone(),
@@ -3043,6 +3058,8 @@ fn relaunch_terminal<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<Termina
     // Open before closing, like an account switch: if the new one can't start,
     // the user keeps the one they had.
     let mut info = open_terminal_with(app.clone(), target, old.account_id.clone(), init, session_uuid, None, 80, 24, old.auto_continue, agent)?;
+    // The same panel, relaunched: its Telegram topic stays.
+    crate::chat::terminals::moved(app, id, &info.id);
     close_terminal(app.clone(), id.to_string())?;
     if let Some(name) = old.display_name {
         let _ = rename_terminal(app.clone(), info.id.clone(), name.clone());
@@ -5515,7 +5532,7 @@ mod tests {
     fn restore_starts_a_plain_shell_when_there_was_no_account() {
         let app = tauri::test::mock_app();
         app.manage(crate::db::DbConnection(Mutex::new(seed())));
-        let row = PersistedTerminal { target_kind: "project".into(), source_id: "proj1".into(), account_id: None, session_uuid: None, display_name: None, minimized: false, auto_continue: false, agent_id: None, read_only: false, card_id: None, desk_project_id: None };
+        let row = PersistedTerminal { id: "t0".into(), target_kind: "project".into(), source_id: "proj1".into(), account_id: None, session_uuid: None, display_name: None, minimized: false, auto_continue: false, agent_id: None, read_only: false, card_id: None, desk_project_id: None };
         assert_eq!(decide_restore_init(app.handle(), &row), (None, None));
     }
 
@@ -5539,11 +5556,11 @@ mod tests {
         let handle = app.handle();
 
         // Transcript present → resume that exact session.
-        let with = PersistedTerminal { target_kind: "project".into(), source_id: "proj1".into(), account_id: Some("accR".into()), session_uuid: Some(uuid.into()), display_name: None , minimized: false, auto_continue: false, agent_id: None, read_only: false, card_id: None, desk_project_id: None };
+        let with = PersistedTerminal { id: "t1".into(), target_kind: "project".into(), source_id: "proj1".into(), account_id: Some("accR".into()), session_uuid: Some(uuid.into()), display_name: None , minimized: false, auto_continue: false, agent_id: None, read_only: false, card_id: None, desk_project_id: None };
         assert_eq!(decide_restore_init(handle, &with), (Some(InitCommand::Resume), Some(uuid.to_string())));
 
         // Same account, a session id with no transcript on disk → fresh start.
-        let without = PersistedTerminal { target_kind: "project".into(), source_id: "proj1".into(), account_id: Some("accR".into()), session_uuid: Some("no-such-uuid".into()), display_name: None , minimized: false, auto_continue: false, agent_id: None, read_only: false, card_id: None, desk_project_id: None };
+        let without = PersistedTerminal { id: "t2".into(), target_kind: "project".into(), source_id: "proj1".into(), account_id: Some("accR".into()), session_uuid: Some("no-such-uuid".into()), display_name: None , minimized: false, auto_continue: false, agent_id: None, read_only: false, card_id: None, desk_project_id: None };
         assert_eq!(decide_restore_init(handle, &without), (Some(InitCommand::Start), None));
 
         let _ = std::fs::remove_dir_all(&cfg);

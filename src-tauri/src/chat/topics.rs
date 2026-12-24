@@ -27,7 +27,8 @@ pub const DDL: &str = "CREATE TABLE IF NOT EXISTS chat_topics (
 /// group, each Hangar keeps to its own topics.
 pub const MACHINE: &str = "@machine";
 
-/// This PC's terminals topic, «🗂 Terminales · <PC>» (`chat::terminals`).
+/// The single «🗂 Terminales» topic of 0.27: gone since each terminal has
+/// its own (`chat::terminals`), and removed when found.
 pub const TERMINALS: &str = "@terminals";
 
 /// This PC's topic, with its chief: «🖥 David's MacBook Pro · Boss-TMS».
@@ -70,13 +71,10 @@ pub fn recover(db: &crate::db::DbConnection, s: &Stored, secret: &str, thread: i
         (owner, was, chief, agent_name)
     };
     log::info!("chat topics: «{was}» was deleted in Telegram — making it again");
-    let made = if owner == TERMINALS {
-        if let Ok(c) = db.0.lock() {
-            super::terminals::forget(&c, &s.id);
-        }
-        let machine = crate::bridge::session::machine_name(db);
-        create(db, s, secret, TERMINALS, &super::terminals::title(&machine))
-    } else if owner == MACHINE {
+    if owner == TERMINALS {
+        return None;
+    }
+    let made = if owner == MACHINE {
         let machine = crate::bridge::session::machine_name(db);
         create(db, s, secret, MACHINE, &machine_title(&machine, chief.as_deref())).inspect(|id| {
             let hello = super::Message { title: format!("Hangar · {machine}"), body: welcome(chief.as_deref()), footer: super::dispatch::footer(&machine), buttons: None, topic: Some(*id) };
@@ -145,7 +143,7 @@ pub fn welcome(chief: Option<&str>) -> String {
         None => "Este PC aún no tiene jefe: crea un agente de tipo «jefe» en Hangar › Agentes para hablar conmigo aquí.".to_string(),
     };
     format!(
-        "Soy el Hangar de este PC. Escríbeme aquí lo que quieras: «¿cómo está todo?», «¿qué espera por mí?», «para todo» o «reanuda», «haz una ronda», «¿cuánta cuota me queda?», «abre la mesa de Dev TMS».\n{who}\nLos permisos se aprueban solo con los botones ✅/❌. Cada agente tiene su tema, y en «🗂 Terminales» ves tus terminales y escribes en ellas. Lo que escribas en General no lo lee ningún PC."
+        "Soy el Hangar de este PC. Escríbeme aquí lo que quieras: «¿cómo está todo?», «¿qué espera por mí?», «para todo» o «reanuda», «haz una ronda», «¿cuánta cuota me queda?», «abre la mesa de Dev TMS».\n{who}\nLos permisos se aprueban solo con los botones ✅/❌. Cada agente tiene su tema, y cada terminal también («⌨ proyecto · terminal»): lo que escribas en el tema de una terminal se teclea en ella. Lo que escribas en General no lo lee ningún PC."
     )
 }
 
@@ -231,10 +229,10 @@ pub fn ensure_all(db: &crate::db::DbConnection, s: &Stored, secret: &str) -> Res
     if !on(&s.kind, &s.config) {
         return Ok(0);
     }
-    let (has_machine, has_terminals, chief, todo) = {
+    let (has_machine, chief, todo) = {
         let c = db.0.lock().map_err(|e| e.to_string())?;
         let chief = crate::agents::chief::chief(&c).ok().flatten().map(|a| a.name);
-        (machine_thread(&c, &s.id).is_some(), thread_of(&c, &s.id, TERMINALS).is_some(), chief, missing(&c, &s.id)?)
+        (machine_thread(&c, &s.id).is_some(), chief, missing(&c, &s.id)?)
     };
     let mut made = 0;
     if !has_machine {
@@ -250,14 +248,6 @@ pub fn ensure_all(db: &crate::db::DbConnection, s: &Stored, secret: &str) -> Res
             }
             Err(e) => log::warn!("chat topics: couldn't greet in {}'s topic — {e}", machine),
         }
-        made += 1;
-    }
-    if !has_terminals {
-        let machine = crate::bridge::session::machine_name(db);
-        if let Ok(c) = db.0.lock() {
-            super::terminals::forget(&c, &s.id);
-        }
-        create(db, s, secret, TERMINALS, &super::terminals::title(&machine)).map_err(|e| explain(&e))?;
         made += 1;
     }
     for (id, name) in &todo {

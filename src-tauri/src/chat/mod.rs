@@ -42,7 +42,9 @@ pub fn ensure_tables(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(DDL).map_err(|e| format!("could not create chat_connections: {e}"))?;
     conn.execute_batch(replies::DDL).map_err(|e| format!("could not create chat_threads: {e}"))?;
     conn.execute_batch(topics::DDL).map_err(|e| format!("could not create chat_topics: {e}"))?;
-    conn.execute_batch(terminals::DDL).map_err(|e| format!("could not create chat_terminal_board: {e}"))
+    conn.execute_batch(terminals::DDL).map_err(|e| format!("could not create chat_terminal_topics: {e}"))?;
+    terminals::started();
+    Ok(())
 }
 
 /// What can be announced. `factory` and `account` come from targets and the
