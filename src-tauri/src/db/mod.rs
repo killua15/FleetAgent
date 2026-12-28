@@ -484,7 +484,30 @@ const MIGRATIONS: &[Migration] = &[
         run: chief_start_now,
         transactional: true,
     },
+    Migration {
+        version: 67,
+        name: "pr_comment_threads",
+        run: pr_comment_threads,
+        transactional: true,
+    },
 ];
+
+/// The PR inbox sorted by what waits on you: each comment says its thread,
+/// whether a bot wrote it, whether the forge marks its thread resolved, and
+/// whether it answers you on someone else's pull request.
+fn pr_comment_threads(conn: &Connection) -> Result<(), String> {
+    for (column, ddl) in [
+        ("thread_id", "ALTER TABLE pr_review_comments ADD COLUMN thread_id TEXT;"),
+        ("is_bot", "ALTER TABLE pr_review_comments ADD COLUMN is_bot INTEGER NOT NULL DEFAULT 0;"),
+        ("thread_resolved", "ALTER TABLE pr_review_comments ADD COLUMN thread_resolved INTEGER NOT NULL DEFAULT 0;"),
+        ("reply_to_me", "ALTER TABLE pr_review_comments ADD COLUMN reply_to_me INTEGER NOT NULL DEFAULT 0;"),
+    ] {
+        if !has_column(conn, "pr_review_comments", column)? {
+            conn.execute_batch(ddl).map_err(|e| format!("could not add pr_review_comments.{column}: {e}"))?;
+        }
+    }
+    Ok(())
+}
 
 /// «Start it now» (a chief's proposal the user approves with one ✅): the
 /// card opens at once, whatever its queue and dependencies say.

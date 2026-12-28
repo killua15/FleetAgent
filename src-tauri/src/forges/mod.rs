@@ -271,7 +271,7 @@ impl RepoRef {
 /// other source had already advanced that watermark. Identity-based dedup has
 /// no such blind spot: a comment is new exactly when Hangar has never persisted
 /// its id before.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct RawPrComment {
     pub external_id: String,
     pub author: String,
@@ -279,6 +279,28 @@ pub struct RawPrComment {
     pub created_at: String,
     pub path: Option<String>,
     pub line: Option<i64>,
+    /// The forge's thread it belongs to (a GitHub review thread). `None` for
+    /// the conversation, and for GitLab notes, grouped by `path:line` instead.
+    pub thread_id: Option<String>,
+    /// Written by a bot or CI (GitHub's `Bot` actor, or a bot-shaped login).
+    pub bot: bool,
+    /// Its thread is marked resolved on the forge.
+    pub resolved: bool,
+}
+
+/// Whether a login belongs to a bot or CI rather than a person: GitHub Apps
+/// (`renovate[bot]`), GitLab project and group access tokens
+/// (`project_42_bot_…`), and the usual reviewers-by-machine.
+pub fn is_bot_login(login: &str) -> bool {
+    let l = login.to_ascii_lowercase();
+    if l.ends_with("[bot]") || l.ends_with("-bot") || l.ends_with("_bot") {
+        return true;
+    }
+    if (l.starts_with("project_") || l.starts_with("group_")) && l.contains("_bot") {
+        return true;
+    }
+    const KNOWN: [&str; 12] = ["dependabot", "renovate", "github-actions", "codecov", "sonarcloud", "sonarqubecloud", "coderabbitai", "gitlab-bot", "ghost", "copilot", "vercel", "netlify"];
+    KNOWN.contains(&l.as_str())
 }
 
 /// Either the comments already in hand or what it takes to go and get them.

@@ -338,3 +338,111 @@
     padding: 16px 18px 12px;
   }
 }
+
+/* ---- sections: what waits on you ---- */
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.sectionHead {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  padding: 4px 0;
+  color: var(--txt);
+  text-align: left;
+}
+
+.sectionCaret {
+  font-size: 11px;
+  color: var(--dim);
+  width: 12px;
+}
+
+.sectionName {
+  font: 600 13.5px var(--font-ui);
+  color: var(--ink);
+}
+
+.sectionHint {
+  font: 500 11px var(--font-ui);
+  color: var(--dim);
+}
+
+/* ---- where a PR is worked on ---- */
+.chipLive,
+.chipNone {
+  flex: none;
+  font: 600 10.5px var(--font-mono);
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.chipLive {
+  border: 1px solid var(--grn);
+  background: var(--grnD);
+  color: var(--grn);
+  cursor: pointer;
+}
+
+.chipNone {
+  border: 1px dashed var(--line2);
+  color: var(--dim);
+}
+
+.replyBadge {
+  font: 600 10px var(--font-mono);
+  color: var(--acc);
+  background: var(--accD);
+  padding: 1px 7px;
+  border-radius: 999px;
+}
+
+/* ---- threads ---- */
+.thread,
+.threadResolved {
+  border-bottom: 1px solid var(--line);
+}
+
+.threadResolved {
+  opacity: 0.55;
+}
+
+.threadHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px 0;
+}
+
+.threadGeneral {
+  font: 600 10.5px var(--font-mono);
+  color: var(--mut);
+}
+
+.threadState {
+  font: 500 10px var(--font-mono);
+  color: var(--grn);
+}
+
+.botToggle {
+  border: none;
+  border-top: 1px solid var(--line);
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  padding: 9px 14px;
+  font: 500 11.5px var(--font-ui);
+  color: var(--dim);
+}
+
+.botToggle:hover {
+  color: var(--txt);
+}

@@ -458,7 +458,7 @@ pub struct PullRequestPreview {
 /// reaches the frontend (banner, poller event, inbox screen) has one, so
 /// "send"/"dismiss" always act on a real row instead of trusting
 /// client-supplied text.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PrComment {
     pub id: String,
@@ -467,6 +467,18 @@ pub struct PrComment {
     pub created_at: String,
     pub path: Option<String>,
     pub line: Option<i64>,
+    /// The forge's thread; `None` for the conversation.
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    /// Written by a bot or CI: folded away, and never «returned to you».
+    #[serde(default)]
+    pub bot: bool,
+    /// Its thread is resolved on the forge.
+    #[serde(default)]
+    pub resolved: bool,
+    /// An answer to you, in a thread of someone else's pull request.
+    #[serde(default)]
+    pub reply_to_me: bool,
 }
 
 /// One open PR (with its still-pending review comments) inside a project's
@@ -480,6 +492,9 @@ pub struct PrInboxEntry {
     pub session_id: Option<String>,
     pub session_name: Option<String>,
     pub comments: Vec<PrComment>,
+    /// Where it goes in the inbox: `returned`, `review`, `waiting`, `other`
+    /// (`commands::pull_requests::section_of`).
+    pub section: String,
 }
 
 /// When one forge instance was last polled for open PRs.

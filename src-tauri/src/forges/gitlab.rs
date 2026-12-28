@@ -324,9 +324,14 @@ pub(crate) fn parse_notes(notes: &Value) -> Vec<RawPrComment> {
             if body.trim().is_empty() {
                 return None;
             }
+            let author = n.pointer("/author/username").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
             Some(RawPrComment {
                 external_id: n.get("id").and_then(|v| v.as_i64()).map(|id| id.to_string()).unwrap_or_default(),
-                author: n.pointer("/author/username").and_then(|v| v.as_str()).unwrap_or("unknown").to_string(),
+                bot: super::is_bot_login(&author) || n.pointer("/author/bot").and_then(|v| v.as_bool()).unwrap_or(false),
+                author,
+                // A resolvable diff note says whether its discussion is settled.
+                resolved: n.get("resolved").and_then(|v| v.as_bool()).unwrap_or(false),
+                thread_id: None,
                 body,
                 created_at: n.get("created_at").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                 path: n

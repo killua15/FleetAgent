@@ -544,12 +544,19 @@ fn check_pr_comments_with(db: &DbConnection, pr: PullRequestInfo, facts: Result<
         let now = Utc::now().to_rfc3339();
         for raw in new_from_others {
             let id = Uuid::new_v4().to_string();
-            conn.execute(
-                "INSERT INTO pr_review_comments (id, pull_request_id, author, body, comment_created_at, path, line, external_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![id, pr.id, raw.author, raw.body, raw.created_at, raw.path, raw.line, raw.external_id, now],
-            )
-            .map_err(|e| e.to_string())?;
-            persisted.push(PrComment { id, author: raw.author, body: raw.body, created_at: raw.created_at, path: raw.path, line: raw.line });
+            insert_comment(&conn, &id, &pr.id, &raw, false, &now)?;
+            persisted.push(PrComment {
+                id,
+                author: raw.author,
+                body: raw.body,
+                created_at: raw.created_at,
+                path: raw.path,
+                line: raw.line,
+                thread_id: raw.thread_id,
+                bot: raw.bot,
+                resolved: raw.resolved,
+                reply_to_me: false,
+            });
         }
         // `last_comment_seen_at` is now just "last time this PR was
         // successfully checked" — dedup no longer depends on it.
@@ -561,6 +568,68 @@ fn check_pr_comments_with(db: &DbConnection, pr: PullRequestInfo, facts: Result<
     }
 
     Ok(persisted)
+}
+
+/// One comment kept for the inbox.
+fn insert_comment(conn: &rusqlite::Connection, id: &str, pr_id: &str, raw: &RawPrComment, reply_to_me: bool, now: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO pr_review_comments (id, pull_request_id, author, body, comment_created_at, path, line, external_id, created_at, thread_id, is_bot, thread_resolved, reply_to_me)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![id, pr_id, raw.author, raw.body, raw.created_at, raw.path, raw.line, raw.external_id, now, raw.thread_id, raw.bot, raw.resolved, reply_to_me],
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// What a comment row reads back as, from `COMMENT_COLUMNS` starting at `at`.
+const COMMENT_COLUMNS: &str = "id, author, body, comment_created_at, path, line, thread_id, is_bot, thread_resolved, reply_to_me";
+
+fn comment_from_row(row: &rusqlite::Row, at: usize) -> rusqlite::Result<PrComment> {
+    Ok(PrComment {
+        id: row.get(at)?,
+        author: row.get(at + 1)?,
+        body: row.get(at + 2)?,
+        created_at: row.get(at + 3)?,
+        path: row.get(at + 4)?,
+        line: row.get(at + 5)?,
+        thread_id: row.get(at + 6)?,
+        bot: row.get::<_, Option<bool>>(at + 7)?.unwrap_or(false),
+        resolved: row.get::<_, Option<bool>>(at + 8)?.unwrap_or(false),
+        reply_to_me: row.get::<_, Option<bool>>(at + 9)?.unwrap_or(false),
+    })
+}
+
+/// On someone else's pull request, what answers you: in each thread where
+/// you wrote, what others wrote after you. The rest of their review is theirs
+/// — not a queue of yours.
+fn replies_to_me(all: &[RawPrComment], me: &str) -> Vec<RawPrComment> {
+    let mut out = Vec::new();
+    for c in all {
+        let Some(thread) = &c.thread_id else { continue };
+        if c.author == me || c.bot {
+            continue;
+        }
+        let mine_before = all.iter().any(|m| m.thread_id.as_ref() == Some(thread) && m.author == me && m.created_at < c.created_at);
+        if mine_before {
+            out.push(c.clone());
+        }
+    }
+    out
+}
+
+/// Where a pull request sits in the inbox, by what waits on you:
+/// `returned` (yours, with a person's comment pending), `review` (you're
+/// asked to review it, or someone answered you on it), `waiting` (yours,
+/// nothing pending) or `other`.
+pub(crate) fn section_of(relation: &str, comments: &[PrComment]) -> &'static str {
+    let people = comments.iter().any(|c| !c.bot);
+    match relation {
+        "mine" if people => "returned",
+        "mine" => "waiting",
+        "review" => "review",
+        _ if comments.iter().any(|c| c.reply_to_me) => "review",
+        _ => "other",
+    }
 }
 
 /// Manual "check now" — same logic the background poller uses per-PR.
@@ -595,9 +664,7 @@ fn fetch_comments_by_ids(db: &DbConnection, ids: &[String]) -> Result<Vec<PrComm
     let mut out = Vec::new();
     for id in ids {
         if let Some(c) = conn
-            .query_row("SELECT id, author, body, comment_created_at, path, line FROM pr_review_comments WHERE id = ?1", params![id], |row| {
-                Ok(PrComment { id: row.get(0)?, author: row.get(1)?, body: row.get(2)?, created_at: row.get(3)?, path: row.get(4)?, line: row.get(5)? })
-            })
+            .query_row(&format!("SELECT {COMMENT_COLUMNS} FROM pr_review_comments WHERE id = ?1"), params![id], |row| comment_from_row(row, 0))
             .optional()
             .map_err(|e| e.to_string())?
         {
@@ -1026,7 +1093,7 @@ pub async fn send_pr_comments_to_terminal(
 /// an agent that decides to be helpful could comment on a stranger's PR in your
 /// name. Posting a review is a message to another person — it's the user's to
 /// send, from the terminal, once they've read what the agent found.
-fn format_pr_review_prompt(pr: &PullRequestInfo) -> String {
+fn format_pr_review_prompt(pr: &PullRequestInfo, comments_file: Option<&str>) -> String {
     // The agent is told the forge's own words for what it is looking at: a
     // prompt that calls a merge request "pull request #7" invites it to go
     // looking for something under a name the project does not use.
@@ -1038,9 +1105,12 @@ fn format_pr_review_prompt(pr: &PullRequestInfo) -> String {
     format!(
         "Review {noun} {sigil}{} of {}/{} — \"{title}\", opened by {author}. \
          This worktree is checked out on the {noun}'s branch; read the diff against `origin/{base}` and review it: \
-         correctness bugs first, then anything risky or unclear. \
+         correctness bugs first, then anything risky or unclear. {}\
          Do not push, comment, or post a review — just tell me what you find.",
-        pr.number, pr.repo_owner, pr.repo_name
+        pr.number,
+        pr.repo_owner,
+        pr.repo_name,
+        comments_file.map(|f| format!("What teammates already said is in `{f}`: don't repeat what they pointed out. ")).unwrap_or_default()
     )
 }
 
@@ -1058,8 +1128,13 @@ pub async fn open_pr_review_terminal(app: AppHandle, pr_id: String, account_id: 
         let pr = fetch_pull_request_by_id(&db, &pr_id)?.ok_or_else(|| format!("no tracked PR with id {pr_id}"))?;
         let account_id = account_for_pr(&db, &pr, Some(account_id))?;
         let target_session_id = resolve_session_for_pr_branch(&app, &db, &pr, &account_id)?;
+        // What teammates already said comes along, when the forge answers.
+        let file = live_comments(&pr)
+            .ok()
+            .filter(|(comments, _)| comments.iter().any(|c| !c.bot))
+            .and_then(|(comments, me)| write_comments_file(&session_dir(&db, &target_session_id).ok()?, pr.number, &comments_file(&pr, &comments, me.as_deref(), false)).ok());
 
-        let prompt = to_single_line(&format_pr_review_prompt(&pr));
+        let prompt = to_single_line(&format_pr_review_prompt(&pr, file.as_deref()));
         if let Some(existing) = crate::terminals::terminal_for_session(&app, &target_session_id) {
             crate::terminals::send_line_to_terminal(&app, &existing.id, &prompt)?;
             return Ok(existing);
@@ -1077,6 +1152,293 @@ pub async fn open_pr_review_terminal(app: AppHandle, pr_id: String, account_id: 
         )
     })
     .await?
+}
+
+// ---------------------------------------------------------------- where each PR is worked on
+
+/// Where a pull request is being worked on in Hangar: its worktree (if one is
+/// on disk) and a terminal open there (if any).
+#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PrWorkspace {
+    pub pr_id: String,
+    pub session_id: Option<String>,
+    pub worktree_path: Option<String>,
+    pub terminal_id: Option<String>,
+}
+
+/// The branch names a PR's worktree can be on: its own head branch, or the
+/// review branch Hangar cuts when that one is taken (and its pre-rename name).
+fn pr_branch_names(number: i64, head_branch: Option<&str>) -> Vec<String> {
+    let mut names: Vec<String> = head_branch.filter(|b| !b.is_empty()).map(str::to_string).into_iter().collect();
+    names.push(format!("hangar/pr-{number}-review"));
+    names.push(format!("fleet/pr-{number}-review"));
+    names
+}
+
+/// The session working on a PR's branch, read only: the PR's own session when
+/// it is on one of its branch names, else the newest session on one of them —
+/// and only while its worktree is still on disk. Never creates anything.
+fn find_pr_worktree(conn: &rusqlite::Connection, project_id: &str, session_id: Option<&str>, number: i64, head_branch: Option<&str>) -> Option<(String, Option<String>)> {
+    let names = pr_branch_names(number, head_branch);
+    let on_disk = |path: &Option<String>| path.as_deref().is_none_or(|p| Path::new(p).is_dir());
+    if let Some(sid) = session_id {
+        let row: Option<(Option<String>, Option<String>)> =
+            conn.query_row("SELECT worktree_branch, worktree_path FROM sessions WHERE id = ?1", params![sid], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok().flatten();
+        if let Some((Some(branch), path)) = row {
+            if names.contains(&branch) && on_disk(&path) {
+                return Some((sid.to_string(), path));
+            }
+        }
+    }
+    let mut stmt = conn.prepare("SELECT id, worktree_path, worktree_branch FROM sessions WHERE project_id = ?1 AND worktree_branch IS NOT NULL ORDER BY started_at DESC").ok()?;
+    let rows: Vec<(String, Option<String>, String)> = stmt.query_map(params![project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok()?.filter_map(Result::ok).collect();
+    rows.into_iter().find(|(_, path, branch)| names.contains(branch) && on_disk(path)).map(|(id, path, _)| (id, path))
+}
+
+/// The terminal open on a PR's work: the one running its session, or any
+/// terminal whose folder is the worktree or inside it (opened by hand there).
+/// Each terminal is `(id, session it runs, folder)`.
+fn workspace_terminal(terminals: &[(String, Option<String>, String)], session_id: &str, worktree: Option<&str>) -> Option<String> {
+    if let Some((id, _, _)) = terminals.iter().find(|(_, s, _)| s.as_deref() == Some(session_id)) {
+        return Some(id.clone());
+    }
+    let root = worktree?.trim_end_matches('/');
+    terminals.iter().find(|(_, _, cwd)| cwd.trim_end_matches('/') == root || cwd.starts_with(&format!("{root}/"))).map(|(id, _, _)| id.clone())
+}
+
+/// Every open PR of `host` (or all) with where it is worked on — what the
+/// inbox shows as «⌨ open in a terminal», «🌿 worktree ready» or nothing.
+#[tauri::command]
+pub fn list_pr_workspaces(app: AppHandle, host: Option<String>) -> Result<Vec<PrWorkspace>, String> {
+    let terminals: Vec<(String, Option<String>, String)> = crate::terminals::list_terminals(app.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| {
+            let session = (t.kind == crate::terminals::TargetKind::Session).then(|| t.source_id.clone());
+            (t.id, session, t.cwd)
+        })
+        .collect();
+    let db = app.state::<DbConnection>();
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let host = host.map(|h| h.trim().to_ascii_lowercase());
+    // (pr id, project id, its session, number, head branch)
+    type OpenPr = (String, String, Option<String>, i64, Option<String>);
+    let prs: Vec<OpenPr> = conn
+        .prepare("SELECT id, project_id, session_id, number, head_branch FROM pull_requests WHERE state = 'open' AND (?1 IS NULL OR host = ?1)")
+        .and_then(|mut st| st.query_map(params![host], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| e.to_string())?;
+    Ok(prs
+        .into_iter()
+        .map(|(pr_id, project_id, session_id, number, head)| match find_pr_worktree(&conn, &project_id, session_id.as_deref(), number, head.as_deref()) {
+            Some((session, path)) => PrWorkspace { terminal_id: workspace_terminal(&terminals, &session, path.as_deref()), pr_id, session_id: Some(session), worktree_path: path },
+            None => PrWorkspace { pr_id, session_id: None, worktree_path: None, terminal_id: None },
+        })
+        .collect())
+}
+
+// ---------------------------------------------------------------- the comments, in the worktree
+
+/// Where a PR's comments are written inside its worktree.
+fn comments_file_name(number: i64) -> String {
+    format!(".hangar/pr-{number}-comments.md")
+}
+
+/// A PR's comments as the agent reads them: open threads first (by file and
+/// line), then resolved ones, then the conversation; yours marked «(you)»;
+/// bots and CI left out unless asked. Pure, so the order is testable.
+fn comments_file(pr: &PullRequestInfo, comments: &[RawPrComment], me: Option<&str>, include_bots: bool) -> String {
+    let forge = Forge::from_column(&pr.forge);
+    let (noun, sigil) = (forge.change_noun(), forge.number_sigil());
+    let title = pr.title.clone().unwrap_or_default();
+    let mut out = format!("# {} {sigil}{} — {title}\n\n", capitalized(noun), pr.number);
+    if let Some(author) = &pr.author_login {
+        out.push_str(&format!("Opened by {author}{}.\n", pr.base_branch.as_deref().map(|b| format!(" into `{b}`")).unwrap_or_default()));
+    }
+    out.push_str("The comments people left on it, as the forge has them now. Read only: don't reply, resolve or post anything on the forge.\n");
+
+    let shown: Vec<&RawPrComment> = comments.iter().filter(|c| include_bots || !c.bot).collect();
+    let left_out = comments.len() - shown.len();
+    // Threads: GitHub's own id, else (GitLab) the file and line.
+    let key = |c: &RawPrComment| c.thread_id.clone().or_else(|| c.path.as_ref().map(|p| format!("{p}:{}", c.line.unwrap_or(0))));
+    let mut threads: Vec<(String, Vec<&RawPrComment>)> = Vec::new();
+    let mut conversation: Vec<&RawPrComment> = Vec::new();
+    for c in &shown {
+        match key(c) {
+            Some(k) => match threads.iter_mut().find(|(t, _)| *t == k) {
+                Some((_, list)) => list.push(c),
+                None => threads.push((k, vec![c])),
+            },
+            None => conversation.push(c),
+        }
+    }
+    let line = |c: &RawPrComment| {
+        let who = if me == Some(c.author.as_str()) { format!("{} (you)", c.author) } else { c.author.clone() };
+        let bot = if c.bot { " [bot]" } else { "" };
+        format!("- **{who}**{bot} · {}\n  {}\n", c.created_at, c.body.trim().replace('\n', "\n  "))
+    };
+    let where_ = |list: &[&RawPrComment]| match (&list[0].path, list[0].line) {
+        (Some(p), Some(l)) => format!("`{p}:{l}`"),
+        (Some(p), None) => format!("`{p}`"),
+        _ => "general".to_string(),
+    };
+    for (heading, resolved) in [("Open threads", false), ("Resolved threads", true)] {
+        let group: Vec<&(String, Vec<&RawPrComment>)> = threads.iter().filter(|(_, l)| l.iter().any(|c| c.resolved) == resolved).collect();
+        if group.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("\n## {heading}\n"));
+        for (_, list) in group {
+            out.push_str(&format!("\n### {}\n", where_(list)));
+            for c in list {
+                out.push_str(&line(c));
+            }
+        }
+    }
+    if !conversation.is_empty() {
+        out.push_str("\n## Conversation\n\n");
+        for c in conversation {
+            out.push_str(&line(c));
+        }
+    }
+    if shown.is_empty() {
+        out.push_str("\nNo comments from people yet.\n");
+    }
+    if left_out > 0 {
+        out.push_str(&format!("\n({left_out} comment(s) from bots or CI left out.)\n"));
+    }
+    out
+}
+
+/// Writes a PR's comments into its worktree, kept out of git through the
+/// repo's own `info/exclude` (never its `.gitignore`, which would show up as a
+/// change). Returns the file's path relative to the worktree.
+fn write_comments_file(dir: &Path, number: i64, text: &str) -> Result<String, String> {
+    let rel = comments_file_name(number);
+    let file = dir.join(&rel);
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("could not make {}: {e}", parent.display()))?;
+    }
+    std::fs::write(&file, text).map_err(|e| format!("could not write {}: {e}", file.display()))?;
+    exclude_hangar_dir(dir);
+    Ok(rel)
+}
+
+fn exclude_hangar_dir(dir: &Path) {
+    let Ok(out) = std::process::Command::new("git").arg("-C").arg(dir).args(["rev-parse", "--git-path", "info/exclude"]).output() else { return };
+    if !out.status.success() {
+        return;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let path = if Path::new(&raw).is_absolute() { Path::new(&raw).to_path_buf() } else { dir.join(&raw) };
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    if existing.lines().any(|l| matches!(l.trim(), ".hangar/" | ".hangar" | "/.hangar/")) {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let sep = if existing.is_empty() || existing.ends_with('\n') { "" } else { "\n" };
+    let _ = std::fs::write(&path, format!("{existing}{sep}# Hangar (PR comments for the agent)\n.hangar/\n"));
+}
+
+/// The folder a session works in: its worktree, or the project root.
+fn session_dir(db: &DbConnection, session_id: &str) -> Result<std::path::PathBuf, String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let (worktree, project): (Option<String>, String) = conn
+        .query_row("SELECT s.worktree_path, p.path FROM sessions s JOIN projects p ON p.id = s.project_id WHERE s.id = ?1", params![session_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| format!("the session's folder lookup failed: {e}"))?;
+    Ok(std::path::PathBuf::from(worktree.unwrap_or(project)))
+}
+
+/// A PR's comments as the forge has them now, with who you are there.
+fn live_comments(pr: &PullRequestInfo) -> Result<(Vec<RawPrComment>, Option<String>), String> {
+    let facts = forges::fetch_single_pr_facts(&repo_ref_for_pr(pr), pr.number)?;
+    let me = facts.viewer_login.clone();
+    Ok((facts.comments.resolve()?, me))
+}
+
+/// What the agent is told when a PR's comments land in its worktree.
+fn format_comments_prompt(pr: &PullRequestInfo, file: &str) -> String {
+    let forge = Forge::from_column(&pr.forge);
+    let (noun, sigil) = (forge.change_noun(), forge.number_sigil());
+    if pr.relation == "mine" {
+        format!(
+            "The review comments on your {noun} {sigil}{} are in `{file}` — teammates' open threads first. Address them here, run the tests, and tell me what you changed. Do not reply, resolve or post anything on the forge.",
+            pr.number
+        )
+    } else {
+        format!(
+            "`{file}` holds what teammates already said on {noun} {sigil}{} (by {}). Read it with the diff against `origin/{}`: tell me which threads are still open and what you'd add. Do not push, comment, or post a review.",
+            pr.number,
+            pr.author_login.as_deref().unwrap_or("someone else"),
+            pr.base_branch.as_deref().unwrap_or("the base branch")
+        )
+    }
+}
+
+/// «Open the comments in the worktree»: cuts or reuses the PR's worktree,
+/// writes its comments there (`.hangar/pr-N-comments.md`), and opens Claude
+/// on them — or types into the terminal already there. On your own PR, the
+/// pending comments it carried are marked sent.
+#[tauri::command]
+pub async fn open_pr_comments_in_worktree(app: AppHandle, pr_id: String, account_id: String, cols: u16, rows: u16) -> Result<crate::terminals::TerminalInfo, String> {
+    crate::blocking::run_blocking(move || {
+        let db = app.state::<DbConnection>();
+        let pr = fetch_pull_request_by_id(&db, &pr_id)?.ok_or_else(|| format!("no tracked PR with id {pr_id}"))?;
+        let account_id = account_for_pr(&db, &pr, Some(account_id))?;
+        let (comments, me) = live_comments(&pr)?;
+        let session = resolve_session_for_pr_branch(&app, &db, &pr, &account_id)?;
+        let dir = session_dir(&db, &session)?;
+        let file = write_comments_file(&dir, pr.number, &comments_file(&pr, &comments, me.as_deref(), false))?;
+        let prompt = format_comments_prompt(&pr, &file);
+        let info = open_or_type(&app, &session, &account_id, Some(prompt), cols, rows)?;
+        if pr.relation == "mine" {
+            let pending: Vec<String> = {
+                let conn = db.0.lock().map_err(|e| e.to_string())?;
+                conn.prepare("SELECT id FROM pr_review_comments WHERE pull_request_id = ?1 AND resolved_at IS NULL AND is_bot = 0")
+                    .and_then(|mut st| st.query_map(params![pr.id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>())
+                    .map_err(|e| e.to_string())?
+            };
+            mark_comments_resolved(&db, &pending, "sent")?;
+        }
+        Ok(info)
+    })
+    .await?
+}
+
+/// «🌿 Worktree ready»: Claude in the PR's worktree, with nothing typed.
+#[tauri::command]
+pub async fn open_pr_worktree_terminal(app: AppHandle, pr_id: String, account_id: String, cols: u16, rows: u16) -> Result<crate::terminals::TerminalInfo, String> {
+    crate::blocking::run_blocking(move || {
+        let db = app.state::<DbConnection>();
+        let pr = fetch_pull_request_by_id(&db, &pr_id)?.ok_or_else(|| format!("no tracked PR with id {pr_id}"))?;
+        let account_id = account_for_pr(&db, &pr, Some(account_id))?;
+        let session = resolve_session_for_pr_branch(&app, &db, &pr, &account_id)?;
+        open_or_type(&app, &session, &account_id, None, cols, rows)
+    })
+    .await?
+}
+
+/// The terminal already on a session (typing the prompt into it), or a new
+/// one running Claude there.
+fn open_or_type(app: &AppHandle, session: &str, account_id: &str, prompt: Option<String>, cols: u16, rows: u16) -> Result<crate::terminals::TerminalInfo, String> {
+    if let Some(existing) = crate::terminals::terminal_for_session(app, session) {
+        if let Some(p) = &prompt {
+            crate::terminals::send_line_to_terminal(app, &existing.id, p)?;
+        }
+        return Ok(existing);
+    }
+    crate::terminals::open_terminal_blocking(
+        app.clone(),
+        crate::terminals::TerminalTarget { kind: crate::terminals::TargetKind::Session, id: session.to_string() },
+        Some(account_id.to_string()),
+        Some(crate::terminals::InitCommand::Start),
+        None,
+        prompt,
+        cols,
+        rows,
+    )
 }
 
 /// Clears comments out of the inbox without sending anything to an agent —
@@ -1118,7 +1480,7 @@ fn list_pr_review_inbox_impl(db: &DbConnection, host: Option<&str>) -> Result<Ve
         .prepare(&format!(
             "SELECT p.id, p.name, s.id, s.name,
                     {},
-                    c.id, c.author, c.body, c.comment_created_at, c.path, c.line
+                    c.id, c.author, c.body, c.comment_created_at, c.path, c.line, c.thread_id, c.is_bot, c.thread_resolved, c.reply_to_me
              FROM pull_requests pr
              JOIN projects p ON p.id = pr.project_id
              LEFT JOIN sessions s ON s.id = pr.session_id
@@ -1174,14 +1536,7 @@ fn list_pr_review_inbox_impl(db: &DbConnection, host: Option<&str>) -> Result<Ve
                     host: row.get(PR_AT + 18)?,
                 },
                 comment: match comment_id {
-                    Some(id) => Some(PrComment {
-                        id,
-                        author: row.get(comment_at + 1)?,
-                        body: row.get(comment_at + 2)?,
-                        created_at: row.get(comment_at + 3)?,
-                        path: row.get(comment_at + 4)?,
-                        line: row.get(comment_at + 5)?,
-                    }),
+                    Some(_) => Some(comment_from_row(row, comment_at)?),
                     None => None,
                 },
             })
@@ -1208,6 +1563,7 @@ fn list_pr_review_inbox_impl(db: &DbConnection, host: Option<&str>) -> Result<Ve
                     session_id: row.session_id,
                     session_name: row.session_name,
                     comments: Vec::new(),
+                    section: String::new(),
                 });
                 project.entries.len() - 1
             }
@@ -1215,6 +1571,9 @@ fn list_pr_review_inbox_impl(db: &DbConnection, host: Option<&str>) -> Result<Ve
         if let Some(comment) = row.comment {
             project.entries[entry_idx].comments.push(comment);
         }
+    }
+    for entry in projects.iter_mut().flat_map(|p| p.entries.iter_mut()) {
+        entry.section = section_of(&entry.pull_request.relation, &entry.comments).to_string();
     }
     Ok(projects)
 }
@@ -1419,6 +1778,57 @@ fn classify_pr(author: Option<&str>, self_login: Option<&str>, review_requested:
     }
 }
 
+/// Answers to you on other people's pull requests: in a thread where you
+/// wrote, what someone wrote after you. Only from what the repo's snapshot
+/// already carries (GitHub's one query) — never a call per merge request for
+/// pull requests that aren't yours.
+fn record_replies_to_me<R: Runtime>(app: &AppHandle<R>, db: &DbConnection, repo: &RepoRef, snapshot: &RepoPrSnapshot) {
+    let Some(me) = snapshot.viewer_login.as_deref() else { return };
+    let theirs: Vec<(String, i64)> = {
+        let Ok(conn) = db.0.lock() else { return };
+        let Ok(mut stmt) =
+            conn.prepare("SELECT id, number FROM pull_requests WHERE host = ?3 AND repo_owner = ?1 AND repo_name = ?2 AND state = 'open' AND relation != 'mine'")
+        else {
+            return;
+        };
+        stmt.query_map(params![repo.namespace, repo.name, repo.host], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    };
+    for (pr_id, number) in theirs {
+        let Some(found) = snapshot.prs.iter().find(|p| p.number == number) else { continue };
+        let forges::PendingComments::Ready(all) = &found.comments else { continue };
+        let replies = replies_to_me(all, me);
+        if replies.is_empty() {
+            continue;
+        }
+        let mut fresh = 0;
+        if let Ok(conn) = db.0.lock() {
+            let known: HashSet<String> = conn
+                .prepare("SELECT external_id FROM pr_review_comments WHERE pull_request_id = ?1 AND external_id IS NOT NULL")
+                .and_then(|mut st| st.query_map(params![pr_id], |r| r.get::<_, String>(0))?.collect::<Result<HashSet<_>, _>>())
+                .unwrap_or_default();
+            let now = Utc::now().to_rfc3339();
+            for raw in replies.iter().filter(|r| !known.contains(&r.external_id)) {
+                if insert_comment(&conn, &Uuid::new_v4().to_string(), &pr_id, raw, true, &now).is_ok() {
+                    fresh += 1;
+                }
+            }
+        }
+        if fresh > 0 {
+            let _ = app.emit("pr-comments-found", serde_json::json!({ "prId": pr_id }));
+            crate::notifications::record(
+                app,
+                crate::notifications::kind::PR,
+                |s| s.notify_pr_comments,
+                "Te respondieron en una revisión",
+                &format!("{fresh} respuesta(s) a tus comentarios en {} {}{} ({})", repo.path(), repo.forge.number_sigil(), number, repo.forge.display_name()),
+                crate::notifications::Target::new("pr", format!("{}#{}", repo.path(), number)),
+            );
+        }
+    }
+}
+
 /// Every tracked open PR that belongs to one repo, with its own row id — what
 /// lets a repo's single snapshot be matched against what Hangar already knows.
 ///
@@ -1599,6 +2009,7 @@ fn poll_open_prs<R: Runtime>(app: &AppHandle<R>, host: Option<&str>, force: bool
         if merged_something {
             crate::commands::graph::rebuild_after_merge(app, &project_id);
         }
+        record_replies_to_me(app, &db, &repo, &snapshot);
     }
 
     // After the work, not before: a stamp written up front would claim a
@@ -1732,16 +2143,14 @@ mod tests {
                 body: "please fix the typo".to_string(),
                 created_at: "2026-01-01T00:00:00Z".to_string(),
                 path: None,
-                line: None,
-            },
+                line: None, ..Default::default() },
             PrComment {
                 id: "c2".to_string(),
                 author: "bob".to_string(),
                 body: "looks good otherwise".to_string(),
                 created_at: "2026-01-01T00:01:00Z".to_string(),
                 path: None,
-                line: None,
-            },
+                line: None, ..Default::default() },
         ];
         let prompt = format_pr_comments_prompt(&comments, Forge::Github);
         assert!(prompt.contains("Pull request review feedback"));
@@ -1758,8 +2167,7 @@ mod tests {
             body: "this lookup can return null".to_string(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
             path: Some("BridgeRepository.cs".to_string()),
-            line: Some(40),
-        }];
+            line: Some(40), ..Default::default() }];
         let prompt = format_pr_comments_prompt(&comments, Forge::Github);
         assert!(prompt.contains("cmoura2 (BridgeRepository.cs:40): this lookup can return null"));
     }
@@ -1771,7 +2179,7 @@ mod tests {
     #[test]
     fn the_comments_prompt_uses_the_forges_own_noun() {
         let comments =
-            vec![PrComment { id: "c1".into(), author: "alice".into(), body: "fix the typo".into(), created_at: "t".into(), path: None, line: None }];
+            vec![PrComment { id: "c1".into(), author: "alice".into(), body: "fix the typo".into(), created_at: "t".into(), path: None, line: None, ..Default::default() }];
 
         let gitlab = format_pr_comments_prompt(&comments, Forge::Gitlab);
         assert!(gitlab.starts_with("Merge request review feedback:"), "got: {gitlab}");
@@ -1787,8 +2195,8 @@ mod tests {
     #[test]
     fn to_single_line_flattens_the_prompt_but_keeps_every_comment() {
         let comments = vec![
-            PrComment { id: "c1".into(), author: "alice".into(), body: "fix the typo".into(), created_at: "t".into(), path: None, line: None },
-            PrComment { id: "c2".into(), author: "bob".into(), body: "rename this".into(), created_at: "t".into(), path: None, line: None },
+            PrComment { id: "c1".into(), author: "alice".into(), body: "fix the typo".into(), created_at: "t".into(), path: None, line: None, ..Default::default() },
+            PrComment { id: "c2".into(), author: "bob".into(), body: "rename this".into(), created_at: "t".into(), path: None, line: None, ..Default::default() },
         ];
         let line = to_single_line(&format_pr_comments_prompt(&comments, Forge::Github));
         assert!(!line.contains('\n'), "the command-line prompt must be a single line: {line}");
@@ -1798,7 +2206,7 @@ mod tests {
     }
 
     fn raw(external_id: &str, author: &str, body: &str, created_at: &str) -> RawPrComment {
-        RawPrComment { external_id: external_id.to_string(), author: author.to_string(), body: body.to_string(), created_at: created_at.to_string(), path: None, line: None }
+        RawPrComment { external_id: external_id.to_string(), author: author.to_string(), body: body.to_string(), created_at: created_at.to_string(), path: None, line: None, ..Default::default() }
     }
 
     #[test]
@@ -2319,7 +2727,7 @@ mod tests {
         insert_someone_elses_pr(&db, "proj1", "pr2", 2, "alice", "review");
         let pr = fetch_pull_request_by_id(&db, "pr2").unwrap().unwrap();
 
-        let prompt = format_pr_review_prompt(&pr);
+        let prompt = format_pr_review_prompt(&pr, None);
         assert!(prompt.contains("#2"), "the agent must know which PR it's looking at");
         assert!(prompt.contains("alice"));
         assert!(prompt.contains("origin/main"), "a review is a diff against the base branch");
@@ -2804,5 +3212,135 @@ mod tests {
         let db = app.state::<DbConnection>();
         let relation: String = db.0.lock().unwrap().query_row("SELECT relation FROM pull_requests WHERE number = 7", [], |row| row.get(0)).unwrap();
         assert_eq!(relation, "other");
+    }
+
+    // ---------------------------------------------------------------- the inbox by what waits on you
+
+    fn said(id: &str, author: &str, at: &str, thread: Option<&str>) -> RawPrComment {
+        RawPrComment { external_id: id.into(), author: author.into(), body: format!("{author} says"), created_at: at.into(), thread_id: thread.map(str::to_string), ..Default::default() }
+    }
+
+    #[test]
+    fn a_pr_sits_where_what_waits_on_you_puts_it() {
+        let person = PrComment { author: "alice".into(), ..Default::default() };
+        let bot = PrComment { author: "renovate[bot]".into(), bot: true, ..Default::default() };
+        let reply = PrComment { author: "bob".into(), reply_to_me: true, ..Default::default() };
+        assert_eq!(section_of("mine", &[person.clone(), bot.clone()]), "returned");
+        assert_eq!(section_of("mine", &[bot]), "waiting", "a bot alone doesn't send it back to you");
+        assert_eq!(section_of("mine", &[]), "waiting");
+        assert_eq!(section_of("review", &[]), "review");
+        assert_eq!(section_of("other", &[reply]), "review", "someone answered you there");
+        assert_eq!(section_of("other", &[]), "other");
+    }
+
+    #[test]
+    fn on_someone_elses_pr_only_answers_to_you_count() {
+        let all = vec![
+            said("1", "alice", "t1", Some("T1")),
+            said("2", "me", "t2", Some("T1")),
+            said("3", "alice", "t3", Some("T1")),
+            said("4", "bob", "t4", Some("T2")),
+            said("5", "carol", "t5", None),
+            RawPrComment { bot: true, ..said("6", "ci[bot]", "t6", Some("T1")) },
+        ];
+        let replies: Vec<String> = replies_to_me(&all, "me").into_iter().map(|c| c.external_id).collect();
+        assert_eq!(replies, vec!["3"], "before you wrote, another thread, the conversation and bots aren't for you");
+    }
+
+    #[test]
+    fn a_bot_is_told_apart_from_a_teammate() {
+        for bot in ["renovate[bot]", "github-actions", "project_42_bot_abc123", "group_7_bot_x", "sonarcloud", "deploy-bot"] {
+            assert!(forges::is_bot_login(bot), "{bot}");
+        }
+        for person in ["alice", "robert", "botelho", "killua15"] {
+            assert!(!forges::is_bot_login(person), "{person}");
+        }
+    }
+
+    #[test]
+    fn a_prs_worktree_is_found_by_any_of_its_branch_names_and_only_while_on_disk() {
+        let db = setup_db_with_open_pr("proj1", "Project One", "pr1");
+        let dir = std::env::temp_dir().join(format!("hangar-pr-wt-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = db.0.lock().unwrap();
+        assert_eq!(pr_branch_names(9, Some("feat/x")), vec!["feat/x", "hangar/pr-9-review", "fleet/pr-9-review"]);
+        assert!(find_pr_worktree(&conn, "proj1", None, 9, Some("feat/x")).is_none(), "nothing cut yet");
+
+        conn.execute(
+            "INSERT INTO sessions (id, name, project_id, account_id, model, effort, mode, status, started_at, worktree_branch, worktree_path)
+             VALUES ('s9','review',?1,'acc1','sonnet','high','ask_edits','waiting','now','hangar/pr-9-review',?2)",
+            params!["proj1", dir.to_string_lossy()],
+        )
+        .unwrap();
+        assert_eq!(find_pr_worktree(&conn, "proj1", None, 9, Some("feat/x")), Some(("s9".to_string(), Some(dir.to_string_lossy().to_string()))));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(find_pr_worktree(&conn, "proj1", None, 9, Some("feat/x")).is_none(), "a worktree deleted by hand is gone");
+    }
+
+    #[test]
+    fn a_terminal_counts_when_it_runs_the_session_or_sits_in_the_worktree() {
+        let terms = vec![("t1".to_string(), None, "/w/other".to_string()), ("t2".to_string(), None, "/w/pr-9/src".to_string()), ("t3".to_string(), Some("s9".to_string()), "/x".to_string())];
+        assert_eq!(workspace_terminal(&terms, "s9", Some("/w/pr-9")).as_deref(), Some("t3"), "its own session first");
+        assert_eq!(workspace_terminal(&terms, "s1", Some("/w/pr-9/")).as_deref(), Some("t2"), "opened by hand inside the worktree");
+        assert_eq!(workspace_terminal(&terms, "s1", Some("/w/pr")), None, "a sibling folder isn't inside");
+        assert_eq!(workspace_terminal(&terms, "s1", None), None);
+    }
+
+    #[test]
+    fn the_comments_file_puts_open_threads_first_and_leaves_bots_out() {
+        let db = setup_db_with_open_pr("proj1", "Project One", "pr1");
+        insert_someone_elses_pr(&db, "proj1", "pr2", 2, "alice", "review");
+        let pr = fetch_pull_request_by_id(&db, "pr2").unwrap().unwrap();
+        let comments = vec![
+            RawPrComment { path: Some("a.rs".into()), line: Some(3), resolved: true, ..said("1", "bob", "t1", Some("T1")) },
+            RawPrComment { path: Some("b.rs".into()), line: Some(9), ..said("2", "carol", "t2", Some("T2")) },
+            RawPrComment { path: Some("b.rs".into()), line: Some(9), ..said("3", "me", "t3", Some("T2")) },
+            said("4", "dave", "t4", None),
+            RawPrComment { bot: true, ..said("5", "ci[bot]", "t5", None) },
+        ];
+        let text = comments_file(&pr, &comments, Some("me"), false);
+        let open = text.find("## Open threads").unwrap();
+        let resolved = text.find("## Resolved threads").unwrap();
+        let conversation = text.find("## Conversation").unwrap();
+        assert!(open < resolved && resolved < conversation, "{text}");
+        assert!(text.contains("### `b.rs:9`") && text.contains("**me (you)**"), "{text}");
+        assert!(!text.contains("ci[bot]") && text.contains("1 comment(s) from bots or CI left out"), "{text}");
+        assert!(text.contains("don't reply, resolve or post anything"), "read only");
+        assert!(comments_file(&pr, &comments, Some("me"), true).contains("ci[bot]"), "unless asked");
+    }
+
+    #[test]
+    fn the_comments_file_stays_out_of_git() {
+        let dir = std::env::temp_dir().join(format!("hangar-pr-file-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = std::process::Command::new("git").arg("-C").arg(&dir).args(["init", "-q"]).status().map(|s| s.success()).unwrap_or(false);
+        if !ok {
+            return; // no git on this machine
+        }
+        let rel = write_comments_file(&dir, 7, "hello").unwrap();
+        assert_eq!(rel, ".hangar/pr-7-comments.md");
+        assert_eq!(std::fs::read_to_string(dir.join(&rel)).unwrap(), "hello");
+        write_comments_file(&dir, 7, "again").unwrap();
+        let exclude = std::fs::read_to_string(dir.join(".git/info/exclude")).unwrap();
+        assert_eq!(exclude.matches(".hangar/").count(), 1, "excluded once: {exclude}");
+        let status = std::process::Command::new("git").arg("-C").arg(&dir).args(["status", "--porcelain"]).output().unwrap();
+        assert!(String::from_utf8_lossy(&status.stdout).trim().is_empty(), "nothing to commit");
+        assert!(!dir.join(".gitignore").exists(), "never the repo's own .gitignore");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_review_reads_what_teammates_said_and_still_publishes_nothing() {
+        let db = setup_db_with_open_pr("proj1", "Project One", "pr1");
+        insert_someone_elses_pr(&db, "proj1", "pr2", 2, "alice", "review");
+        let pr = fetch_pull_request_by_id(&db, "pr2").unwrap().unwrap();
+        let prompt = format_pr_review_prompt(&pr, Some(".hangar/pr-2-comments.md"));
+        assert!(prompt.contains(".hangar/pr-2-comments.md") && prompt.contains("don't repeat"), "{prompt}");
+        assert!(prompt.contains("Do not push, comment, or post a review"));
+        let theirs = format_comments_prompt(&pr, ".hangar/pr-2-comments.md");
+        assert!(theirs.contains("Do not push, comment, or post a review"), "{theirs}");
+        let mine = fetch_pull_request_by_id(&db, "pr1").unwrap().unwrap();
+        assert!(format_comments_prompt(&mine, "f.md").contains("Do not reply, resolve or post anything"));
     }
 }

@@ -53,9 +53,9 @@ fragment prFields on PullRequest {
   author { login }
   assignees(first: 10) { nodes { login } }
   headRefName baseRefName
-  comments(last: 50) { nodes { id body createdAt author { login } } }
-  reviews(last: 50) { nodes { id body submittedAt author { login } } }
-  reviewThreads(last: 50) { nodes { comments(first: 20) { nodes { databaseId body createdAt path line originalLine author { login } } } } }
+  comments(last: 50) { nodes { id body createdAt author { login __typename } } }
+  reviews(last: 50) { nodes { id body submittedAt author { login __typename } } }
+  reviewThreads(last: 50) { nodes { id isResolved comments(first: 20) { nodes { databaseId body createdAt path line originalLine author { login __typename } } } } }
 }"#;
 
 /// Pulls the three comment sources out of one PR's GraphQL node and merges
@@ -65,6 +65,12 @@ fragment prFields on PullRequest {
 /// "approve" with nothing to act on) are dropped, and an inline comment's
 /// `line` falls back to `originalLine`, which is what GitHub leaves once the
 /// commented line has scrolled out of the current diff.
+/// A bot: GitHub says so (`__typename: Bot`, GitHub Apps and Actions), or
+/// the login looks like one.
+fn is_bot(comment: &Value, author: &str) -> bool {
+    comment.pointer("/author/__typename").and_then(|v| v.as_str()) == Some("Bot") || super::is_bot_login(author)
+}
+
 fn parse_graphql_pr_comments(pr: &Value) -> Vec<RawPrComment> {
     let mut out = Vec::new();
 
@@ -74,13 +80,14 @@ fn parse_graphql_pr_comments(pr: &Value) -> Vec<RawPrComment> {
             if body.trim().is_empty() {
                 continue;
             }
+            let author = c.pointer("/author/login").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
             out.push(RawPrComment {
                 external_id: c.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                author: c.pointer("/author/login").and_then(|v| v.as_str()).unwrap_or("unknown").to_string(),
+                bot: is_bot(c, &author),
+                author,
                 body,
                 created_at: c.get(date_field).and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                path: None,
-                line: None,
+                ..Default::default()
             });
         }
     };
@@ -88,6 +95,8 @@ fn parse_graphql_pr_comments(pr: &Value) -> Vec<RawPrComment> {
     push_simple(pr.pointer("/reviews/nodes").and_then(|v| v.as_array()), "submittedAt");
 
     for thread in pr.pointer("/reviewThreads/nodes").and_then(|v| v.as_array()).into_iter().flatten() {
+        let thread_id = thread.get("id").and_then(|v| v.as_str()).map(str::to_string);
+        let resolved = thread.get("isResolved").and_then(|v| v.as_bool()).unwrap_or(false);
         for c in thread.pointer("/comments/nodes").and_then(|v| v.as_array()).into_iter().flatten() {
             let body = c.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string();
             if body.trim().is_empty() {
@@ -98,10 +107,13 @@ fn parse_graphql_pr_comments(pr: &Value) -> Vec<RawPrComment> {
                 // persisted as REST numerics.
                 external_id: c.get("databaseId").and_then(|v| v.as_i64()).map(|n| n.to_string()).unwrap_or_default(),
                 author: c.pointer("/author/login").and_then(|v| v.as_str()).unwrap_or("unknown").to_string(),
+                bot: is_bot(c, c.pointer("/author/login").and_then(|v| v.as_str()).unwrap_or("")),
                 body,
                 created_at: c.get("createdAt").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                 path: c.get("path").and_then(|v| v.as_str()).map(|s| s.to_string()),
                 line: c.get("line").and_then(|v| v.as_i64()).or_else(|| c.get("originalLine").and_then(|v| v.as_i64())),
+                thread_id: thread_id.clone(),
+                resolved,
             });
         }
     }
@@ -406,6 +418,20 @@ mod tests {
             }"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_threads_comments_say_their_thread_whether_it_is_resolved_and_who_is_a_bot() {
+        let pr = serde_json::json!({
+            "comments": { "nodes": [{ "id": "IC_1", "body": "deploy preview ready", "createdAt": "t1", "author": { "login": "vercel", "__typename": "Bot" } }] },
+            "reviews": { "nodes": [] },
+            "reviewThreads": { "nodes": [{ "id": "PRRT_1", "isResolved": true, "comments": { "nodes": [
+                { "databaseId": 11, "body": "null here?", "createdAt": "t2", "path": "a.rs", "line": 3, "author": { "login": "alice", "__typename": "User" } }
+            ] } }] }
+        });
+        let c = parse_graphql_pr_comments(&pr);
+        assert!(c[0].bot && c[0].thread_id.is_none(), "{c:?}");
+        assert_eq!((c[1].thread_id.as_deref(), c[1].resolved, c[1].bot), (Some("PRRT_1"), true, false));
     }
 
     #[test]
