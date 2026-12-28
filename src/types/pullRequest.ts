@@ -100,6 +100,32 @@ export interface PrComment {
   createdAt: string;
   path: string | null;
   line: number | null;
+  /** The forge's thread (a GitHub review thread); null for the conversation. */
+  threadId: string | null;
+  /** Written by a bot or CI: folded away, and never "returned to you". */
+  bot: boolean;
+  /** Its thread is resolved on the forge. */
+  resolved: boolean;
+  /** An answer to you, in a thread of someone else's PR. */
+  replyToMe: boolean;
+}
+
+/** Where a PR sits in the inbox, by what waits on you (`section_of`). */
+export type PrSection = 'returned' | 'review' | 'waiting' | 'other';
+
+export const PR_SECTIONS: { id: PrSection; label: string; hint: string }[] = [
+  { id: 'returned', label: '↩ Te devolvieron', hint: 'Tus PRs con comentarios de compañeros' },
+  { id: 'review', label: '👀 Te piden revisar', hint: 'Te asignaron la revisión, o te respondieron' },
+  { id: 'waiting', label: '⏳ Esperando a otros', hint: 'Tus PRs sin nada pendiente' },
+  { id: 'other', label: 'Otros abiertos', hint: 'El resto del repo' },
+];
+
+/** Where a PR is worked on in Hangar (`list_pr_workspaces`). */
+export interface PrWorkspace {
+  prId: string;
+  sessionId: string | null;
+  worktreePath: string | null;
+  terminalId: string | null;
 }
 
 /** One open PR (with its still-pending review comments) inside a project's
@@ -111,6 +137,7 @@ export interface PrInboxEntry {
   sessionId: string | null;
   sessionName: string | null;
   comments: PrComment[];
+  section: PrSection;
 }
 
 /** One project's group in the PR review inbox — every open PR that project

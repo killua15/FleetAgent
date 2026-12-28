@@ -285,7 +285,13 @@ CREATE TABLE IF NOT EXISTS pr_review_comments (
   external_id         TEXT,
   resolution          TEXT CHECK (resolution IN ('sent','dismissed')),
   resolved_at         TEXT,
-  created_at          TEXT NOT NULL
+  created_at          TEXT NOT NULL,
+  -- The forge's thread (GitHub review thread); null for the conversation.
+  thread_id           TEXT,
+  is_bot              INTEGER NOT NULL DEFAULT 0,
+  thread_resolved     INTEGER NOT NULL DEFAULT 0,
+  -- An answer to you in a thread of someone else's pull request.
+  reply_to_me         INTEGER NOT NULL DEFAULT 0
 );
 
 -- Captures the real before/after content of an Edit/Write/MultiEdit tool call
