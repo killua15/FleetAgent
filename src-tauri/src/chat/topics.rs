@@ -77,7 +77,7 @@ pub fn recover(db: &crate::db::DbConnection, s: &Stored, secret: &str, thread: i
     let made = if owner == MACHINE {
         let machine = crate::bridge::session::machine_name(db);
         create(db, s, secret, MACHINE, &machine_title(&machine, chief.as_deref())).inspect(|id| {
-            let hello = super::Message { title: format!("Hangar · {machine}"), body: welcome(chief.as_deref()), footer: super::dispatch::footer(&machine), buttons: None, topic: Some(*id) };
+            let hello = super::Message { title: format!("Hangar · {machine}"), body: welcome(chief.as_deref()), footer: super::dispatch::footer(&machine), buttons: None, topic: Some(*id), silent: false };
             let _ = super::send(&s.kind, &s.config, secret, &hello);
             if let Ok(c) = db.0.lock() {
                 let _ = remember(&c, &s.id, CHIEF, 0, chief.as_deref().unwrap_or_default());
@@ -238,7 +238,7 @@ pub fn ensure_all(db: &crate::db::DbConnection, s: &Stored, secret: &str) -> Res
     if !has_machine {
         let machine = crate::bridge::session::machine_name(db);
         let id = create(db, s, secret, MACHINE, &machine_title(&machine, chief.as_deref())).map_err(|e| explain(&e))?;
-        let hello = super::Message { title: format!("Hangar · {machine}"), body: welcome(chief.as_deref()), footer: super::dispatch::footer(&machine), buttons: None, topic: Some(id) };
+        let hello = super::Message { title: format!("Hangar · {machine}"), body: welcome(chief.as_deref()), footer: super::dispatch::footer(&machine), buttons: None, topic: Some(id), silent: false };
         match super::send(&s.kind, &s.config, secret, &hello) {
             // The greeting named the chief: no «now X answers» after it.
             Ok(()) => {
@@ -338,7 +338,7 @@ pub fn sync(db: &crate::db::DbConnection, s: &Stored, secret: &str) -> Result<()
             Some(name) => format!("Ahora te responde {name}, el jefe de este PC."),
             None => "Este PC ya no tiene jefe: crea un agente de tipo «jefe» en Hangar › Agentes para hablar conmigo aquí.".to_string(),
         };
-        let msg = super::Message { title: format!("Hangar · {machine}"), body, footer: super::dispatch::footer(&machine), buttons: None, topic: Some(topic) };
+        let msg = super::Message { title: format!("Hangar · {machine}"), body, footer: super::dispatch::footer(&machine), buttons: None, topic: Some(topic), silent: false };
         // Said only once it's out: a failed send is tried again next time.
         match post_in_topic(db, s, secret, &msg) {
             Ok(_) => {

@@ -8,7 +8,7 @@ fn config(mode: &str, channel: Option<&str>) -> ChatConfig {
 }
 
 fn msg() -> Message {
-    Message { title: "Approval <needed> & now".into(), body: "Dev TMS wants to run `rm -rf build`".into(), footer: "Hangar · Mac mini".into(), buttons: None, topic: None }
+    Message { title: "Approval <needed> & now".into(), body: "Dev TMS wants to run `rm -rf build`".into(), footer: "Hangar · Mac mini".into(), buttons: None, topic: None, silent: false }
 }
 
 const TG_TOKEN: &str = "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -73,19 +73,56 @@ fn a_blank_secret_keeps_the_stored_one() {
 }
 
 #[test]
-fn notifications_map_to_categories() {
-    let factory = crate::notifications::Target { kind: "factory".into(), id: Some("run1".into()) };
-    assert_eq!(dispatch::category("agent", Some(&factory)), Some("factory"));
-    assert_eq!(dispatch::category("approval", None), Some("approval"));
-    assert_eq!(dispatch::category("pr", None), Some("pr"));
-    assert_eq!(dispatch::category("update", None), None);
-    let terminal = crate::notifications::Target::screen("terminal").unwrap();
-    assert_eq!(dispatch::category("agent", Some(&terminal)), None, "«N terminals waiting» stays on the Mac");
-    assert_eq!(dispatch::category("approval", Some(&terminal)), Some("approval"));
-    assert_eq!(dispatch::category("question", None), Some("agent"), "an agent asking you goes with agents waiting");
-    assert_eq!(dispatch::category("decision", None), Some("agent"));
-    let card = crate::notifications::Target::new("agent", "a1");
-    assert_eq!(dispatch::category("task", card.as_ref()), Some("task"), "the agents' card notices are tasks");
+fn notifications_go_by_who_caused_them() {
+    use crate::chat::replies::ReplyRef;
+    use crate::notifications::Target;
+    let c = |kind: &str, target: Option<Target>, reply: Option<ReplyRef>, chatting: bool| dispatch::category(kind, target.as_ref(), reply.as_ref(), chatting);
+    // Not yours: PRs, the tracker, the agents on their own.
+    assert_eq!(c("pr", Target::new("pr", "x#1"), None, false), Some("pr"));
+    assert_eq!(c("task", Target::new("task", "t1"), None, false), Some("task"));
+    assert_eq!(c("agent", Target::new("agents", "autonomy"), None, false), Some("auto"), "the chief's rounds");
+    assert_eq!(c("task", Target::new("agents", "chief"), None, false), Some("auto"), "the chief proposes");
+    assert_eq!(c("task", Target::new("agent", "a1"), None, false), Some("auto"), "a card's notices");
+    assert_eq!(c("task", Target::new("deps", "p1"), Some(ReplyRef::Approval("dep:p1:x".into())), false), Some("auto"));
+    assert_eq!(c("approval", Target::new("agents", "chief"), Some(ReplyRef::Approval("chief:9".into())), false), Some("auto"), "a proposal you didn't ask for");
+    // Yours.
+    assert_eq!(c("approval", Target::new("agents", "talk:a1"), Some(ReplyRef::Approval("hook:a:b".into())), false), Some("approval"), "a permission always: it's stopped");
+    assert_eq!(c("approval", Target::new("session", "s1"), Some(ReplyRef::Approval("req-1".into())), false), Some("approval"));
+    assert_eq!(c("approval", Target::new("agents", "talk:a1"), Some(ReplyRef::Approval("action:7".into())), true), Some("approval"), "a proposal while you talk to it");
+    assert_eq!(c("agent", Target::new("agents", "talk:a1"), None, true), Some("agent"), "its answer to you");
+    assert_eq!(c("agent", Target::new("agents", "talk:a1"), None, false), Some("auto"), "talking on its own");
+    assert_eq!(c("question", Target::new("question", "q1"), None, true), Some("agent"));
+    assert_eq!(c("question", Target::new("question", "q1"), None, false), Some("auto"));
+    // Elsewhere.
+    assert_eq!(c("agent", Target::new("factory", "run1"), None, false), Some("factory"));
+    assert_eq!(c("agent", Target::screen("terminal"), None, true), None, "«N terminals waiting» stays on the Mac");
+    assert_eq!(c("update", None, None, false), None);
+}
+
+#[test]
+fn an_answer_is_quiet_only_when_typed_at_the_mac_with_the_user_there() {
+    assert!(dispatch::silent(false, Some(30)));
+    assert!(!dispatch::silent(false, Some(dispatch::AT_MAC + 1)), "away: it sounds");
+    assert!(!dispatch::silent(false, None), "unknown: it sounds");
+    assert!(!dispatch::silent(true, Some(5)), "written from the chat: it sounds");
+}
+
+#[test]
+fn old_connections_go_to_only_yours_once() {
+    let mut cfg = config("bot", Some("42"));
+    cfg.events = CATEGORIES.iter().filter(|c| **c != "auto").map(|c| c.to_string()).collect();
+    assert!(cfg.upgrade_events());
+    assert_eq!(cfg.events, vec!["approval", "agent"]);
+    cfg.events.push("pr".into());
+    assert!(!cfg.upgrade_events(), "once: what the user picks after stays");
+    assert_eq!(cfg.events, vec!["approval", "agent", "pr"]);
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(DDL).unwrap();
+    let mut old = config("bot", Some("42"));
+    old.events = vec!["pr".into(), "task".into()];
+    conn.execute("INSERT INTO chat_connections (id, kind, label, credential_ref, config_json, enabled, created_at) VALUES ('a', 'telegram', 'a', 'r', ?1, 1, 'x')", params![serde_json::to_string(&old).unwrap()]).unwrap();
+    upgrade_events(&conn).unwrap();
+    assert_eq!(stored(&conn).unwrap()[0].config.events, vec!["approval", "agent"]);
 }
 
 #[test]

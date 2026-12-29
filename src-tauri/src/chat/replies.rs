@@ -180,7 +180,8 @@ pub enum Incoming {
     /// Spec 14: loose text in a forum topic (Telegram), for that topic's agent.
     /// `reply_to` and `quoted` when the user answered one message of the
     /// topic (not its header) with «Reply».
-    TopicText { from: String, chat: String, text: String, topic: i64, reply_to: Option<String>, quoted: Option<String> },
+    /// `message`: its own id, to answer it and react to it.
+    TopicText { from: String, chat: String, text: String, topic: i64, reply_to: Option<String>, quoted: Option<String>, message: Option<i64> },
 }
 
 /// What to do with it, once checked.
@@ -190,7 +191,8 @@ pub enum Action {
     Decide { thread: String, request_id: String, allow: bool },
     Answer { thread: String, to: ReplyRef, text: String },
     /// Spec 14: to the agent of a topic; topic 0 is the general one (the chief).
-    Topic { topic: i64, text: String },
+    /// `message`: the user's message there, when known.
+    Topic { topic: i64, text: String, message: Option<i64> },
     /// A key under a terminal's view (`chat::terminals`).
     Terminals { data: String },
 }
@@ -217,14 +219,14 @@ pub fn decide(incoming: &Incoming, config: &ChatConfig, threads: &[Thread]) -> O
             }
             // Topics on: loose text in the general topic is for the chief.
             if reply_to.is_none() && super::topics::on("telegram", config) && !text.trim().is_empty() {
-                return Some(Action::Topic { topic: 0, text: text.trim().to_string() });
+                return Some(Action::Topic { topic: 0, text: text.trim().to_string(), message: None });
             }
             let t = threads.iter().find(|t| Some(&t.external_id) == reply_to.as_ref() && matches!(t.kind.as_str(), "session" | "terminal"))?;
             let to = ReplyRef::from_row(&t.kind, &t.reply_ref)?;
             let text = text.trim();
             (!text.is_empty()).then(|| Action::Answer { thread: t.id.clone(), to, text: text.to_string() })
         }
-        Incoming::TopicText { from, chat, text, topic, reply_to, quoted } => {
+        Incoming::TopicText { from, chat, text, topic, reply_to, quoted, message } => {
             if linked.as_deref() != Some(from.as_str()) || !own_chat(chat) || !super::topics::on("telegram", config) || text.trim().is_empty() {
                 return None;
             }
@@ -233,7 +235,7 @@ pub fn decide(incoming: &Incoming, config: &ChatConfig, threads: &[Thread]) -> O
                 let to = ReplyRef::from_row(&t.kind, &t.reply_ref)?;
                 return Some(Action::Answer { thread: t.id.clone(), to, text: text.trim().to_string() });
             }
-            Some(Action::Topic { topic: *topic, text: with_quote(text.trim(), quoted.as_deref()) })
+            Some(Action::Topic { topic: *topic, text: with_quote(text.trim(), quoted.as_deref()), message: *message })
         }
         Incoming::Button { from, chat, data, .. } => {
             if linked.as_deref() != Some(from.as_str()) || !own_chat(chat) {
@@ -293,7 +295,8 @@ pub fn telegram_updates(updates: &Value) -> (Vec<Incoming>, Option<i64>) {
             if let Some(topic) = topic {
                 let header = reply_to.as_deref().is_none_or(|r| r == topic.to_string());
                 let quoted = (!header).then(|| m.get("reply_to_message").and_then(|r| r.get("text").or_else(|| r.get("caption"))).and_then(Value::as_str).map(str::to_string)).flatten();
-                out.push(Incoming::TopicText { from, chat, text: text.to_string(), topic, reply_to: if header { None } else { reply_to }, quoted });
+                let message = m.get("message_id").and_then(Value::as_i64);
+                out.push(Incoming::TopicText { from, chat, text: text.to_string(), topic, reply_to: if header { None } else { reply_to }, quoted, message });
                 continue;
             }
             out.push(Incoming::Text { from, name, chat, text: text.to_string(), reply_to });
@@ -445,6 +448,7 @@ pub fn ask_link(db: &DbConnection, s: &Stored, secret: &str) -> Result<(), Strin
         footer: super::dispatch::footer(&machine),
         buttons: None,
         topic: None,
+        silent: false,
     };
     // Telegram: what was written before this request can't link anybody.
     if s.kind == "telegram" {
@@ -817,7 +821,7 @@ fn act(app: &AppHandle, db: &DbConnection, s: &Stored, secret: &str, threads: &[
                 let _ = edit(s, secret, &t.external_id, &format!("{outcome} — {}", t.title));
             }
         }
-        Action::Topic { topic, text } => {
+        Action::Topic { topic, text, message } => {
             let route = db.0.lock().ok().map(|c| {
                 let machine = super::topics::machine_thread(&c, &s.id);
                 let owner = if topic == 0 { None } else { super::topics::agent_of(&c, &s.id, topic) };
@@ -846,10 +850,11 @@ fn act(app: &AppHandle, db: &DbConnection, s: &Stored, secret: &str, threads: &[
                         footer: super::dispatch::footer(&machine),
                         buttons: None,
                         topic: (topic != 0).then_some(topic),
+                        silent: false,
                     };
                     let _ = super::topics::post_in_topic(db, s, secret, &msg);
                 }
-                Some(TopicRoute::Terminal(terminal)) => super::terminals::on_text(app, s, secret, topic, &terminal, &text),
+                Some(TopicRoute::Terminal(terminal)) => super::terminals::on_text(app, s, secret, topic, &terminal, &text, message),
                 _ => log::info!("chat topics: a message in a topic that isn't this PC's was left"),
             }
         }
@@ -857,7 +862,12 @@ fn act(app: &AppHandle, db: &DbConnection, s: &Stored, secret: &str, threads: &[
         Action::Answer { thread: _, to, text } => {
             let done = match &to {
                 ReplyRef::Session(session) => crate::commands::sessions::send_message_blocking(app.clone(), session.clone(), text.clone()),
-                ReplyRef::Terminal(terminal) => crate::agents::channel::deliver(app, terminal, &crate::agents::autonomy::Party::user(), &text).map(|_| ()),
+                ReplyRef::Terminal(terminal) => {
+                    if let Some(agent) = crate::terminals::terminal_by_id(app, terminal).and_then(|i| i.agent) {
+                        super::dispatch::chatting(&agent.id);
+                    }
+                    crate::agents::channel::deliver(app, terminal, &crate::agents::autonomy::Party::user(), &text).map(|_| ())
+                }
                 ReplyRef::Approval(_) => Ok(()),
             };
             if let Err(e) = done {

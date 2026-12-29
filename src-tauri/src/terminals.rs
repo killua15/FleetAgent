@@ -1792,7 +1792,7 @@ fn open_terminal_with<R: Runtime>(
                                 let (app, id) = (app_for_reader.clone(), id.clone());
                                 std::thread::spawn(move || {
                                     std::thread::sleep(std::time::Duration::from_millis(400));
-                                    let _ = write_terminal(app, id, "\r".to_string());
+                                    let _ = write_pty(&app, &id, "\r");
                                 });
                             } else if Instant::now() > *until {
                                 channel_watch = None;
@@ -2128,8 +2128,23 @@ fn remote_chunks(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
 ///
 /// Lo que ya no hace es escribir al PTY con el candado global puesto. Esa era
 /// la forma que congelaba la app entera cuando el hijo dejaba de leer.
+///
+/// The UI's own path: an Enter here is the user's, so what the terminal
+/// answers may go to its Telegram topic (`chat::terminals::typed_at_mac`).
+/// Hangar's own writes go through [`write_pty`].
 #[tauri::command]
 pub fn write_terminal<R: Runtime>(app: AppHandle<R>, id: String, data: String) -> Result<(), String> {
+    let enter = data.contains('\r');
+    write_pty(&app, &id, &data)?;
+    if enter {
+        crate::chat::terminals::typed_at_mac(&app, &id);
+    }
+    Ok(())
+}
+
+/// Writes to a terminal's PTY: `write_terminal` without counting as the user.
+pub(crate) fn write_pty<R: Runtime>(app: &AppHandle<R>, id: &str, data: &str) -> Result<(), String> {
+    let (app, id, data) = (app.clone(), id.to_string(), data.to_string());
     let (writes, auto) = {
         let registry = app.state::<TerminalRegistry>();
         let map = registry.0.lock().map_err(|e| e.to_string())?;
@@ -2702,11 +2717,11 @@ pub(crate) fn typed(text: &str) -> String {
 /// Types a message into a terminal that's already open and sends it, as if the
 /// user had: the text, then Enter on its own (spec 14, experiment A).
 pub(crate) fn send_line_to_terminal<R: Runtime>(app: &AppHandle<R>, id: &str, line: &str) -> Result<(), String> {
-    write_terminal(app.clone(), id.to_string(), typed(line))?;
+    write_pty(app, id, &typed(line))?;
     let (app, id) = (app.clone(), id.to_string());
     std::thread::spawn(move || {
         std::thread::sleep(SUBMIT_DELAY);
-        if let Err(e) = write_terminal(app, id, "\r".to_string()) {
+        if let Err(e) = write_pty(&app, &id, "\r") {
             log::warn!("terminals: the Enter didn't reach the terminal: {e}");
         }
     });
@@ -2868,9 +2883,10 @@ pub fn tick_terminal_states<R: Runtime>(app: &AppHandle<R>) {
         record_terminal_usage(app, &info);
         learn_assigned_session_id(app, &id, &info);
         emit_state(app, &id, TerminalState::Waiting, agent_title.clone());
-        // Its Telegram topic shows where it stopped (edited, no new message).
+        // Its Telegram topic: the card says it stopped, and a turn the user
+        // started gets its answer there.
         if info.agent.is_none() {
-            crate::chat::terminals::waiting(app, &id);
+            crate::chat::terminals::turn_ended(app, &id);
         }
         // A queued run finishes when its agent stops talking — the only
         // completion signal available from outside the CLI.

@@ -97,6 +97,9 @@ pub async fn send_to_agent<R: Runtime>(app: AppHandle<R>, agent_id: String, text
             let conn = db.0.lock().map_err(|e| e.to_string())?;
             super::get(&conn, &agent_id)?
         };
+        // What it answers now answers you: it may go to the chat, quietly
+        // while you're at the Mac.
+        crate::chat::dispatch::spoke(&agent.id, false);
         super::channel::message_agent(&app, &Party::user(), &agent, None, &text)
     })
     .await?

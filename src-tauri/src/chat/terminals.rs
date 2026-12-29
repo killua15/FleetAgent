@@ -1,8 +1,14 @@
 //! This PC's terminals in Telegram: one topic per terminal that isn't an
 //! agent's (an agent's terminal already speaks in its agent's topic), named
-//! «⌨ <project> · <terminal>». Its view (last lines and a few keys) sits in
-//! the topic, and what the linked user writes there is typed into that
-//! terminal, as if at the keyboard.
+//! «⌨ <project> · <terminal>».
+//!
+//! A topic holds one status card, edited in place without a sound (working,
+//! waiting, asking), and gets new messages only for what the user started:
+//! what they write there is typed into the terminal (👀), and when its turn
+//! ends its answer — Claude's own words from the transcript, or a shell's new
+//! lines — comes back as a reply (👍). A turn typed at the Mac answers there
+//! too, quietly while the user is at the Mac. A menu on the screen («1. Yes /
+//! 2. … / 3. No») comes with its options as buttons.
 //!
 //! One way only: opening, renaming or closing a terminal in Hangar makes,
 //! renames or deletes its topic; nothing deleted in Telegram ever closes or
@@ -40,9 +46,8 @@ CREATE TABLE IF NOT EXISTS chat_terminal_topics (
 
 /// Calls a minute these topics may make, per connection.
 pub const PER_MINUTE: usize = 10;
-/// How long after typing the view shows what the terminal answered.
-const ANSWER_AFTER: Duration = Duration::from_secs(2);
-/// A terminal waiting on the user refreshes its view at most this often.
+/// A card nobody asked for (a turn the user didn't start) refreshes at most
+/// this often.
 const WAITING_EVERY: Duration = Duration::from_secs(30);
 /// A launch that never restores (no terminals screen) counts as restored
 /// after this long, so orphan topics still go.
@@ -85,15 +90,21 @@ pub fn place(projects: &[(String, String)], cwd: &str) -> String {
 }
 
 
-/// What a key types into the terminal.
+/// What a key types into the terminal: Enter, Esc, ^C, or a menu's digit.
 pub fn bytes(key: &str) -> Option<&'static str> {
     Some(match key {
         "enter" => "\r",
         "esc" => "\x1b",
+        "ctrlc" => "\x03",
         "1" => "1",
         "2" => "2",
         "3" => "3",
-        "ctrlc" => "\x03",
+        "4" => "4",
+        "5" => "5",
+        "6" => "6",
+        "7" => "7",
+        "8" => "8",
+        "9" => "9",
         _ => return None,
     })
 }
@@ -108,19 +119,85 @@ pub fn unquote(text: &str) -> &str {
     }
 }
 
+fn clean_lines(tail: &str) -> Vec<String> {
+    crate::agents::toolbox::strip_ansi(tail).lines().map(|l| l.trim_end().to_string()).filter(|l| !l.trim().is_empty()).collect()
+}
 
-/// The view of one terminal: its name, project and last lines.
+/// The screen of one terminal: its name, project and last lines — only when
+/// asked for (📺).
 pub fn view_text(name: &str, place: &str, tail: &str) -> String {
-    let clean = crate::agents::toolbox::strip_ansi(tail);
-    let lines: Vec<&str> = clean.lines().filter(|l| !l.trim().is_empty()).collect();
+    let lines = clean_lines(tail);
     let mut last = lines[lines.len().saturating_sub(VIEW_LINES)..].join("\n");
     if last.chars().count() > VIEW_CHARS {
         let skip = last.chars().count() - VIEW_CHARS;
         last = format!("…{}", last.chars().skip(skip).collect::<String>());
     }
-    let head = format!("<b>🖥 {}</b> · {}", super::telegram::escape(name), super::telegram::escape(place));
+    let head = format!("<b>📺 {}</b> · {}", super::telegram::escape(name), super::telegram::escape(place));
     let body = if last.trim().is_empty() { "(sin salida aún)".to_string() } else { super::telegram::escape(&last) };
-    format!("{head}\n<pre>{body}</pre>\n<i>Lo que escribas aquí va a esta terminal.</i>")
+    format!("{head}\n<pre>{body}</pre>")
+}
+
+/// Where a terminal is, for its card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CardState {
+    Working,
+    Waiting,
+    /// A menu on its screen waits for a choice.
+    Asking,
+}
+
+/// The card at the top of a terminal's topic: where it is and what it last
+/// said. Edited in place, never a new message.
+pub fn card_text(name: &str, place: &str, state: CardState, last: Option<&str>) -> String {
+    let esc = super::telegram::escape;
+    let state = match state {
+        CardState::Working => "🟢 Trabajando…",
+        CardState::Waiting => "⏸ Espera tu mensaje",
+        CardState::Asking => "🔐 Te pregunta algo: mira los botones abajo",
+    };
+    let mut text = format!("<b>🖥 {}</b> · {}\n{state}", esc(name), esc(place));
+    if let Some(first) = last.and_then(|l| l.lines().map(str::trim).find(|l| !l.is_empty())) {
+        let first: String = if first.chars().count() > 120 { format!("{}…", first.chars().take(120).collect::<String>()) } else { first.to_string() };
+        text.push_str(&format!("\n<i>Última respuesta:</i> «{}»", esc(&first)));
+    }
+    text.push_str("\n<i>Lo que escribas en este tema va a esta terminal.</i>");
+    text
+}
+
+/// A menu at the bottom of a screen — Claude's «❯ 1. Yes / 2. … / 3. No» —
+/// as its question and its options. Only when one option has the ❯ cursor,
+/// so a numbered list in an answer isn't taken for one.
+pub fn menu_options(tail: &str) -> Option<(String, Vec<(String, String)>)> {
+    static OPTION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^(❯|>)?\s*([1-9])\.\s+(.+)$").unwrap());
+    let strip = |l: &str| l.trim().trim_matches(|c| "│|╭╮╰╯─".contains(c)).trim().to_string();
+    let lines: Vec<String> = clean_lines(tail).iter().map(|l| strip(l)).collect();
+    let from = lines.len().saturating_sub(15);
+    let window = &lines[from..];
+    let last = window.iter().rposition(|l| OPTION.is_match(l))?;
+    let mut first = last;
+    while first > 0 && OPTION.is_match(&window[first - 1]) {
+        first -= 1;
+    }
+    let found: Vec<(bool, String, String)> = window[first..=last]
+        .iter()
+        .filter_map(|l| OPTION.captures(l).map(|c| (c.get(1).is_some(), c[2].to_string(), c[3].trim().to_string())))
+        .collect();
+    let sequential = found.iter().enumerate().all(|(i, (_, d, _))| *d == (i + 1).to_string());
+    if found.len() < 2 || !sequential || !found.iter().any(|(cursor, _, _)| *cursor) {
+        return None;
+    }
+    let question = window[..first].iter().rev().find(|l| !l.is_empty() && !l.chars().all(|c| "─━-═ ".contains(c))).cloned().unwrap_or_default();
+    let options = found.into_iter().map(|(_, d, label)| (d, if label.chars().count() > 40 { format!("{}…", label.chars().take(40).collect::<String>()) } else { label })).collect();
+    Some((question, options))
+}
+
+/// What a shell answered: the lines after the one it was typed on, or its
+/// last lines when that one scrolled away.
+pub fn new_lines(before: &str, after: &str) -> String {
+    let before = clean_lines(before);
+    let after = clean_lines(after);
+    let start = before.last().and_then(|typed| after.iter().rposition(|l| l == typed)).map_or(after.len().saturating_sub(VIEW_LINES), |i| i + 1);
+    after[start..].join("\n")
 }
 
 
@@ -131,8 +208,7 @@ pub(crate) fn projects(db: &DbConnection) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-
-/// What a button asks for: a key for a terminal.
+/// What a button asks for: a key for a terminal (`view`: its screen).
 #[derive(Debug, PartialEq)]
 pub enum Press<'a> {
     Key(&'a str, &'a str),
@@ -143,9 +219,18 @@ pub fn press(data: &str) -> Option<Press<'_>> {
     (!id.is_empty() && (bytes(key).is_some() || key == "view")).then_some(Press::Key(key, id))
 }
 
+fn key(id: &str, label: &str, key: &str) -> (String, String) {
+    (label.to_string(), format!("{KEY}{key}:{id}"))
+}
+
+/// The card's keys.
 fn keys(id: &str) -> Vec<Vec<(String, String)>> {
-    let k = |label: &str, key: &str| (label.to_string(), format!("{KEY}{key}:{id}"));
-    vec![vec![k("⏎ Enter", "enter"), k("⎋ Esc", "esc"), k("^C", "ctrlc")], vec![k("1", "1"), k("2", "2"), k("3", "3"), k("🔄", "view")]]
+    vec![vec![key(id, "📺 Pantalla", "view"), key(id, "⎋ Esc", "esc"), key(id, "⛔ Parar", "ctrlc")]]
+}
+
+/// A menu's options as keys, one per row: their labels are long.
+fn menu_keys(id: &str, options: &[(String, String)]) -> Vec<Vec<(String, String)>> {
+    options.iter().map(|(digit, label)| vec![key(id, &format!("{digit} · {label}"), digit)]).collect()
 }
 
 // ---------------------------------------------------------------- what to do (pure)
@@ -317,10 +402,13 @@ fn restored() -> bool {
 
 fn connections(db: &DbConnection) -> Vec<(Stored, String)> {
     let all = db.0.lock().ok().and_then(|c| super::stored(&c).ok()).unwrap_or_default();
-    all.into_iter()
+    let found: Vec<(Stored, String)> = all
+        .into_iter()
         .filter(|s| s.enabled && super::topics::on(&s.kind, &s.config) && super::replies::linked_user(&s.config).is_some())
         .filter_map(|s| crate::credential_vault::get(&s.credential_ref).ok().map(|secret| (s, secret)))
-        .collect()
+        .collect();
+    ANY.store(!found.is_empty(), Ordering::Relaxed);
+    found
 }
 
 fn wanted<R: tauri::Runtime>(app: &AppHandle<R>, db: &DbConnection) -> (Vec<Want>, Vec<TerminalInfo>) {
@@ -376,7 +464,7 @@ fn sync_one<R: tauri::Runtime>(app: &AppHandle<R>, db: &DbConnection, s: &Stored
                         if let Ok(c) = db.0.lock() {
                             let _ = remember(&c, &s.id, &terminal_id, thread, &name);
                         }
-                        show(app, db, s, secret, &terminal_id, true);
+                        card(app, db, s, secret, &terminal_id, CardState::Waiting);
                     }
                     Err(e) => log::warn!("chat terminals: couldn't make «{name}» — {}", super::topics::explain(&e)),
                 }
@@ -483,26 +571,84 @@ pub fn terminal_closed<R: tauri::Runtime>(app: &AppHandle<R>, id: &str) {
     });
 }
 
-/// The terminal's view in its topic: posted anew at the bottom (`fresh`,
-/// after the user typed) or edited in place.
-fn show<R: tauri::Runtime>(app: &AppHandle<R>, db: &DbConnection, s: &Stored, secret: &str, terminal: &str, fresh: bool) {
+// ---------------------------------------------------------------- turns
+
+/// A turn the user started in a terminal: its answer goes to the topic.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Turn {
+    /// Written in the topic: (connection, the user's message there, when known).
+    pub from_chat: Option<(String, Option<i64>)>,
+    /// The screen when it was sent: a shell's answer is what came after.
+    pub before: String,
+}
+
+static TURNS: Mutex<Option<HashMap<String, Turn>>> = Mutex::new(None);
+/// What each terminal last answered, for its card.
+static LAST: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+/// Set once a connection with terminal topics was seen: until then typing
+/// at the Mac records nothing.
+static ANY: AtomicBool = AtomicBool::new(false);
+
+/// A new turn over an older one still open: the newer screen counts, and a
+/// chat's message is kept to answer.
+pub fn merged(old: Option<Turn>, new: Turn) -> Turn {
+    let from_chat = new.from_chat.or_else(|| old.and_then(|o| o.from_chat));
+    Turn { from_chat, before: new.before }
+}
+
+fn start_turn(terminal: &str, turn: Turn) {
+    if let Ok(mut t) = TURNS.lock() {
+        let map = t.get_or_insert_with(HashMap::new);
+        let old = map.remove(terminal);
+        map.insert(terminal.to_string(), merged(old, turn));
+    }
+}
+
+fn turn_of(terminal: &str, take: bool) -> Option<Turn> {
+    let mut t = TURNS.lock().ok()?;
+    let map = t.get_or_insert_with(HashMap::new);
+    if take {
+        map.remove(terminal)
+    } else {
+        map.get(terminal).cloned()
+    }
+}
+
+fn last_of(terminal: &str) -> Option<String> {
+    LAST.lock().ok()?.as_ref()?.get(terminal).cloned()
+}
+
+/// The user pressed Enter in a terminal in Hangar (`terminals::write_terminal`,
+/// the UI's own path): what it answers is theirs. An agent's terminal counts
+/// as talking to the agent.
+pub fn typed_at_mac<R: tauri::Runtime>(app: &AppHandle<R>, id: &str) {
+    let info = crate::terminals::terminal_by_id(app, id);
+    if let Some(agent) = info.as_ref().and_then(|i| i.agent.as_ref()) {
+        super::dispatch::spoke(&agent.id, false);
+        return;
+    }
+    if info.is_none() || !ANY.load(Ordering::Relaxed) {
+        return;
+    }
+    let before = crate::terminals::get_terminal_tail(app.clone(), id.to_string()).unwrap_or_default();
+    start_turn(id, Turn { from_chat: None, before });
+}
+
+/// The terminal's card in its topic: edited in place, or — the first time, or
+/// when it can't be — posted anew, without a sound.
+fn card<R: tauri::Runtime>(app: &AppHandle<R>, db: &DbConnection, s: &Stored, secret: &str, terminal: &str, state: CardState) {
     let Some(chat) = s.config.channel().map(str::to_string) else { return };
     let Some(have) = db.0.lock().ok().and_then(|c| rows(&c, &s.id).into_iter().find(|h| h.terminal_id == terminal)) else { return };
-    let Some(info) = crate::terminals::list_terminals(app.clone()).unwrap_or_default().into_iter().find(|t| t.id == terminal) else { return };
-    let at = place(&projects(db), &info.cwd);
-    let tail = crate::terminals::get_terminal_tail(app.clone(), terminal.to_string()).unwrap_or_default();
-    let text = view_text(info.display_name.as_deref().unwrap_or(&info.title), &at, &tail);
-    if !fresh && have.view > 0 {
+    let Some(info) = crate::terminals::terminal_by_id(app, terminal) else { return };
+    let text = card_text(info.display_name.as_deref().unwrap_or(&info.title), &place(&projects(db), &info.cwd), state, last_of(terminal).as_deref());
+    if have.view > 0 {
         match call(s, secret, "editMessageText", json!({ "chat_id": chat, "message_id": have.view, "text": text, "parse_mode": "HTML", "reply_markup": markup(&keys(terminal)) })) {
             Ok(_) => return,
             Err(e) if e.contains("not modified") => return,
             Err(_) => {}
         }
     }
-    if fresh && have.view > 0 {
-        let _ = call(s, secret, "deleteMessage", json!({ "chat_id": chat, "message_id": have.view }));
-    }
-    match call(s, secret, "sendMessage", json!({ "chat_id": chat, "message_thread_id": have.thread, "text": text, "parse_mode": "HTML", "disable_web_page_preview": true, "reply_markup": markup(&keys(terminal)) })) {
+    match call(s, secret, "sendMessage", json!({ "chat_id": chat, "message_thread_id": have.thread, "text": text, "parse_mode": "HTML", "disable_notification": true, "reply_markup": markup(&keys(terminal)) })) {
         Ok(v) => {
             if let Some(id) = v.get("result").and_then(|r| r.get("message_id")).and_then(Value::as_i64) {
                 if let Ok(c) = db.0.lock() {
@@ -521,68 +667,172 @@ fn show<R: tauri::Runtime>(app: &AppHandle<R>, db: &DbConnection, s: &Stored, se
     }
 }
 
-fn show_later(app: &AppHandle, s: &Stored, secret: &str, terminal: String, after: Duration) {
-    use tauri::Manager;
-    let (app, s, secret) = (app.clone(), s.clone(), secret.to_string());
-    std::thread::spawn(move || {
-        std::thread::sleep(after);
-        if let Some(db) = app.try_state::<DbConnection>() {
-            show(&app, &db, &s, &secret, &terminal, true);
-        }
-    });
+fn thread_of_terminal(db: &DbConnection, s: &Stored, terminal: &str) -> Option<i64> {
+    db.0.lock().ok().and_then(|c| rows(&c, &s.id).into_iter().find(|h| h.terminal_id == terminal)).map(|h| h.thread)
 }
 
-/// When each terminal last refreshed its view for waiting.
-static WAITED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
-
-/// A terminal finished its turn and waits: its view is edited in place (no
-/// new message, no notification), at most every [`WAITING_EVERY`].
-pub fn waiting<R: tauri::Runtime>(app: &AppHandle<R>, id: &str) {
-    use tauri::Manager;
-    let due = WAITED.lock().map(|mut w| {
-        let map = w.get_or_insert_with(HashMap::new);
-        let due = map.get(id).is_none_or(|at| at.elapsed() >= WAITING_EVERY);
-        if due {
-            map.insert(id.to_string(), Instant::now());
-        }
-        due
-    });
-    if !matches!(due, Ok(true)) {
-        return;
+/// Posts in a terminal's topic. `reply_to`: the user's message it answers.
+fn post(s: &Stored, secret: &str, thread: i64, html: &str, reply_to: Option<i64>, silent: bool, buttons: Option<Vec<Vec<(String, String)>>>) -> Result<(), String> {
+    let Some(chat) = s.config.channel() else { return Ok(()) };
+    let mut body = json!({ "chat_id": chat, "message_thread_id": thread, "text": html, "parse_mode": "HTML", "disable_web_page_preview": true, "disable_notification": silent });
+    if let Some(m) = reply_to {
+        body["reply_parameters"] = json!({ "message_id": m, "allow_sending_without_reply": true });
     }
+    if let Some(b) = buttons {
+        body["reply_markup"] = markup(&b);
+    }
+    call(s, secret, "sendMessage", body).map(|_| ())
+}
+
+fn react(s: &Stored, secret: &str, message: i64, emoji: &str) {
+    if let Some(chat) = s.config.channel() {
+        let _ = call(s, secret, "setMessageReaction", json!({ "chat_id": chat, "message_id": message, "reaction": [{ "type": "emoji", "emoji": emoji }] }));
+    }
+}
+
+/// What a Claude terminal said at the end of its turn, from its transcript.
+fn claude_answer(db: &DbConnection, info: &TerminalInfo) -> Option<String> {
+    let (account, session) = (info.account_id.as_deref()?, info.session_uuid.as_deref()?);
+    let dir: String = db.0.lock().ok()?.query_row("SELECT config_dir_path FROM accounts WHERE id = ?1", params![account], |r| r.get(0)).ok()?;
+    let path = crate::handoff::find_transcript(&dir, session)?;
+    crate::handoff::last_answer(&crate::handoff::transcript_tail(&path, 2 * 1024 * 1024)?)
+}
+
+/// A terminal finished its turn and waits (`terminals`, once per turn). Its
+/// card says so, without a sound; and when the user started the turn, its
+/// answer — or the menu it stopped on — comes to the topic.
+pub fn turn_ended<R: tauri::Runtime>(app: &AppHandle<R>, id: &str) {
+    use tauri::Manager;
     let (app, id) = (app.clone(), id.to_string());
     std::thread::spawn(move || {
         let Some(db) = app.try_state::<DbConnection>() else { return };
-        for (s, secret) in connections(&db) {
-            show(&app, &db, &s, &secret, &id, false);
+        let conns = connections(&db);
+        if conns.is_empty() {
+            turn_of(&id, true);
+            return;
+        }
+        let Some(info) = crate::terminals::terminal_by_id(&app, &id) else { return };
+        let tail = crate::terminals::get_terminal_tail(app.clone(), id.clone()).unwrap_or_default();
+        let menu = menu_options(&tail);
+        // A menu is mid-turn: the turn's answer comes after the choice.
+        let turn = turn_of(&id, menu.is_none());
+        let answer = match (&turn, &menu) {
+            (Some(t), None) => {
+                let a = claude_answer(&db, &info).unwrap_or_else(|| {
+                    let lines = new_lines(&t.before, &tail);
+                    if lines.trim().is_empty() { String::new() } else { format!("```\n{lines}\n```") }
+                });
+                if let (Ok(mut l), false) = (LAST.lock(), a.trim().is_empty()) {
+                    l.get_or_insert_with(HashMap::new).insert(id.clone(), a.clone());
+                }
+                Some(a)
+            }
+            _ => None,
+        };
+        // Without a turn of the user's, only the card — at most every so often.
+        if turn.is_none() && !due(&id) {
+            return;
+        }
+        let state = if menu.is_some() { CardState::Asking } else { CardState::Waiting };
+        let quiet = turn.as_ref().is_some_and(|t| super::dispatch::silent(t.from_chat.is_some(), crate::agents::autonomy::idle_seconds()));
+        let name = info.display_name.clone().unwrap_or_else(|| info.title.clone());
+        for (s, secret) in &conns {
+            card(&app, &db, s, secret, &id, state);
+            let (Some(turn), Some(thread)) = (&turn, thread_of_terminal(&db, s, &id)) else { continue };
+            let reply_to = turn.from_chat.as_ref().filter(|(c, _)| *c == s.id).and_then(|(_, m)| *m);
+            if let Some((question, options)) = &menu {
+                let q = if question.is_empty() { format!("<b>🔐 {}</b> te pregunta:", super::telegram::escape(&name)) } else { format!("<b>🔐 {}</b>\n{}", super::telegram::escape(&name), super::telegram::escape(question)) };
+                if let Err(e) = post(s, secret, thread, &q, reply_to, quiet, Some(menu_keys(&id, options))) {
+                    log::warn!("chat terminals: couldn't send {name}'s menu — {e}");
+                }
+                continue;
+            }
+            let text = answer.clone().unwrap_or_default();
+            let pieces = if text.trim().is_empty() { vec![String::new()] } else { super::telegram::split_markdown(&text, 3500, 3) };
+            for (i, piece) in pieces.iter().enumerate() {
+                let html = if piece.is_empty() { "<i>(terminó sin decir nada)</i>".to_string() } else { super::telegram::markdown_html(piece) };
+                let head = if i == 0 { format!("<b>🖥 {}</b>\n", super::telegram::escape(&name)) } else { String::new() };
+                if let Err(e) = post(s, secret, thread, &format!("{head}{html}"), if i == 0 { reply_to } else { None }, quiet, None) {
+                    log::warn!("chat terminals: couldn't send {name}'s answer — {e}");
+                    break;
+                }
+            }
+            if let Some(m) = reply_to {
+                react(s, secret, m, "👍");
+            }
         }
     });
 }
 
+/// When each terminal last refreshed its card on its own.
+static WAITED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+
+/// Whether a card not asked for may refresh now: at most every [`WAITING_EVERY`].
+fn due(id: &str) -> bool {
+    WAITED
+        .lock()
+        .map(|mut w| {
+            let map = w.get_or_insert_with(HashMap::new);
+            let due = map.get(id).is_none_or(|at| at.elapsed() >= WAITING_EVERY);
+            if due {
+                map.insert(id.to_string(), Instant::now());
+            }
+            due
+        })
+        .unwrap_or(false)
+}
+
 fn say(s: &Stored, secret: &str, thread: i64, text: &str) {
-    if let Some(chat) = s.config.channel() {
-        let _ = call(s, secret, "sendMessage", json!({ "chat_id": chat, "message_thread_id": thread, "text": super::telegram::escape(text) }));
-    }
+    let _ = post(s, secret, thread, &super::telegram::escape(text), None, true, None);
 }
 
-/// A key pressed under a terminal's view.
+/// A key pressed under a terminal's card or menu.
 pub fn on_button(app: &AppHandle, s: &Stored, secret: &str, data: &str) {
+    use tauri::Manager;
     let Some(Press::Key(key, id)) = press(data) else { return };
-    let id = id.to_string();
-    if key == "view" {
-        return show_later(app, s, secret, id, Duration::ZERO);
-    }
-    let Some(typed) = bytes(key) else { return };
-    match crate::terminals::write_terminal(app.clone(), id.clone(), typed.to_string()) {
-        Ok(()) => show_later(app, s, secret, id, ANSWER_AFTER),
-        Err(e) => log::info!("chat terminals: a key didn't reach {id} — {e}"),
-    }
+    let (app, s, secret, key, id) = (app.clone(), s.clone(), secret.to_string(), key.to_string(), id.to_string());
+    std::thread::spawn(move || {
+        let Some(db) = app.try_state::<DbConnection>() else { return };
+        // 📺: the screen, now.
+        if key == "view" {
+            let (Some(info), Some(thread)) = (crate::terminals::terminal_by_id(&app, &id), thread_of_terminal(&db, &s, &id)) else { return };
+            let tail = crate::terminals::get_terminal_tail(app.clone(), id.clone()).unwrap_or_default();
+            let text = view_text(info.display_name.as_deref().unwrap_or(&info.title), &place(&projects(&db), &info.cwd), &tail);
+            let _ = post(&s, &secret, thread, &text, None, true, None);
+            return;
+        }
+        let Some(typed) = bytes(&key) else { return };
+        // A menu's choice goes on with the user's turn: its answer comes here.
+        if key.len() == 1 {
+            let before = crate::terminals::get_terminal_tail(app.clone(), id.clone()).unwrap_or_default();
+            start_turn(&id, Turn { from_chat: Some((s.id.clone(), None)), before });
+        }
+        match crate::terminals::write_pty(&app, &id, typed) {
+            Ok(()) if key.len() == 1 => card(&app, &db, &s, &secret, &id, CardState::Working),
+            Ok(()) => {}
+            Err(e) => log::info!("chat terminals: a key didn't reach {id} — {e}"),
+        }
+    });
 }
 
-/// Text written in a terminal's topic: typed into it.
-pub fn on_text(app: &AppHandle, s: &Stored, secret: &str, thread: i64, terminal: &str, text: &str) {
+/// Text written in a terminal's topic: typed into it (👀), and its answer
+/// comes back as a reply when its turn ends.
+pub fn on_text(app: &AppHandle, s: &Stored, secret: &str, thread: i64, terminal: &str, text: &str, message: Option<i64>) {
+    let before = crate::terminals::get_terminal_tail(app.clone(), terminal.to_string()).unwrap_or_default();
     match crate::terminals::send_line_to_terminal(app, terminal, unquote(text)) {
-        Ok(()) => show_later(app, s, secret, terminal.to_string(), ANSWER_AFTER),
+        Ok(()) => {
+            start_turn(terminal, Turn { from_chat: Some((s.id.clone(), message)), before });
+            use tauri::Manager;
+            let (app, s, secret, terminal) = (app.clone(), s.clone(), secret.to_string(), terminal.to_string());
+            std::thread::spawn(move || {
+                if let Some(m) = message {
+                    react(&s, &secret, m, "👀");
+                }
+                if let Some(db) = app.try_state::<DbConnection>() {
+                    card(&app, &db, &s, &secret, &terminal, CardState::Working);
+                }
+            });
+        }
         Err(e) => {
             let (s, secret, msg) = (s.clone(), secret.to_string(), format!("No llegó a la terminal: {e}"));
             std::thread::spawn(move || say(&s, &secret, thread, &msg));
@@ -656,12 +906,55 @@ mod tests {
         assert_eq!(press(&format!("tk:enter:{id}")), Some(Press::Key("enter", id)));
         assert_eq!(press(&format!("tk:view:{id}")), Some(Press::Key("view", id)));
         assert_eq!(press("tk:rm:x"), None);
+        assert_eq!(press(&format!("tk:7:{id}")), Some(Press::Key("7", id)), "a menu's digit");
         assert_eq!(press("term:x"), None, "the old board's buttons do nothing");
         assert_eq!(bytes("ctrlc"), Some("\x03"));
         assert!(keys(id).iter().flatten().all(|(_, data)| data.len() <= 64 && press(data).is_some()));
         let tail = (1..=40).map(|i| format!("\x1b[32mline {i}\x1b[0m <x>")).collect::<Vec<_>>().join("\r\n");
         let v = view_text("dev", "tms", &tail);
-        assert!(v.starts_with("<b>🖥 dev</b> · tms\n<pre>line 16 &lt;x&gt;"), "{v}");
+        assert!(v.starts_with("<b>📺 dev</b> · tms\n<pre>line 16 &lt;x&gt;"), "{v}");
         assert_eq!(unquote("(respondiendo a «$ ls») git status"), "git status");
     }
+
+    #[test]
+    fn claude_s_menu_comes_with_its_own_options() {
+        let screen = "\x1b[1mBash command\x1b[0m\r\n╭────────────╮\r\n│ npm test   │\r\n╰────────────╯\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. Yes, and don't ask again for npm test commands in /Users/me/tms-server\r\n   3. No, and tell Claude what to do differently (esc)\r\n";
+        let (question, options) = menu_options(screen).expect("a menu");
+        assert_eq!(question, "Do you want to proceed?");
+        assert_eq!(options.len(), 3);
+        assert_eq!(options[0], ("1".to_string(), "Yes".to_string()));
+        assert!(options[1].1.ends_with('…') && options[1].1.chars().count() == 41, "{:?}", options[1]);
+        assert!(menu_keys("t1", &options).iter().flatten().all(|(_, data)| data.len() <= 64 && press(data).is_some()));
+        let answer = "Done. Next:\n1. Fix the test\n2. Push it\n> \n? for shortcuts";
+        assert_eq!(menu_options(answer), None, "a numbered list in an answer isn't a menu");
+        assert_eq!(menu_options("❯ 2. Something\n  3. Else"), None, "it starts at 1");
+    }
+
+    #[test]
+    fn a_shell_answers_with_what_came_after_the_typed_line() {
+        let before = "old output\n$ ls";
+        let after = "old output\n$ ls\na.txt\nb.txt\n$ ";
+        assert_eq!(new_lines(before, after), "a.txt\nb.txt\n$");
+        let scrolled: String = (1..=40).map(|i| format!("f{i}\n")).collect();
+        assert!(new_lines("$ find .", &scrolled).starts_with("f16"), "scrolled away: the last lines");
+    }
+
+    #[test]
+    fn the_card_says_where_the_terminal_is_and_what_it_last_said() {
+        let c = card_text("Dev <TMS>", "tms", CardState::Working, Some("\nAll **12** pass.\nmore"));
+        assert!(c.starts_with("<b>🖥 Dev &lt;TMS&gt;</b> · tms\n🟢 Trabajando…\n<i>Última respuesta:</i> «All **12** pass.»"), "{c}");
+        assert!(card_text("d", "p", CardState::Waiting, None).contains("⏸ Espera tu mensaje"));
+        assert!(card_text("d", "p", CardState::Asking, None).contains("🔐"));
+        assert!(!card_text("d", "p", CardState::Waiting, None).contains("Última"));
+    }
+
+    #[test]
+    fn a_turn_typed_from_the_chat_is_answered_there_even_after_an_enter_at_the_mac() {
+        let chat = Turn { from_chat: Some(("c1".into(), Some(9))), before: "a".into() };
+        let mac = Turn { from_chat: None, before: "b".into() };
+        assert_eq!(merged(Some(chat.clone()), mac.clone()), Turn { from_chat: Some(("c1".into(), Some(9))), before: "b".into() });
+        assert_eq!(merged(None, mac.clone()), mac);
+        assert_eq!(merged(Some(mac), chat.clone()), chat);
+    }
+
 }

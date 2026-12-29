@@ -2,7 +2,7 @@
 
 export type ChatKind = 'slack' | 'teams' | 'discord' | 'telegram' | 'google_chat';
 export type ChatMode = 'webhook' | 'bot';
-export type ChatEvent = 'approval' | 'agent' | 'pr' | 'task' | 'factory' | 'account';
+export type ChatEvent = 'approval' | 'agent' | 'auto' | 'pr' | 'task' | 'factory' | 'account';
 
 export interface ChatConfig {
   mode: ChatMode;
@@ -44,16 +44,22 @@ export interface FoundChat {
   title: string;
 }
 
+/** What reaches the chat, by who caused it (`chat::dispatch::category`). */
 export const EVENT_LABEL: Record<ChatEvent, string> = {
-  approval: 'aprobaciones',
-  agent: 'agentes que esperan o terminan',
+  approval: 'permisos que te piden (y propuestas de un agente con el que hablas)',
+  agent: 'respuestas a lo que escribiste, aquí o en Hangar',
+  auto: 'agentes trabajando solos (rondas, propuestas del jefe, «X hizo…»)',
   pr: 'PRs y MRs',
-  task: 'tareas',
+  task: 'tareas del tracker',
   factory: 'Factory',
   account: 'cuentas (límites y gasto)',
 };
 
-export const DEFAULT_EVENTS: ChatEvent[] = ['approval', 'agent', 'factory'];
+/** Yours: on by default. The rest stays in Hangar's bell unless turned on. */
+export const YOURS: ChatEvent[] = ['approval', 'agent'];
+export const OPTIONAL: ChatEvent[] = ['auto', 'pr', 'task', 'factory', 'account'];
+
+export const DEFAULT_EVENTS: ChatEvent[] = [...YOURS];
 
 export interface ChatMeta {
   name: string;

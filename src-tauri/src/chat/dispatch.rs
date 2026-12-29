@@ -20,22 +20,48 @@ pub fn footer(machine: &str) -> String {
     format!("Hangar · {machine}")
 }
 
-/// The chat category of a notification: its kind, or `factory` when its
-/// target is the Factory's. `None`: not announced.
-pub fn category(kind: &str, target: Option<&Target>) -> Option<&'static str> {
+/// The chat category of a notification, by who caused it. `chatting`: the
+/// user wrote to the agent behind it a while ago (from a chat or from
+/// Hangar), so what it says or asks answers them. `None`: not announced.
+pub fn category(kind: &str, target: Option<&Target>, reply: Option<&super::replies::ReplyRef>, chatting: bool) -> Option<&'static str> {
+    use super::replies::{approval_target, ApprovalTarget, ReplyRef};
     if target.is_some_and(|t| t.kind == "factory") {
         return Some("factory");
     }
-    // An agent's question or a decision it proposes: an agent waiting on you.
-    if matches!(kind, "question" | "decision") {
-        return Some("agent");
+    let yours = |c: &'static str| Some(if chatting { c } else { "auto" });
+    if let Some(ReplyRef::Approval(id)) = reply {
+        return match approval_target(id) {
+            // Without it the terminal or agent stays stopped: always.
+            ApprovalTarget::Permission => Some("approval"),
+            // A proposal answers you only while you're talking to it.
+            ApprovalTarget::Chief(_) | ApprovalTarget::Action(_) => yours("approval"),
+            ApprovalTarget::Dep(_) => Some("auto"),
+        };
     }
-    // «N terminals waiting» and the like stay on the Mac: in the chat they
-    // were noise, and the agents' own answers come with `reply`.
-    if kind == "agent" && target.is_some_and(|t| t.kind == "terminal") {
-        return None;
+    match kind {
+        "approval" => Some("approval"),
+        // An agent's question or a decision it proposes.
+        "question" | "decision" => yours("agent"),
+        // «N terminals waiting» and the like stay on the Mac: a terminal's
+        // own answer goes to its topic (`chat::terminals`).
+        "agent" if target.is_some_and(|t| t.kind == "terminal") => None,
+        // An agent's message, a round, «X did…».
+        "agent" => yours("agent"),
+        // A card's notices are the agents working on their own; the rest is
+        // the tracker.
+        "task" if target.is_some_and(|t| matches!(t.kind.as_str(), "agent" | "agents" | "deps")) => Some("auto"),
+        _ => super::CATEGORIES.iter().find(|c| **c == kind).copied(),
     }
-    super::CATEGORIES.iter().find(|c| **c == kind).copied()
+}
+
+/// The user counts as at the Mac when it was touched this recently.
+pub const AT_MAC: u64 = 5 * 60;
+
+/// Whether an answer goes without a sound: it answers something typed at
+/// the Mac, and the user is still there. What was written from a chat always
+/// sounds.
+pub fn silent(from_chat: bool, idle: Option<u64>) -> bool {
+    !from_chat && idle.is_some_and(|s| s < AT_MAC)
 }
 
 /// Whether `(category, key)` may go now; remembers it if so.
@@ -63,7 +89,7 @@ pub fn announce<R: Runtime>(app: &AppHandle<R>, category: &str, title: &str, bod
 /// Announces one event that can be answered from the chat (phase 2): where a
 /// connection answers, the message waits for its linked user.
 pub fn announce_reply<R: Runtime>(app: &AppHandle<R>, category: &str, title: &str, body: &str, key: Option<&str>, reply: Option<super::replies::ReplyRef>) {
-    announce_to(app, category, title, body, key, reply, None, false);
+    announce_to(app, category, title, body, key, reply, None, false, false);
 }
 
 /// `announce_reply`, for an agent's notice (spec 14): in its own topic where
@@ -71,7 +97,7 @@ pub fn announce_reply<R: Runtime>(app: &AppHandle<R>, category: &str, title: &st
 /// the user is at the Mac, the chats hear it only if it's still waiting
 /// after the minutes set.
 #[allow(clippy::too_many_arguments)]
-pub fn announce_to<R: Runtime>(app: &AppHandle<R>, category: &str, title: &str, body: &str, key: Option<&str>, reply: Option<super::replies::ReplyRef>, agent: Option<(String, String)>, presence: bool) {
+pub fn announce_to<R: Runtime>(app: &AppHandle<R>, category: &str, title: &str, body: &str, key: Option<&str>, reply: Option<super::replies::ReplyRef>, agent: Option<(String, String)>, presence: bool, silent: bool) {
     let Some(db) = app.try_state::<DbConnection>() else { return };
     let mut delay = None;
     if presence {
@@ -102,7 +128,7 @@ pub fn announce_to<R: Runtime>(app: &AppHandle<R>, category: &str, title: &str, 
     if !fresh {
         return;
     }
-    let msg = Message { title: title.to_string(), body: body.to_string(), footer: footer(&crate::bridge::session::machine_name(&db)), buttons: None, topic: None };
+    let msg = Message { title: title.to_string(), body: body.to_string(), footer: footer(&crate::bridge::session::machine_name(&db)), buttons: None, topic: None, silent };
     let app = app.clone();
     std::thread::spawn(move || {
         if let Some(wait) = delay {
@@ -145,7 +171,9 @@ pub fn announce_to<R: Runtime>(app: &AppHandle<R>, category: &str, title: &str, 
 /// From `notifications::record`. A notification about one waiting terminal
 /// can be answered by typing into it.
 pub fn announce_notification<R: Runtime>(app: &AppHandle<R>, kind: &str, title: &str, body: &str, target: Option<&Target>, reply: Option<super::replies::ReplyRef>) {
-    let Some(category) = category(kind, target) else { return };
+    let behind = agent_behind(app, target);
+    let origin = behind.as_deref().and_then(chat_origin);
+    let Some(category) = category(kind, target, reply.as_ref(), origin.is_some()) else { return };
     let reply = reply.or_else(|| target.filter(|t| t.kind == "terminal").and_then(|t| t.id.clone()).map(super::replies::ReplyRef::Terminal));
     // Each approval is its own: never held back behind another of the session.
     let key = match &reply {
@@ -158,18 +186,19 @@ pub fn announce_notification<R: Runtime>(app: &AppHandle<R>, kind: &str, title: 
         }),
     };
     // Spec 14: an agent's notice goes to its topic, by «¿Dónde te aviso?» —
-    // unless the user is talking to it from a chat right now: then at once.
-    let behind = agent_behind(app, target);
-    let presence = target.is_some_and(|t| t.kind == "agents") && !behind.as_deref().is_some_and(is_chatting);
+    // unless the user is talking to it right now: then at once.
+    let presence = target.is_some_and(|t| t.kind == "agents") && origin.is_none();
     // The user's one door is this PC's topic: an agent's notice goes to its
-    // own topic only while the user is talking to it there.
+    // own topic only while the user is talking to it.
     let agent = behind.filter(|id| is_chatting(id)).and_then(|id| {
         let db = app.try_state::<DbConnection>()?;
         let conn = db.0.lock().ok()?;
         // The chief speaks in this PC's topic.
         crate::agents::get(&conn, &id).ok().filter(|a| !a.is_chief()).map(|a| (a.id, a.name))
     });
-    announce_to(app, category, title, body, key.as_deref(), reply, agent, presence);
+    // A permission always sounds: something is stopped until you answer.
+    let quiet = !matches!(reply, Some(super::replies::ReplyRef::Approval(_))) && origin.is_some_and(|from_chat| silent(from_chat, crate::agents::autonomy::idle_seconds()));
+    announce_to(app, category, title, body, key.as_deref(), reply, agent, presence, quiet);
 }
 
 /// A short, stable fingerprint of a text (FNV-1a).
@@ -182,21 +211,33 @@ pub fn short_hash(text: &str) -> String {
     format!("{h:016x}")
 }
 
-/// How long after the user wrote to an agent from a chat its answers still
-/// go out at once.
-const CHATTING_FOR: Duration = Duration::from_secs(30 * 60);
+/// How long after the user wrote to an agent its answers still count as
+/// answering them: long enough for the end of a long job.
+const CHATTING_FOR: Duration = Duration::from_secs(3 * 60 * 60);
 
-static CHATTING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>> = std::sync::LazyLock::new(Default::default);
+/// When the user last wrote to each agent, and whether from a chat.
+static CHATTING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, bool)>>> = std::sync::LazyLock::new(Default::default);
 
 /// The user just wrote to this agent from a chat.
 pub fn chatting(agent_id: &str) {
+    spoke(agent_id, true);
+}
+
+/// The user just wrote to this agent: from a chat (`from_chat`), or in
+/// Hangar (its conversation, its terminal).
+pub fn spoke(agent_id: &str, from_chat: bool) {
     if let Ok(mut m) = CHATTING.lock() {
-        m.insert(agent_id.to_string(), std::time::Instant::now());
+        m.insert(agent_id.to_string(), (std::time::Instant::now(), from_chat));
     }
 }
 
+/// Whether the user wrote to it lately: `Some(from_chat)`.
+pub fn chat_origin(agent_id: &str) -> Option<bool> {
+    CHATTING.lock().ok().and_then(|m| m.get(agent_id).filter(|(at, _)| at.elapsed() < CHATTING_FOR).map(|(_, from_chat)| *from_chat))
+}
+
 pub fn is_chatting(agent_id: &str) -> bool {
-    CHATTING.lock().ok().and_then(|m| m.get(agent_id).map(|at| at.elapsed() < CHATTING_FOR)).unwrap_or(false)
+    chat_origin(agent_id).is_some()
 }
 
 /// The agent a notice is about: said outright (`talk:`), or the one whose
