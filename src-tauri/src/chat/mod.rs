@@ -44,13 +44,20 @@ pub fn ensure_tables(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(topics::DDL).map_err(|e| format!("could not create chat_topics: {e}"))?;
     conn.execute_batch(terminals::DDL).map_err(|e| format!("could not create chat_terminal_topics: {e}"))?;
     terminals::started();
-    Ok(())
+    upgrade_events(conn)
 }
 
-/// What can be announced. `factory` and `account` come from targets and the
-/// OS-only notices; the rest are `notifications::kind`.
-pub const CATEGORIES: [&str; 6] = ["approval", "agent", "pr", "task", "factory", "account"];
-pub const DEFAULT_EVENTS: [&str; 3] = ["approval", "agent", "factory"];
+/// What can be announced, by who caused it (`dispatch::category`):
+/// `approval` (a permission, or a proposal from an agent you're talking to)
+/// and `agent` (the answer to something you wrote) are yours; `auto` is the
+/// agents working on their own (rounds, proposals, «X did…»), and `pr`,
+/// `task`, `factory` and `account` come from elsewhere.
+pub const CATEGORIES: [&str; 7] = ["approval", "agent", "auto", "pr", "task", "factory", "account"];
+/// Only what you caused: the rest stays in Hangar's bell.
+pub const DEFAULT_EVENTS: [&str; 2] = ["approval", "agent"];
+/// The `events` of a connection saved before 0.30 meant «by kind»; they go
+/// back to [`DEFAULT_EVENTS`] once, and this marks it done.
+pub const EVENTS_VERSION: i64 = 2;
 
 /// What isn't secret about a connection. Unknown fields are kept, for the
 /// stages that add replies and agents.
@@ -80,6 +87,29 @@ impl ChatConfig {
     pub fn wants(&self, category: &str) -> bool {
         self.events.iter().any(|e| e == category)
     }
+
+    /// Brings `events` to [`EVENTS_VERSION`]: an older connection had every
+    /// kind on, which sent PRs and the agents' rounds at all hours. Whether
+    /// anything changed.
+    pub fn upgrade_events(&mut self) -> bool {
+        if self.extra.get("eventsV").and_then(Value::as_i64).unwrap_or(0) >= EVENTS_VERSION {
+            return false;
+        }
+        self.events = default_events();
+        self.extra.insert("eventsV".into(), Value::from(EVENTS_VERSION));
+        true
+    }
+}
+
+/// Once per database: every connection's `events` to [`EVENTS_VERSION`].
+pub fn upgrade_events(conn: &Connection) -> Result<(), String> {
+    for mut s in stored(conn)? {
+        if s.config.upgrade_events() {
+            let json = serde_json::to_string(&s.config).map_err(|e| e.to_string())?;
+            conn.execute("UPDATE chat_connections SET config_json = ?2 WHERE id = ?1", params![s.id, json]).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 /// One message, the same for every service.
@@ -95,6 +125,9 @@ pub struct Message {
     /// Spec 14: the forum topic it goes to (Telegram's `message_thread_id`),
     /// one per agent when the connection has topics on.
     pub topic: Option<i64>,
+    /// Arrives without a sound (Telegram's `disable_notification`): the
+    /// answer to something typed at the Mac while the user is there.
+    pub silent: bool,
 }
 
 /// Checks a connection before it's stored.
@@ -248,9 +281,11 @@ pub async fn save_chat_connection<R: tauri::Runtime>(
     kind: String,
     label: String,
     secret: Option<String>,
-    config: ChatConfig,
+    mut config: ChatConfig,
     enabled: Option<bool>,
 ) -> Result<ChatConnectionView, String> {
+    // What the user picks now is already by who caused it.
+    config.extra.insert("eventsV".into(), Value::from(EVENTS_VERSION));
     crate::blocking::run_blocking(move || {
         use tauri::Manager;
         let db = app.state::<DbConnection>();
@@ -323,7 +358,7 @@ pub async fn test_chat_connection<R: tauri::Runtime>(app: tauri::AppHandle<R>, i
             by_id(&conn, &id)?.ok_or("no such connection")?
         };
         let secret = crate::credential_vault::get(&s.credential_ref).map_err(|_| "its secret isn't in the keychain any more: paste it again".to_string())?;
-        let msg = Message { title: "Hangar conectado ✓".into(), body: format!("Los avisos de Hangar llegarán aquí ({}).", s.label), footer: dispatch::footer(&crate::bridge::session::machine_name(&db)), buttons: None, topic: None };
+        let msg = Message { title: "Hangar conectado ✓".into(), body: format!("Los avisos de Hangar llegarán aquí ({}).", s.label), footer: dispatch::footer(&crate::bridge::session::machine_name(&db)), buttons: None, topic: None, silent: false };
         send(&s.kind, &s.config, &secret, &msg)
     })
     .await?

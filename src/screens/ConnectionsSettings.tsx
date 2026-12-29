@@ -5,7 +5,7 @@ import { SettingsTabs } from '../components/SettingsTabs';
 import { toastError, toastSuccess } from '../components/ErrorOverlay';
 import { ConfirmDeleteDialog } from '../components/ConfirmDeleteDialog';
 import { Button } from '../components/ui/button';
-import { CHAT_META, DEFAULT_EVENTS, EVENT_LABEL, REPLY_NEEDS, agentsCanRead, canReply, type ChatConnection, type ChatEvent, type ChatKind, type ChatMode, type FoundChat } from '../types/chat';
+import { CHAT_META, DEFAULT_EVENTS, EVENT_LABEL, OPTIONAL, REPLY_NEEDS, YOURS, agentsCanRead, canReply, type ChatConnection, type ChatEvent, type ChatKind, type ChatMode, type FoundChat } from '../types/chat';
 import shared from './TaskSettings.module.css';
 import styles from './DocsSettings.module.css';
 
@@ -247,9 +247,18 @@ export function ConnectionsSettings() {
                   ))}
                 </div>
               )}
-              <span className={shared.hint}>Qué avisa en este chat:</span>
+              <span className={shared.hint}>Lo tuyo — lo que provocaste tú:</span>
               <div className={styles.projects}>
-                {(Object.keys(EVENT_LABEL) as ChatEvent[]).map((event) => (
+                {YOURS.map((event) => (
+                  <label key={event} className={styles.check}>
+                    <input type="checkbox" checked={form.events.includes(event)} onChange={() => toggleEvent(event)} />
+                    {EVENT_LABEL[event]}
+                  </label>
+                ))}
+              </div>
+              <span className={shared.hint}>Opcional — si no, se queda en la campana de Hangar:</span>
+              <div className={styles.projects}>
+                {OPTIONAL.map((event) => (
                   <label key={event} className={styles.check}>
                     <input type="checkbox" checked={form.events.includes(event)} onChange={() => toggleEvent(event)} />
                     {EVENT_LABEL[event]}

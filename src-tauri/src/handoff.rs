@@ -153,6 +153,56 @@ fn parse_transcript_lines(text: &str) -> NeutralSession {
     session
 }
 
+/// The answer of a transcript's last turn: the assistant's text after the
+/// user's last message and after its last tool call — what it said when it
+/// stopped. Subagents' lines and meta lines don't count. `None` when the turn
+/// said nothing (it ended on a tool, or there's no turn yet).
+pub fn last_answer(text: &str) -> Option<String> {
+    let mut said: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line.trim()) else { continue };
+        if value.get("isSidechain").and_then(Value::as_bool) == Some(true) || value.get("isMeta").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(content) = value.pointer("/message/content") else { continue };
+        match value.get("type").and_then(Value::as_str) {
+            Some("user") if !is_tool_result(content) && !content_text(content).trim().is_empty() => said.clear(),
+            Some("assistant") => {
+                for item in content.as_array().into_iter().flatten() {
+                    match item.get("type").and_then(Value::as_str) {
+                        Some("tool_use") => said.clear(),
+                        Some("text") => {
+                            if let Some(t) = item.get("text").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()) {
+                                said.push(t.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(t) = content.as_str().map(str::trim).filter(|t| !t.is_empty()) {
+                    said.push(t.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    (!said.is_empty()).then(|| said.join("\n\n"))
+}
+
+/// The end of a transcript, at most `max` bytes, from a line's start:
+/// transcripts run to megabytes and only the last turn matters.
+pub fn transcript_tail(path: &Path, max: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let from = len.saturating_sub(max);
+    f.seek(SeekFrom::Start(from)).ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    Some(if from > 0 { text.split_once('\n').map(|(_, rest)| rest.to_string()).unwrap_or_default() } else { text })
+}
+
 /// Renders a `NeutralSession` as the markdown handoff a destination agent
 /// reads to pick up the work — provider-agnostic, so it feeds claude, codex or
 /// gemini identically.
@@ -424,4 +474,25 @@ mod tests {
         assert!(md.contains("message number 49"), "the most recent turn must survive");
         assert!(!md.contains("message number 0"), "the oldest turn must be dropped under a tight budget");
     }
+
+    #[test]
+    fn the_last_answer_is_what_it_said_after_its_last_tool() {
+        let t = [
+            r#"{"type":"user","message":{"content":"first question"}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"old answer"}]}}"#,
+            r#"{"type":"user","message":{"content":"run the tests"}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Let me run them."},{"type":"tool_use","name":"Bash","input":{"command":"npm test"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}"#,
+            r#"{"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"a subagent"}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hm"}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"All **12** pass."}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Anything else?"}]}}"#,
+        ]
+        .join("\n");
+        assert_eq!(last_answer(&t).as_deref(), Some("All **12** pass.\n\nAnything else?"));
+        let mid = format!("{t}\n{}", r#"{"type":"user","message":{"content":"and lint"}}"#);
+        assert_eq!(last_answer(&mid), None, "a new question with no answer yet");
+        assert_eq!(last_answer(""), None);
+    }
+
 }
