@@ -30,6 +30,7 @@ mod providers;
 mod quota;
 mod rotation;
 mod run_queue;
+mod screen_share;
 mod task_sources;
 mod terminals;
 mod tray;
@@ -791,6 +792,10 @@ pub fn run() {
             terminals::remote_attach_terminal,
             terminals::remote_detach_terminal,
             terminals::list_remote_viewers,
+            screen_share::screen_share_status,
+            screen_share::screen_share_start,
+            screen_share::screen_share_install,
+            screen_share::tailscale_installed,
             quota::list_project_budgets,
             quota::get_project_budget,
             quota::set_project_budget,

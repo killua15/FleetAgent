@@ -20,6 +20,20 @@ export interface RemoteHello {
   remoteAccess?: boolean;
 }
 
+/** TailRemote on the other machine, as `screen_share_status` reads it. */
+export interface ScreenShareStatus {
+  installed: boolean;
+  running: boolean;
+  ready: boolean;
+  /** Tailscale HTTPS address, when there is one. */
+  url: string | null;
+  /** LAN / VPN addresses; each carries its access token, so never log them. */
+  directUrls: string[];
+  sessions: number;
+  /** What TailRemote says is missing, in its own words. */
+  actions: string[];
+}
+
 /** A failure the other machine reported, with the bridge's error code. */
 export class RemoteError extends Error {
   constructor(
