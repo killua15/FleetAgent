@@ -110,5 +110,10 @@
   "_comment_remote_agents": "Spec 11 of the agents: a card on another machine of the account asks its main machine (`remote_agent_call`), and the main machine starts and stops it there. `machine` level, `peer` set by dispatch from the authenticated sender; the main machine also checks the card runs on that machine.",
   "remote_agent_call": "machine",
   "remote_agent_start": "machine",
-  "remote_agent_stop": "machine"
+  "remote_agent_stop": "machine",
+
+  "_comment_screen_share": "Seeing another machine's screen through the user's own TailRemote install (screen_share.rs). `machine` only: a LAN share URL carries an access token, and installing opens a Claude terminal there.",
+  "screen_share_status": "machine",
+  "screen_share_start": "machine",
+  "screen_share_install": "machine"
 }

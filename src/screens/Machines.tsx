@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import { AppTopBar } from '../components/AppTopBar';
 import { Button } from '../components/ui/button';
 import { Spinner } from '../components/Spinner';
 import { TerminalPane } from '../components/TerminalPane';
 import { remoteTransport } from '../components/terminalTransport';
 import { registerThisMachine, syncMachines, type MachineIdentity, type MachineRow } from '../bridge/machines';
-import { closeRemoteMachine, remoteMachine, RemoteError, type RemoteMachine } from '../bridge/remote';
+import { closeRemoteMachine, remoteMachine, RemoteError, type RemoteMachine, type ScreenShareStatus } from '../bridge/remote';
+import { invoke } from '../lib/invoke';
 import { TERMINAL_STATE_META, type TerminalActivity, type TerminalInfo } from '../types/terminal';
 import { useNavigation } from '../nav/NavigationProvider';
 import styles from './Machines.module.css';
@@ -220,6 +222,13 @@ function MachineDetail({ machine, initialTerminal }: { machine: MachineRow; init
 
       {link.state === 'online' && (
         <>
+          <ScreenStrip
+            remote={remote}
+            onInstallTerminal={(id) => {
+              setOpen(id);
+              void refresh(remote).catch(() => {});
+            }}
+          />
           <div className={styles.terminals}>
             {terminals.length === 0 && <span className={styles.hint}>No hay terminales abiertas allí.</span>}
             {terminals.map((t) => {
@@ -241,6 +250,130 @@ function MachineDetail({ machine, initialTerminal }: { machine: MachineRow; init
             </div>
           )}
         </>
+      )}
+    </div>
+  );
+}
+
+type Screen =
+  | { state: 'checking' }
+  | { state: 'outdated' }
+  | { state: 'failed'; message: string }
+  | { state: 'known'; status: ScreenShareStatus };
+
+/**
+ * The other machine's screen, through its own TailRemote install
+ * (`screen_share.rs`). Hangar only asks it for its share address, starts or
+ * installs it there, and opens that address in this machine's browser: the
+ * picture itself goes peer to peer, never through Hangar.
+ */
+function ScreenStrip({ remote, onInstallTerminal }: { remote: RemoteMachine; onInstallTerminal: (terminalId: string) => void }) {
+  const [screen, setScreen] = useState<Screen>({ state: 'checking' });
+  const [busy, setBusy] = useState<'start' | 'install' | null>(null);
+  const [hasTailscale, setHasTailscale] = useState(true);
+
+  const check = async () => {
+    // An older Hangar there does not offer the commands at all.
+    if (remote.hello && !remote.hello.commands.includes('screen_share_status')) {
+      setScreen({ state: 'outdated' });
+      return;
+    }
+    setScreen({ state: 'checking' });
+    try {
+      setScreen({ state: 'known', status: await remote.call<ScreenShareStatus>('screen_share_status') });
+    } catch (e) {
+      if (e instanceof RemoteError && (e.code === 'E_NOT_ALLOWED' || e.code === 'E_UNKNOWN_COMMAND')) {
+        setScreen({ state: 'outdated' });
+        return;
+      }
+      setScreen({ state: 'failed', message: e instanceof Error ? e.message : String(e) });
+    }
+  };
+
+  useEffect(() => {
+    void check();
+    void invoke<boolean>('tailscale_installed')
+      .then(setHasTailscale)
+      .catch(() => {});
+  }, [remote]);
+
+  const start = async () => {
+    setBusy('start');
+    try {
+      setScreen({ state: 'known', status: await remote.call<ScreenShareStatus>('screen_share_start') });
+    } catch (e) {
+      setScreen({ state: 'failed', message: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const install = async () => {
+    setBusy('install');
+    try {
+      const terminal = await remote.call<{ id: string }>('screen_share_install', { cols: 120, rows: 32 });
+      onInstallTerminal(terminal.id);
+    } catch (e) {
+      setScreen({ state: 'failed', message: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const status = screen.state === 'known' ? screen.status : null;
+  const url = status ? (status.url ?? status.directUrls[0] ?? null) : null;
+
+  return (
+    <div className={styles.screenStrip}>
+      <span className={styles.sectionLabel}>PANTALLA</span>
+      {screen.state === 'checking' && <Spinner label="mirando…" />}
+      {screen.state === 'outdated' && <span className={styles.hint}>Actualiza Hangar en esa máquina para ver su pantalla desde aquí.</span>}
+      {screen.state === 'failed' && <span className={styles.error}>{screen.message}</span>}
+
+      {status && !status.installed && (
+        <>
+          <span className={styles.hint}>
+            No tiene TailRemote, el visor de pantalla que usa Hangar. Se instala con una terminal de Claude allí; los permisos de Grabación de pantalla y
+            Accesibilidad hay que darlos una vez delante de esa máquina.
+          </span>
+          <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void install()}>
+            {busy === 'install' ? 'abriendo…' : 'Instalar TailRemote allí'}
+          </Button>
+        </>
+      )}
+
+      {status?.installed && !status.running && (
+        <>
+          <span className={styles.hint}>TailRemote está instalado pero parado.</span>
+          <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void start()}>
+            {busy === 'start' ? 'arrancando…' : 'Arrancar'}
+          </Button>
+        </>
+      )}
+
+      {status?.running && url && (
+        <>
+          <Button size="sm" onClick={() => void openUrl(url)}>
+            🖥 Ver pantalla
+          </Button>
+          {status.sessions > 0 && <span className={styles.machineMeta}>{status.sessions === 1 ? '1 sesión abierta' : `${status.sessions} sesiones abiertas`}</span>}
+          {url.includes('.ts.net') && !hasTailscale && (
+            <span className={styles.hint}>Para abrirla, esta máquina también necesita Tailscale con tu misma cuenta.</span>
+          )}
+        </>
+      )}
+
+      {status?.running && !status.ready && status.actions.length > 0 && (
+        <span className={styles.hint}>TailRemote dice: {status.actions.join(' · ')}</span>
+      )}
+      {status?.running && !url && status.actions.length === 0 && (
+        <span className={styles.hint}>TailRemote está arrancado pero aún no tiene dirección. Prueba de nuevo en unos segundos.</span>
+      )}
+
+      {screen.state !== 'checking' && (
+        <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => void check()}>
+          refresh
+        </Button>
       )}
     </div>
   );
