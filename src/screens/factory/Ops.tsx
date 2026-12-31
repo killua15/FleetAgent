@@ -11,6 +11,7 @@ import type { CheckAction } from './GatePanel';
 import { QueueList } from './QueueList';
 import { TeamEditor } from './TeamEditor';
 import styles from '../Factory.module.css';
+import { everyWhileVisible } from '../../lib/visibleInterval';
 
 type Tab = 'live' | 'queue' | 'brain' | 'team' | 'out';
 
@@ -66,10 +67,10 @@ export function Ops({ project, onReconfigure, onChanged }: { project: FactoryPro
         refresh();
       }, 400);
     });
-    const timer = setInterval(refresh, 10_000);
+    const stopPolling = everyWhileVisible(refresh, 10_000);
     return () => {
       unlisten.then((f) => f());
-      clearInterval(timer);
+      stopPolling();
       if (pending.current) clearTimeout(pending.current);
     };
   }, [pid, refresh]);

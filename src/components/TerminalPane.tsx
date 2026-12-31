@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
+import { WebglAddon } from '@xterm/addon-webgl';
 import { invoke } from '../lib/invoke';
 import { toastError } from './ErrorOverlay';
 import { useTheme } from '../theme/ThemeProvider';
@@ -8,9 +9,14 @@ import { localTransport, type PtySize, type TerminalTransport } from './terminal
 import styles from './TerminalPane.module.css';
 import '@xterm/xterm/css/xterm.css';
 
+/** WebKit's built-in decoder: about 10x faster than the loop below on a busy
+ * terminal (scripts/perf/terminal-bench.ts). Older engines lack it. */
+const fromBase64 = (Uint8Array as unknown as { fromBase64?: (s: string) => Uint8Array }).fromBase64;
+
 /** Raw PTY bytes arrive base64-encoded (see `types/terminal.ts`); xterm.js
  * takes a `Uint8Array` directly, so nothing ever has to guess at an encoding. */
 function decodeChunk(base64: string): Uint8Array {
+  if (fromBase64) return fromBase64(base64);
   const binary = window.atob(base64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
@@ -41,6 +47,41 @@ function themeFromTokens(): Record<string, string> {
     white: token('--txt', '#e8e8f2'),
     brightBlack: token('--dim', '#61627a'),
   };
+}
+
+/** Panes drawing on the GPU right now. Each holds a WebGL context and a glyph
+ * atlas; past this many, new panes use xterm's DOM renderer instead. WebKit
+ * kept 33 contexts alive in the benchmark, so the cap is headroom, not a limit
+ * anyone with a normal grid reaches. */
+const MAX_WEBGL_PANES = 32;
+let webglPanes = 0;
+
+/** Moves a pane's drawing to the GPU: with 12 busy panes the grid holds
+ * 58 fps instead of 40, with 20 it holds 56 instead of 25
+ * (scripts/perf/terminal-bench.ts, in WKWebView). Falls back to the DOM
+ * renderer by itself if the context can't be made or is lost later. */
+function drawOnGpu(term: Terminal): () => void {
+  if (webglPanes >= MAX_WEBGL_PANES) return () => {};
+  let addon: WebglAddon | null = null;
+  const release = () => {
+    if (!addon) return;
+    addon.dispose();
+    addon = null;
+    webglPanes -= 1;
+  };
+  try {
+    addon = new WebglAddon();
+    addon.onContextLoss(release);
+    term.loadAddon(addon);
+    webglPanes += 1;
+  } catch {
+    addon = null;
+    return () => {};
+  }
+  // The glyph atlas is drawn with whatever font is loaded at the time; redraw
+  // it once JetBrains Mono arrives, or the pane keeps the fallback's shapes.
+  void document.fonts.ready.then(() => addon?.clearTextureAtlas());
+  return release;
 }
 
 /** A single live shell. The PTY itself lives in Rust and outlives this
@@ -89,6 +130,7 @@ export function TerminalPane({
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(host);
+    const releaseGpu = drawOnGpu(term);
     termRef.current = term;
     // Clicking or typing into a pane makes it "the one you're on" — what the
     // review sidebar follows.
@@ -183,6 +225,7 @@ export function TerminalPane({
       // Stop the stream but leave the shell running — this is an unmount, not
       // a close. `close_terminal` is what actually kills it.
       transport.detach(terminalId);
+      releaseGpu();
       term.dispose();
       termRef.current = null;
     };

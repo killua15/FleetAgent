@@ -5,6 +5,7 @@ import { toastError } from './ErrorOverlay';
 import { Button } from './ui/button';
 import type { Inbox } from '../types/autonomy';
 import styles from './AgentNotes.module.css';
+import { everyWhileVisible } from '../lib/visibleInterval';
 
 /**
  * BANDEJA (spec 14): everything that waits for you, from every agent. The
@@ -24,10 +25,10 @@ export function AgentInbox() {
     load();
     const events = ['agent-inbox-changed', 'agent-actions-changed', 'chief-proposals-changed', 'autonomy-changed', 'agent-questions-changed'];
     const offs = events.map((e) => listen(e, load));
-    const timer = window.setInterval(load, 15_000);
+    const stopPolling = everyWhileVisible(load, 15_000);
     return () => {
       offs.forEach((o) => o.then((f) => f()));
-      window.clearInterval(timer);
+      stopPolling();
     };
   }, [load]);
 
