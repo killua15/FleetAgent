@@ -14,6 +14,7 @@ import type { ForgeHost, PrHostCheck } from '../types/forgeStatus';
 import { FORGE_LABEL, FORGE_SIGIL, PR_SECTIONS, type PrComment, type PrInboxEntry, type PrSection, type PrWorkspace, type ProjectPrInbox } from '../types/pullRequest';
 import type { TerminalInfo } from '../types/terminal';
 import styles from './PrReviews.module.css';
+import { everyWhileVisible } from '../lib/visibleInterval';
 
 /** How often the «where is it worked on» chips look again while the screen
  * is open: a local read, no network. */
@@ -135,11 +136,11 @@ export function PrReviews() {
     // Terminals open and close everywhere in the app; a local read every few
     // seconds keeps the chips honest without wiring every place that does it.
     const unlistenOpened = listen('terminal-opened', () => loadWorkspaces(activeHost));
-    const timer = window.setInterval(() => loadWorkspaces(activeHost), WORKSPACES_EVERY_MS);
+    const stopPolling = everyWhileVisible(() => loadWorkspaces(activeHost), WORKSPACES_EVERY_MS);
     return () => {
       unlisten.then((f) => f());
       unlistenOpened.then((f) => f());
-      window.clearInterval(timer);
+      stopPolling();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeHost]);

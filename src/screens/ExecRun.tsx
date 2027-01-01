@@ -9,6 +9,7 @@ import type { AgentNode } from '../types/agentNode';
 import { BLOCK_TAG, type Project, type Session, type SessionBlock } from '../types/session';
 import styles from './ExecRun.module.css';
 import { modelLabel } from '../lib/modelLabel';
+import { everyWhileVisible } from '../lib/visibleInterval';
 
 interface OutputEventPayload {
   sessionId: string;
@@ -141,8 +142,7 @@ export function ExecRun() {
   // can easily predate most of them.
   useEffect(() => {
     if (!projectId) return;
-    const id = setInterval(refresh, 3000);
-    return () => clearInterval(id);
+    return everyWhileVisible(refresh, 3000);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId]);
 

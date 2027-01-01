@@ -12,6 +12,7 @@ import type { TerminalInfo } from '../types/terminal';
 import { toastError } from './ErrorOverlay';
 import { Button } from './ui/button';
 import styles from './TasksSidebar.module.css';
+import { everyWhileVisible } from '../lib/visibleInterval';
 
 const ALL = 'all';
 
@@ -94,10 +95,10 @@ export function TasksSidebar({
     const unlisten = listen('tasks-updated', () => {
       invoke<CachedSource[]>('list_cached_tasks').then(setSources).catch(() => {});
     });
-    const timer = window.setInterval(() => setTick((n) => n + 1), 60_000);
+    const stopTicking = everyWhileVisible(() => setTick((n) => n + 1), 60_000);
     return () => {
       unlisten.then((f) => f());
-      window.clearInterval(timer);
+      stopTicking();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -115,8 +116,7 @@ export function TasksSidebar({
       loadWorktrees();
     };
     load();
-    const timer = window.setInterval(load, 120_000);
-    return () => window.clearInterval(timer);
+    return everyWhileVisible(load, 120_000);
   }, [terminalKey]);
 
   // Defaults for where "open in a terminal" lands: what you picked last, else

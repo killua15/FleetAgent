@@ -7,6 +7,7 @@ import type { AccountQuota } from '../types/account';
 import { ACTION_VERB, type Agent, type AgentActivity, type SessionActivity } from '../types/agent';
 import styles from './AgentsActivityPanel.module.css';
 import { modelLabel } from '../lib/modelLabel';
+import { everyWhileVisible } from '../lib/visibleInterval';
 
 /** How often the panel re-reads while it is on screen. The state dots move on
  * events; tokens and actions come from transcripts, which this re-reads. */
@@ -62,7 +63,7 @@ export function AgentsActivityPanel({ agents, accountName }: { agents: Agent[]; 
         .catch(() => {});
     };
     load();
-    const interval = window.setInterval(load, REFRESH_MS);
+    const stopPolling = everyWhileVisible(load, REFRESH_MS);
     // A state change shows at once instead of at the next tick.
     const unlisten = listen('terminal-state', () => {
       if (timer.current) window.clearTimeout(timer.current);
@@ -70,7 +71,7 @@ export function AgentsActivityPanel({ agents, accountName }: { agents: Agent[]; 
     });
     return () => {
       live = false;
-      window.clearInterval(interval);
+      stopPolling();
       if (timer.current) window.clearTimeout(timer.current);
       unlisten.then((f) => f());
     };
